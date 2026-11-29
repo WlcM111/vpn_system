@@ -122,6 +122,7 @@ func newTestApp(t *testing.T) (*App, *fakeTelegram, *fakePublisher) {
 	t.Setenv("PLAN_ANNUAL_PRICE_RUB", "799")
 	t.Setenv("PLATEGA_MERCHANT_ID", "1a021d91-9b26-4762-b303-5d4aac74e921")
 	t.Setenv("PLATEGA_ENABLED", "")
+	t.Setenv("YOOKASSA_CHECKOUT_ENABLED", "")
 	ft := newFakeTelegram(t)
 	bot, err := tgbotapi.NewBotAPIWithAPIEndpoint("123:TEST", ft.srv.URL+"/bot%s/%s")
 	if err != nil {
@@ -289,6 +290,70 @@ func TestPlategaDisabledBySwitch(t *testing.T) {
 	send(app, btnPayMethodPlatega)
 	if pub.count() != 1 {
 		t.Fatalf("expected 1 published command after re-enabling, got %d", pub.count())
+	}
+}
+
+// YOOKASSA_CHECKOUT_ENABLED=false: «Способ 2» остаётся в меню, но при выборе
+// бот сразу пишет, что платежи этим способом пока недоступны, и команду в
+// billing не отправляет. «Способ 1» работает как раньше; после включения
+// «Способ 2» снова создаёт счёт.
+func TestYooKassaDisabledReportsPaymentsUnavailable(t *testing.T) {
+	for _, off := range []string{"false", "0", "no", " FALSE "} {
+		t.Run(off, func(t *testing.T) {
+			app, ft, pub := newTestApp(t)
+			t.Setenv("YOOKASSA_CHECKOUT_ENABLED", off)
+
+			send(app, btnBuySubscription)
+			send(app, labelMonthly())
+			if rows := keyboardButtons(t, ft.last(t)); !strings.Contains(fmt.Sprint(rows), btnPayMethodYooKassa) {
+				t.Fatalf("«Способ 2» должен остаться в меню: %v", rows)
+			}
+			send(app, btnPayMethodYooKassa)
+			if pub.count() != 0 {
+				t.Fatalf("при выключенном «Способ 2» отправлено команд: %d", pub.count())
+			}
+			last := ft.last(t)
+			reply := last.Params["text"]
+			if !strings.Contains(reply, "Платежи через «Способ 2» пока недоступны") || !strings.Contains(reply, "Способ 1 - рекомендуемый") {
+				t.Fatalf("ответ на «Способ 2»: %q", reply)
+			}
+			if rows := keyboardButtons(t, last); !strings.Contains(fmt.Sprint(rows), btnPayMethodPlatega) {
+				t.Fatalf("после ответа должна остаться клавиатура способов оплаты: %v", rows)
+			}
+
+			// «Способ 1» не затронут.
+			send(app, btnPayMethodPlatega)
+			if pub.count() != 1 || pub.msgs[0].Cmd.PaymentProvider != kafkacontracts.BillingPaymentProviderPlatega {
+				t.Fatalf("«Способ 1» должен создать счёт: %+v", pub.msgs)
+			}
+
+			// Включили обратно — «Способ 2» снова создаёт счёт.
+			t.Setenv("YOOKASSA_CHECKOUT_ENABLED", "true")
+			send(app, btnPayMethodYooKassa)
+			if pub.count() != 2 || pub.msgs[1].Cmd.PaymentProvider != kafkacontracts.BillingPaymentProviderYooKassa {
+				t.Fatalf("после включения «Способ 2» должен создать счёт: %+v", pub.msgs)
+			}
+		})
+	}
+}
+
+// Оба способа недоступны: бот не советует переключиться на другой способ, а
+// сообщает, что платежи пока недоступны. Команд в billing нет.
+func TestBothMethodsUnavailable(t *testing.T) {
+	app, ft, pub := newTestApp(t)
+	t.Setenv("YOOKASSA_CHECKOUT_ENABLED", "false")
+	t.Setenv("PLATEGA_MERCHANT_ID", "")
+
+	send(app, btnBuySubscription)
+	send(app, labelMonthly())
+	for _, button := range []string{btnPayMethodYooKassa, btnPayMethodPlatega} {
+		send(app, button)
+		if reply := ft.last(t).Params["text"]; reply != paymentsUnavailableText {
+			t.Fatalf("ответ на %q: %q", button, reply)
+		}
+	}
+	if pub.count() != 0 {
+		t.Fatalf("отправлено команд: %d", pub.count())
 	}
 }
 

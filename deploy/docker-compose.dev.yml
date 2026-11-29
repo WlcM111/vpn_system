@@ -155,6 +155,12 @@ services:
       YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-http://localhost:8082/checkout/success}
       YOOKASSA_WEBHOOK_TOKEN: ${YOOKASSA_WEBHOOK_TOKEN:-dev-webhook-token}
       YOOKASSA_ENFORCE_IP_CHECK: ${YOOKASSA_ENFORCE_IP_CHECK:-false}
+      # «Способ 2» (YooKassa) временно выключен: новые счета не создаются,
+      # пользователь получает сообщение, что платежи этим способом пока
+      # недоступны. Вебхуки и возвраты по уже созданным платежам работают.
+      # Включить — YOOKASSA_CHECKOUT_ENABLED=true в .env и пересоздать
+      # billing-service и tg-bot-gateway.
+      YOOKASSA_CHECKOUT_ENABLED: ${YOOKASSA_CHECKOUT_ENABLED:-false}
       # Platega («Способ 1 - рекомендуемый»). Пустые ключи — способ 1 сообщает
       # о недоступности, YooKassa работает как раньше.
       PLATEGA_ENABLED: ${PLATEGA_ENABLED:-}
@@ -392,6 +398,9 @@ services:
       # недоступности способа.
       PLATEGA_ENABLED: ${PLATEGA_ENABLED:-}
       PLATEGA_MERCHANT_ID: ${PLATEGA_MERCHANT_ID:-}
+      # «Способ 2» (YooKassa): тот же рубильник, что у billing-service, —
+      # при false бот сразу отвечает, что платежи этим способом пока недоступны.
+      YOOKASSA_CHECKOUT_ENABLED: ${YOOKASSA_CHECKOUT_ENABLED:-false}
       PLAN_MONTHLY_PRICE_RUB: ${PLAN_MONTHLY_PRICE_RUB:-89.00}
       PLAN_QUARTERLY_PRICE_RUB: ${PLAN_QUARTERLY_PRICE_RUB:-249.00}
       PLAN_SEMIANNUAL_PRICE_RUB: ${PLAN_SEMIANNUAL_PRICE_RUB:-439.00}

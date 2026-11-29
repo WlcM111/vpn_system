@@ -49,6 +49,26 @@ type ServiceConfig struct {
 	ReturnURL       string
 	BindAmountRUB   string
 	GracePeriod     time.Duration
+	// YooKassaCheckoutDisabled — YOOKASSA_CHECKOUT_ENABLED=false: новые счета
+	// «Способ 2» не создаются, пользователь получает сообщение о
+	// недоступности. Вебхуки и возвраты по уже созданным платежам работают.
+	YooKassaCheckoutDisabled bool
+}
+
+// yooKassaCheckoutSwitchedOff — YOOKASSA_CHECKOUT_ENABLED выключает приём
+// новых оплат через YooKassa теми же значениями, что и PLATEGA_ENABLED
+// (false/0/no). Пустое значение — способ включён.
+func yooKassaCheckoutSwitchedOff() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("YOOKASSA_CHECKOUT_ENABLED"))) {
+	case "false", "0", "no":
+		return true
+	}
+	return false
+}
+
+// yooKassaCheckoutAvailable — можно ли сейчас предлагать «Способ 2».
+func (s *Service) yooKassaCheckoutAvailable() bool {
+	return !s.cfg.YooKassaCheckoutDisabled && s.cfg.ShopID != "" && s.cfg.SecretKey != ""
 }
 
 type Plan struct {
@@ -69,6 +89,11 @@ func NewService(repo *Repository, producer *commonkafka.Producer) *Service {
 		ReturnURL:       strings.TrimSpace(os.Getenv("YOOKASSA_RETURN_URL")),
 		BindAmountRUB:   strings.TrimSpace(os.Getenv("YOOKASSA_BIND_AMOUNT_RUB")),
 		GracePeriod:     parseDurationEnv("BILLING_GRACE_PERIOD", 72*time.Hour),
+
+		YooKassaCheckoutDisabled: yooKassaCheckoutSwitchedOff(),
+	}
+	if cfg.YooKassaCheckoutDisabled {
+		slog.Warn("billing: YooKassa checkout is disabled (YOOKASSA_CHECKOUT_ENABLED=false): payment method 2 reports unavailability; webhooks and refunds of existing payments keep working")
 	}
 
 	if cfg.BindAmountRUB == "" {
@@ -215,6 +240,12 @@ func (s *Service) handleCreateYooKassaCheckout(
 	plan Plan,
 	commandID string,
 ) error {
+	if s.cfg.YooKassaCheckoutDisabled {
+		// Команда могла прийти от старой клавиатуры или быть отправлена до
+		// выключения способа: счёт не создаётся, пользователь получает ответ.
+		slog.Info("yookassa checkout requested but disabled by YOOKASSA_CHECKOUT_ENABLED", "telegram_id", cmd.TelegramID)
+		return s.notifyMethodUnavailable(ctx, cmd.TelegramID, kafkacontracts.BillingPaymentProviderYooKassa)
+	}
 	if s.cfg.ShopID == "" || s.cfg.SecretKey == "" {
 		slog.Warn("yookassa checkout requested but YooKassa is not configured", "telegram_id", cmd.TelegramID)
 		return s.notifyMethodUnavailable(ctx, cmd.TelegramID, kafkacontracts.BillingPaymentProviderYooKassa)

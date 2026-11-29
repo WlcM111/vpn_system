@@ -351,6 +351,7 @@ func newEnvWithPool(t *testing.T, pool *pgxpool.Pool) *env {
 	t.Setenv("YOOKASSA_SHOP_ID", "shop")
 	t.Setenv("YOOKASSA_SECRET_KEY", "yoo-secret")
 	t.Setenv("YOOKASSA_RETURN_URL", "https://t.me/vpn_house_bot")
+	t.Setenv("YOOKASSA_CHECKOUT_ENABLED", "")
 	t.Setenv("PLAN_MONTHLY_PRICE_RUB", "89")
 	svc := NewService(NewRepository(pool), nil)
 	if svc.platega == nil {
@@ -939,6 +940,102 @@ func TestYooKassaPathPreservedWithReuseAndFailureNotice(t *testing.T) {
 	}
 	if n := lastNotification(t, e); n.Keyboard != kafkacontracts.TgKeyboardPaymentMethod || !strings.Contains(n.Message, "Способ 1 - рекомендуемый") {
 		t.Fatalf("failure notification %+v", n)
+	}
+}
+
+// YOOKASSA_CHECKOUT_ENABLED=false: команда «Способ 2» (и команда старого бота
+// без провайдера) не создаёт ни строку заказа, ни платёж в YooKassa и не
+// отдаёт ссылку открытого платежа; пользователь получает сообщение о
+// недоступности с выбором способа. Платёж, созданный до выключения, по-прежнему
+// зачисляется по вебхуку; «Способ 1» работает. Если недоступны оба способа,
+// бот не советует переключиться.
+func TestYooKassaCheckoutDisabledReportsUnavailable(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	// Платёж «Способ 2», созданный до выключения.
+	before := checkoutCmd(kafkacontracts.BillingPaymentProviderYooKassa)
+	if err := e.svc.HandleCreateSubscriptionCheckout(ctx, before); err != nil {
+		t.Fatal(err)
+	}
+	var paymentID string
+	if err := e.pool.QueryRow(ctx, `SELECT payment_id FROM payments WHERE order_id=$1`, before.CommandID).Scan(&paymentID); err != nil || paymentID == "" {
+		t.Fatalf("payment before switch-off: %q %v", paymentID, err)
+	}
+
+	// Выключение — как на сервере: переменной окружения при старте сервиса.
+	t.Setenv("YOOKASSA_CHECKOUT_ENABLED", "false")
+	svc := NewService(NewRepository(e.pool), nil)
+	if !svc.cfg.YooKassaCheckoutDisabled || svc.yooKassaCheckoutAvailable() {
+		t.Fatal("YOOKASSA_CHECKOUT_ENABLED=false must disable YooKassa checkout")
+	}
+	svc.platega = e.svc.platega
+	creates := e.yoo.creates.Load()
+
+	for _, cmd := range []*kafkacontracts.CreateSubscriptionCheckoutCommand{
+		checkoutCmd(kafkacontracts.BillingPaymentProviderYooKassa),
+		checkoutCmd(""), // команда старого бота: провайдер не указан → YooKassa
+	} {
+		if err := svc.HandleCreateSubscriptionCheckout(ctx, cmd); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := e.pool.QueryRow(ctx, `SELECT count(*) FROM payments WHERE order_id=$1`, cmd.CommandID).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("order row created while YooKassa is disabled: %d %v", n, err)
+		}
+		last := lastNotification(t, e)
+		if last.Keyboard != kafkacontracts.TgKeyboardPaymentMethod || last.PayURL != "" ||
+			!strings.Contains(last.Message, "«Способ 2» сейчас недоступен") ||
+			!strings.Contains(last.Message, "Деньги не списывались") ||
+			!strings.Contains(last.Message, "Способ 1 - рекомендуемый") {
+			t.Fatalf("notification %+v", last)
+		}
+	}
+	if e.yoo.creates.Load() != creates {
+		t.Fatalf("YooKassa payment created while disabled: %d → %d", creates, e.yoo.creates.Load())
+	}
+
+	// Платёж, созданный до выключения, зачисляется как раньше.
+	wh := &yooKassaWebhookNotification{Type: "notification", Event: "payment.succeeded", Object: yooKassaWebhookObject{ID: paymentID, Status: "succeeded", Paid: true}}
+	if err := svc.ProcessWebhook(ctx, wh, json.RawMessage(`{}`), "fp-"+paymentID); err != nil {
+		t.Fatal(err)
+	}
+	if evs := e.events("billing.payment_succeeded"); len(evs) != 1 || evs[0]["payment_id"] != paymentID {
+		t.Fatalf("payment created before switch-off was not credited: %v", evs)
+	}
+
+	// При ошибке «Способ 1» выключенный «Способ 2» не предлагается.
+	e.pg.setMode("400")
+	if err := svc.HandleCreateSubscriptionCheckout(ctx, checkoutCmd(kafkacontracts.BillingPaymentProviderPlatega)); err != nil {
+		t.Fatal(err)
+	}
+	if n := lastNotification(t, e); !strings.Contains(n.Message, "Деньги не списывались") || strings.Contains(n.Message, "Способ 2") {
+		t.Fatalf("platega failure must not suggest disabled method 2: %+v", n)
+	}
+	// «Способ 1» работает.
+	e.pg.setMode("ok")
+	if err := svc.HandleCreateSubscriptionCheckout(ctx, checkoutCmd(kafkacontracts.BillingPaymentProviderPlatega)); err != nil {
+		t.Fatal(err)
+	}
+	if n := lastNotification(t, e); e.pg.createCount() != 2 || n.PayURL == "" {
+		t.Fatalf("platega must create an invoice: creates=%d %+v", e.pg.createCount(), n)
+	}
+
+	// Недоступны оба способа — переключаться некуда.
+	svc.platega = nil
+	for _, provider := range []kafkacontracts.BillingPaymentProvider{
+		kafkacontracts.BillingPaymentProviderYooKassa,
+		kafkacontracts.BillingPaymentProviderPlatega,
+	} {
+		if err := svc.HandleCreateSubscriptionCheckout(ctx, checkoutCmd(provider)); err != nil {
+			t.Fatal(err)
+		}
+		if n := lastNotification(t, e); !strings.Contains(n.Message, "Платежи пока недоступны") || strings.Contains(n.Message, "Способ") {
+			t.Fatalf("%s: notification %+v", provider, n)
+		}
+	}
+	if e.yoo.creates.Load() != creates {
+		t.Fatal("YooKassa payment created while disabled")
 	}
 }
 

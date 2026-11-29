@@ -294,20 +294,31 @@ func (s *Service) finishPlategaCreateError(ctx context.Context, orderID string, 
 		return err
 	}
 	if o.ConfirmationURL == "" {
-		if err := s.publishNotificationTx(ctx, tx, plategaCreateFailedNotification(o.TelegramID, ambiguous)); err != nil {
+		if err := s.publishNotificationTx(ctx, tx, plategaCreateFailedNotification(o.TelegramID, ambiguous, s.yooKassaCheckoutAvailable())); err != nil {
 			return err
 		}
 	}
 	return tx.Commit(ctx)
 }
 
-func plategaCreateFailedNotification(telegramID int64, ambiguous bool) *kafkacontracts.TgNotification {
+// plategaCreateFailedNotification — счёт Platega не создан. «Способ 2»
+// предлагается, только если он сейчас принимает оплату (yooKassaAvailable).
+func plategaCreateFailedNotification(telegramID int64, ambiguous, yooKassaAvailable bool) *kafkacontracts.TgNotification {
 	msg := "❌ Не удалось создать счёт для " + methodLabelPlatega + ". Деньги не списывались.\n\n" +
 		"Оплатите " + methodLabelYooKassa + " или попробуйте этот способ ещё раз чуть позже 👇"
+	if !yooKassaAvailable {
+		msg = "❌ Не удалось создать счёт для " + methodLabelPlatega + ". Деньги не списывались.\n\n" +
+			"Попробуйте этот способ ещё раз чуть позже 👇"
+	}
 	if ambiguous {
 		msg = "⚠️ Не удалось получить ссылку на оплату для " + methodLabelPlatega + ". " +
 			"Без ссылки оплатить этот счёт нельзя, деньги не списывались.\n\n" +
 			"Выберите способ оплаты ещё раз — " + methodLabelYooKassa + " или " + methodLabelPlatega + " 👇"
+		if !yooKassaAvailable {
+			msg = "⚠️ Не удалось получить ссылку на оплату для " + methodLabelPlatega + ". " +
+				"Без ссылки оплатить этот счёт нельзя, деньги не списывались.\n\n" +
+				"Выберите " + methodLabelPlatega + " ещё раз 👇"
+		}
 	}
 	return &kafkacontracts.TgNotification{
 		TelegramID: telegramID,
@@ -339,8 +350,18 @@ func (s *Service) plategaLinkNotification(o *plategaOrder, url string, expiresAt
 // и предлагает другой — явно, без скрытого переключения провайдера.
 func (s *Service) notifyMethodUnavailable(ctx context.Context, telegramID int64, provider kafkacontracts.BillingPaymentProvider) error {
 	this, other := methodLabelPlatega, methodLabelYooKassa
+	otherAvailable := s.yooKassaCheckoutAvailable()
 	if provider == kafkacontracts.BillingPaymentProviderYooKassa {
 		this, other = methodLabelYooKassa, methodLabelPlatega
+		otherAvailable = s.platega != nil
+	}
+	if !otherAvailable {
+		// Оба способа сейчас не принимают оплату — переключаться некуда.
+		return s.publishNotification(ctx, &kafkacontracts.TgNotification{
+			TelegramID: telegramID,
+			Message:    "😔 Платежи пока недоступны. Деньги не списывались.\n\nПопробуйте, пожалуйста, позже 🙏",
+			Keyboard:   kafkacontracts.TgKeyboardPaymentMethod,
+		})
 	}
 	return s.publishNotification(ctx, &kafkacontracts.TgNotification{
 		TelegramID: telegramID,
@@ -654,7 +675,7 @@ func (s *Service) sweepStalePlategaCreating(ctx context.Context) error {
 			if r.ConfirmationURL != "" {
 				continue
 			}
-			if err := s.publishNotificationTx(ctx, tx, plategaCreateFailedNotification(r.TelegramID, st.ambiguous)); err != nil {
+			if err := s.publishNotificationTx(ctx, tx, plategaCreateFailedNotification(r.TelegramID, st.ambiguous, s.yooKassaCheckoutAvailable())); err != nil {
 				_ = tx.Rollback(ctx)
 				return err
 			}

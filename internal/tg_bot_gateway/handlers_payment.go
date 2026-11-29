@@ -25,6 +25,11 @@ import (
 // Внешний счёт создаётся только после явного выбора способа (billing получает
 // команду с payment_provider). Цена в команде не передаётся: billing берёт её
 // из своего тарифа (доверенный сервер). Бот секретов провайдеров не хранит.
+//
+// Способ, который сейчас не принимает оплату (PLATEGA_ENABLED=false или нет
+// ID мерчанта; YOOKASSA_CHECKOUT_ENABLED=false), остаётся в меню, но при
+// выборе бот сразу отвечает, что платежи этим способом пока недоступны, и
+// команду в billing не отправляет.
 // ============================================================================
 
 const (
@@ -104,6 +109,36 @@ func isPlategaConfigured() bool {
 	return true
 }
 
+// isYooKassaCheckoutEnabled — принимает ли сейчас оплату «Способ 2».
+// YOOKASSA_CHECKOUT_ENABLED=false (0, no) временно выключает его; пустое
+// значение — способ включён. Ключи YooKassa боту не передаются: если они не
+// заданы, billing сам сообщит о недоступности способа.
+func isYooKassaCheckoutEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("YOOKASSA_CHECKOUT_ENABLED"))) {
+	case "false", "0", "no":
+		return false
+	}
+	return true
+}
+
+// paymentsUnavailableText — оба способа сейчас не принимают оплату.
+const paymentsUnavailableText = "Платежи пока недоступны. Попробуйте, пожалуйста, позже 🙏"
+
+// methodUnavailableText — ответ на выбор способа, который сейчас не
+// принимает оплату: другой способ предлагается, только если он доступен.
+func methodUnavailableText(provider kafkacontracts.BillingPaymentProvider) string {
+	if provider == kafkacontracts.BillingPaymentProviderYooKassa {
+		if isPlategaConfigured() {
+			return "Платежи через «Способ 2» пока недоступны.\nРекомендуем выбрать «Способ 1 - рекомендуемый» 👇"
+		}
+		return paymentsUnavailableText
+	}
+	if isYooKassaCheckoutEnabled() {
+		return "Способ оплаты «Способ 1 - рекомендуемый» сейчас недоступен.\nРекомендуем выбрать «Способ 2» 👇"
+	}
+	return paymentsUnavailableText
+}
+
 // handlePlanSelected — пользователь выбрал тариф: запоминаем его и предлагаем
 // два способа оплаты. Счёт ещё не создаётся.
 func (a *App) handlePlanSelected(ctx context.Context, chatID int64, state *ChatState, p planOption) {
@@ -167,7 +202,12 @@ func (a *App) handlePaymentMethodChoice(ctx context.Context, chatID int64, state
 	}
 	if provider == kafkacontracts.BillingPaymentProviderPlatega && !isPlategaConfigured() {
 		slog.Info("tg-bot platega method unavailable: env vars not configured", "chat_id", chatID, "plan", p.Code)
-		a.sendText(chatID, "Способ оплаты «Способ 1 - рекомендуемый» сейчас недоступен.\nРекомендуем выбрать «Способ 2» 👇", paymentMethodKeyboard())
+		a.sendText(chatID, methodUnavailableText(provider), paymentMethodKeyboard())
+		return
+	}
+	if provider == kafkacontracts.BillingPaymentProviderYooKassa && !isYooKassaCheckoutEnabled() {
+		slog.Info("tg-bot yookassa method unavailable: disabled by YOOKASSA_CHECKOUT_ENABLED", "chat_id", chatID, "plan", p.Code)
+		a.sendText(chatID, methodUnavailableText(provider), paymentMethodKeyboard())
 		return
 	}
 
