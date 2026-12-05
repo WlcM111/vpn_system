@@ -42,13 +42,20 @@ type XHTTPEndpoint struct {
 	Remarks     string
 
 	// Параметры XHTTP padding и пула соединений XMUX
-	// (миграция 0024). Если все поля пустые/нулевые — параметр extra в ссылку
+	// (миграция 0024 и 0025). Если все поля пустые/нулевые — параметр extra в ссылку
 	// не добавляется, сохраняя полную обратную совместимость.
-	XPaddingBytes        string
-	ScMaxEachPostBytes   int
-	ScMinPostsIntervalMs string
-	EnableXmux           bool
-	XmuxJSON             string
+	XPaddingBytes          string
+	ScMaxEachPostBytes     int
+	ScMaxEachPostBytesExpr string
+	ScMinPostsIntervalMs   string
+	NoGRPCHeader           bool
+	EnableXmux             bool
+	XmuxJSON               string
+
+	// Параметры анти-DPI фрагментации TLS ClientHello (миграция 0025).
+	FragmentLength   string
+	FragmentInterval string
+	FragmentPackets  string
 }
 
 // xhttpConfigEnabled — рубильник транспорта. Выключенный XHTTP_CONFIG_ENABLED
@@ -90,6 +97,12 @@ func selectXHTTPForServer(endpoints []XHTTPEndpoint, serverKey string) (XHTTPEnd
 // отличает XHTTP-запросы от обычного сайта. Без них возвращается пустая
 // строка: лучше не выдать ссылку, чем выдать заведомо нерабочую.
 func BuildXHTTPVLESSURLFromEndpoint(e XHTTPEndpoint, userUUID string) string {
+	return BuildXHTTPVLESSURLForClient(e, userUUID, clientFamilyHapp)
+}
+
+// BuildXHTTPVLESSURLForClient собирает vless://-ссылку XHTTP + TLS с учётом
+// формата фрагментации конкретного клиента (Happ, Incy, v2RayTun, Streisand).
+func BuildXHTTPVLESSURLForClient(e XHTTPEndpoint, userUUID string, family clientFamily) string {
 	address := strings.TrimSpace(e.Address)
 	path := strings.TrimSpace(e.Path)
 	if address == "" || strings.TrimSpace(userUUID) == "" || !strings.HasPrefix(path, "/") {
@@ -137,14 +150,20 @@ func BuildXHTTPVLESSURLFromEndpoint(e XHTTPEndpoint, userUUID string) string {
 		"mode=" + url.QueryEscape(mode),
 	}
 
-	extraJSON, err := buildXHTTPExtra(e.XPaddingBytes, e.ScMaxEachPostBytes,
-		e.ScMinPostsIntervalMs, e.EnableXmux, e.XmuxJSON)
+	extraJSON, err := buildXHTTPExtraV2(e.XPaddingBytes, e.ScMaxEachPostBytes,
+		e.ScMaxEachPostBytesExpr, e.ScMinPostsIntervalMs, e.NoGRPCHeader, e.EnableXmux, e.XmuxJSON)
 	if err != nil {
 		return ""
 	}
 	if extraJSON != "" {
 		params = append(params, "extra="+url.QueryEscape(extraJSON))
 	}
+
+	params = append(params, buildClientFragmentParams(family, FragmentConfig{
+		Length:   e.FragmentLength,
+		Interval: e.FragmentInterval,
+		Packets:  e.FragmentPackets,
+	})...)
 
 	return "vless://" + userUUID + "@" + address + ":" + strconv.Itoa(port) +
 		"?" + strings.Join(params, "&") + "#" + escapeFragment(remarks)

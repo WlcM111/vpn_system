@@ -801,15 +801,11 @@ func (s *Service) sendLinksNotificationForClientTx(ctx context.Context, tx pgx.T
 		expireStr = link.ExpiresAt.Format("02.01.2006")
 	}
 
-	// Подсказка формата роутинга в самой ссылке: оркестратор отдаст правила
-	// маршрутизации ровно в том формате, который понимает выбранное приложение.
-	url := link.URL
-	isHapp := group != "xray"
-	if isHapp {
-		url += "?c=happ"
-	} else {
-		url += "?c=xray"
-	}
+	// Подсказка формата роутинга в самой ссылке: для явного выбора клиента из
+	// меню бота передаём ?c=happ или ?c=xray, а при автоматической рассылке
+	// отдаём чистый URL без ?c=, чтобы клиент определился по заголовкам.
+	url := formatSubscriptionURLForClient(link.URL, group)
+	isHapp := strings.ToLower(strings.TrimSpace(group)) != "xray"
 
 	var sb strings.Builder
 	if isHapp {
@@ -841,6 +837,17 @@ func (s *Service) sendLinksNotificationForClientTx(ctx context.Context, tx pgx.T
 		Message:    sb.String(),
 		Keyboard:   kafkacontracts.TgKeyboardMySubscriptionConfig,
 	})
+}
+
+func formatSubscriptionURLForClient(baseURL, group string) string {
+	switch strings.ToLower(strings.TrimSpace(group)) {
+	case "happ":
+		return baseURL + "?c=happ"
+	case "xray":
+		return baseURL + "?c=xray"
+	default:
+		return baseURL
+	}
 }
 
 func (s *Service) buildSubscriptionLinkTx(ctx context.Context, tx pgx.Tx, state *SubscriptionState) (*SubscriptionLink, error) {

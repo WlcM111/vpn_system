@@ -142,7 +142,8 @@ func (h *HTTPHandlers) handleSubscriptionFeed(w http.ResponseWriter, r *http.Req
 	defer cancel()
 
 	group := detectClientGroup(r)
-	res, err := h.service.RenderSubscriptionFeedDetailed(ctx, token, group)
+	family := detectClientFamily(r)
+	res, err := h.service.RenderSubscriptionFeedForClient(ctx, token, group, family)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrAccessDenied):
@@ -212,6 +213,27 @@ func writeSubscriptionHeaders(w http.ResponseWriter, res *SubscriptionFeedResult
 	// подписка отдаётся как обычно (fail-open).
 	if res.RoutingB64 != "" {
 		w.Header().Set("routing", res.RoutingB64)
+	}
+	switch res.ClientFamily {
+	case clientFamilyHapp:
+		// По документации Happ заголовок no-limit-xhttp-enabled нельзя
+		// комбинировать с no-limit-enabled — отдаём строго профильный набор.
+		w.Header().Set("no-limit-xhttp-enabled", "1")
+		w.Header().Set("ping-type", "proxy")
+		w.Header().Set("check-url-via-proxy", "https://cp.cloudflare.com/generate_204")
+		w.Header().Set("proxy-ping-mode", "keepalive")
+		w.Header().Set("subscriptions-sort-type", "ping")
+		w.Header().Set("subscription-ping-onopen-enabled", "1")
+		w.Header().Set("subscription-autoconnect", "1")
+		w.Header().Set("subscription-autoconnect-type", "lowestdelay")
+	case clientFamilyIncy:
+		w.Header().Set("no-limit-enabled", "1")
+		if res.DefaultFragment.Enabled() {
+			w.Header().Set("fragmentation-enable", "1")
+			w.Header().Set("fragmentation-packets", strings.TrimSpace(res.DefaultFragment.Packets))
+			w.Header().Set("fragmentation-length", strings.TrimSpace(res.DefaultFragment.Length))
+			w.Header().Set("fragmentation-interval", strings.TrimSpace(res.DefaultFragment.Interval))
+		}
 	}
 	if res.Access == nil {
 		return

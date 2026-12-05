@@ -28,6 +28,10 @@ func xhttpRange(value string) error {
 }
 
 func buildXHTTPExtra(padding string, maxPost int, interval string, enableXmux bool, xmuxJSON string) (string, error) {
+	return buildXHTTPExtraV2(padding, maxPost, "", interval, false, enableXmux, xmuxJSON)
+}
+
+func buildXHTTPExtraV2(padding string, maxPost int, maxPostExpr string, interval string, noGRPCHeader bool, enableXmux bool, xmuxJSON string) (string, error) {
 	extra := make(map[string]any)
 	for key, value := range map[string]string{
 		"xPaddingBytes":        strings.TrimSpace(padding),
@@ -44,8 +48,16 @@ func buildXHTTPExtra(padding string, maxPost int, interval string, enableXmux bo
 	if maxPost < 0 || int64(maxPost) > 2147483647 {
 		return "", fmt.Errorf("sc_max_each_post_bytes must fit a nonnegative int32")
 	}
-	if maxPost > 0 {
+	if expr := strings.TrimSpace(maxPostExpr); expr != "" {
+		if err := xhttpRange(expr); err != nil {
+			return "", fmt.Errorf("scMaxEachPostBytes: %w", err)
+		}
+		extra["scMaxEachPostBytes"] = expr
+	} else if maxPost > 0 {
 		extra["scMaxEachPostBytes"] = maxPost
+	}
+	if noGRPCHeader {
+		extra["noGRPCHeader"] = true
 	}
 	if enableXmux {
 		var xmux map[string]json.RawMessage

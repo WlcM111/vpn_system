@@ -38,6 +38,10 @@ type RealityEndpoint struct {
 	Flow        string
 	Fingerprint string
 	Remarks     string
+
+	FragmentLength   string
+	FragmentInterval string
+	FragmentPackets  string
 }
 
 // BuildRealityVLESSURLFromEndpoint собирает vless://-ссылку для Reality.
@@ -46,6 +50,12 @@ type RealityEndpoint struct {
 // клиент не сможет пройти рукопожатие. Поэтому при их отсутствии возвращается
 // пустая строка: лучше не выдать ссылку вовсе, чем выдать заведомо нерабочую.
 func BuildRealityVLESSURLFromEndpoint(e RealityEndpoint, userUUID string) string {
+	return BuildRealityVLESSURLForClient(e, userUUID, clientFamilyHapp)
+}
+
+// BuildRealityVLESSURLForClient собирает vless://-ссылку Reality с учётом
+// формата фрагментации конкретного клиента (Happ, Incy, v2RayTun, Streisand).
+func BuildRealityVLESSURLForClient(e RealityEndpoint, userUUID string, family clientFamily) string {
 	if strings.TrimSpace(e.Address) == "" || strings.TrimSpace(userUUID) == "" {
 		return ""
 	}
@@ -94,6 +104,12 @@ func BuildRealityVLESSURLFromEndpoint(e RealityEndpoint, userUUID string) string
 	// ALPN для Reality не указываем: значение согласуется с сайтом-прикрытием
 	// при рукопожатии, и жёсткая фиксация здесь только ломает маскировку.
 
+	params = append(params, buildClientFragmentParams(family, FragmentConfig{
+		Length:   e.FragmentLength,
+		Interval: e.FragmentInterval,
+		Packets:  e.FragmentPackets,
+	})...)
+
 	remark := escapeFragment(remarks)
 	return "vless://" + userUUID + "@" + e.Address + ":" + strconv.Itoa(port) +
 		"?" + strings.Join(params, "&") + "#" + remark
@@ -114,4 +130,20 @@ func selectRealityForServer(endpoints []RealityEndpoint, serverKey string) (Real
 		}
 	}
 	return RealityEndpoint{}, false
+}
+
+// selectRealityEndpointsForServer возвращает все включённые Reality-эндпоинты
+// конкретного узла в исходном порядке (sort_order, id) для поддержки
+// нескольких отпечатков/профилей (например, chrome + firefox резерв).
+func selectRealityEndpointsForServer(endpoints []RealityEndpoint, serverKey string) []RealityEndpoint {
+	if len(endpoints) == 0 || serverKey == "" {
+		return nil
+	}
+	var out []RealityEndpoint
+	for _, e := range endpoints {
+		if e.ServerKey == serverKey {
+			out = append(out, e)
+		}
+	}
+	return out
 }

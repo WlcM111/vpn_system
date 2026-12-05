@@ -70,6 +70,11 @@ type SubscriptionFeedResult struct {
 	// клиент получает его в теле подписки (Happ/Incy, см.
 	// routingHeaderPayload).
 	RoutingB64 string
+
+	// ClientFamily и DefaultFragment задаются при HTTP-выдаче подписки, чтобы
+	// выставить анти-DPI заголовки конкретного клиента (Happ, Incy, v2RayTun, Streisand).
+	ClientFamily    clientFamily
+	DefaultFragment FragmentConfig
 }
 
 func resolveTrialServer(configured string) string {
@@ -107,6 +112,10 @@ func NewService(repo *Repository, producer *commonkafka.Producer, cfg ServiceCon
 }
 
 func (s *Service) RenderSubscriptionFeedDetailed(ctx context.Context, token string, group clientGroup) (*SubscriptionFeedResult, error) {
+	return s.RenderSubscriptionFeedForClient(ctx, token, group, clientFamilyUnknown)
+}
+
+func (s *Service) RenderSubscriptionFeedForClient(ctx context.Context, token string, group clientGroup, family clientFamily) (*SubscriptionFeedResult, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return nil, ErrAccessDenied
@@ -144,10 +153,9 @@ func (s *Service) RenderSubscriptionFeedDetailed(ctx context.Context, token stri
 		return nil, ErrAccessDenied
 	}
 
-	// Строки фида собираются блоками по серверам: профили эндпоинтов ЭТОГО
-	// сервера (Reality → XHTTP → Hysteria2 → CDN). Каждая ссылка получает UUID
-	// своего сервера — см. feed_builder.go.
-	lines, cdnServers := s.buildGroupedFeedLines(ctx, feedItems)
+	// Строки фида собираются блоками по серверам и с учётом порядка
+	// sort_order и формата фрагментации конкретного клиента.
+	lines, cdnServers, defaultFrag := s.buildGroupedFeedLinesForClient(ctx, feedItems, family)
 	if len(lines) == 0 {
 		return nil, ErrAccessDenied
 	}
@@ -168,12 +176,14 @@ func (s *Service) RenderSubscriptionFeedDetailed(ctx context.Context, token stri
 	// Результат собирается ПОСЛЕ вычисления contentType и routingB64: обе
 	// величины нужны здесь, а объявлены выше по потоку выполнения.
 	result := &SubscriptionFeedResult{
-		ContentType: contentType,
-		Access:      access,
-		Uplink:      trafficUp,
-		Downlink:    trafficDown,
-		CDNNodes:    len(cdnServers),
-		RoutingB64:  routingB64,
+		ContentType:     contentType,
+		Access:          access,
+		Uplink:          trafficUp,
+		Downlink:        trafficDown,
+		CDNNodes:        len(cdnServers),
+		RoutingB64:      routingB64,
+		ClientFamily:    family,
+		DefaultFragment: defaultFrag,
 	}
 
 	switch s.cfg.FeedFormat {
@@ -391,7 +401,7 @@ func (s *Service) buildUserProfilesWithHysteria(base kafkacontracts.VPNNodeUserP
 	// Reality: отдельный inbound на своём порту, мимо nginx. Optional=true —
 	// на узлах, где инбаунд ещё не поднят, агент пропустит профиль и не
 	// провалит всю команду синхронизации.
-	if endpoint, ok := selectRealityForServer(realityEndpoints, serverKey); ok {
+	for _, endpoint := range selectRealityEndpointsForServer(realityEndpoints, serverKey) {
 		if inbound := strings.TrimSpace(endpoint.InboundTag); inbound != "" {
 			realityProfile := base
 			realityProfile.InboundTag = inbound

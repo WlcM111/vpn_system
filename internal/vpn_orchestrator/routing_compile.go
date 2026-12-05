@@ -31,6 +31,16 @@ const (
 	clientGroupXray clientGroup = "xray"
 )
 
+type clientFamily string
+
+const (
+	clientFamilyUnknown   clientFamily = ""
+	clientFamilyHapp      clientFamily = "happ"
+	clientFamilyIncy      clientFamily = "incy"
+	clientFamilyStreisand clientFamily = "streisand"
+	clientFamilyV2RayTun  clientFamily = "v2raytun"
+)
+
 // Стандартные гео-базы (те же, что в профиле по умолчанию Happ).
 // Нужны, потому что активация профиля гейтится успешной загрузкой гео-файлов.
 const (
@@ -90,13 +100,17 @@ func manifestVersionStamp(m *RoutingManifest) int64 {
 
 // detectClientGroup определяет формат роутинга для запроса.
 // Приоритет: явный параметр ?c= (его проставляет бот по выбору пользователя),
-// затем User-Agent, затем безопасный дефолт.
+// затем X-Client, User-Agent, затем безопасный дефолт.
 func detectClientGroup(r *http.Request) clientGroup {
 	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("c"))) {
 	case "happ", "incy":
 		return clientGroupHapp
 	case "xray", "v2raytun", "streisand":
 		return clientGroupXray
+	}
+
+	if strings.Contains(strings.ToLower(strings.TrimSpace(r.Header.Get("X-Client"))), "incy") {
+		return clientGroupHapp
 	}
 
 	ua := strings.ToLower(r.UserAgent())
@@ -110,6 +124,51 @@ func detectClientGroup(r *http.Request) clientGroup {
 
 	// Неизвестный клиент: Xray-JSON — более распространённый формат.
 	return clientGroupXray
+}
+
+// detectClientFamily определяет точное семейство VPN-клиента.
+// Когда бот передаёт групповую подсказку (?c=happ или ?c=xray), семейство
+// дополнительно уточняется по заголовкам X-Client и User-Agent, чтобы Happ и
+// Incy (или v2RayTun и Streisand) получили свой нативный формат параметров.
+func detectClientFamily(r *http.Request) clientFamily {
+	c := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("c")))
+	xClient := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Client")))
+	ua := strings.ToLower(r.UserAgent())
+
+	switch c {
+	case "incy":
+		return clientFamilyIncy
+	case "v2raytun":
+		return clientFamilyV2RayTun
+	case "streisand":
+		return clientFamilyStreisand
+	case "happ":
+		if strings.Contains(xClient, "incy") || strings.Contains(ua, "incy") {
+			return clientFamilyIncy
+		}
+		return clientFamilyHapp
+	case "xray":
+		if strings.Contains(ua, "streisand") {
+			return clientFamilyStreisand
+		}
+		return clientFamilyV2RayTun
+	}
+
+	if strings.Contains(xClient, "incy") {
+		return clientFamilyIncy
+	}
+	switch {
+	case strings.Contains(ua, "incy"):
+		return clientFamilyIncy
+	case strings.Contains(ua, "happ"):
+		return clientFamilyHapp
+	case strings.Contains(ua, "streisand"):
+		return clientFamilyStreisand
+	case strings.Contains(ua, "v2raytun"), strings.Contains(ua, "v2ray"), strings.Contains(ua, "xray"):
+		return clientFamilyV2RayTun
+	default:
+		return clientFamilyUnknown
+	}
 }
 
 // ---------------------------------------------------------------------------

@@ -42,6 +42,11 @@ type HysteriaEndpoint struct {
 	// InboundTag — тег Hysteria2-инбаунда Xray на ноде; пусто — отдельный
 	// сервер Hysteria2 с HTTP-аутентификацией через агента.
 	InboundTag string
+
+	// Mport и HopInterval задают UDP port-hopping (например, "20000-32000", 30s)
+	// для защиты QUIC от блокировки статического порта 443 операторами.
+	Mport       string
+	HopInterval int
 }
 
 // hysteriaConfigEnabled — глобальный рубильник выдачи Hysteria (env).
@@ -98,6 +103,12 @@ func BuildHysteriaURL(e HysteriaEndpoint, userUUID string) string {
 	if e.ObfsType != "" && e.ObfsPassword != "" {
 		params = append(params, "obfs="+url.QueryEscape(e.ObfsType))
 		params = append(params, "obfs-password="+url.QueryEscape(e.ObfsPassword))
+	}
+	if mport := strings.TrimSpace(e.Mport); mport != "" && validateHysteriaMport(mport) == nil {
+		params = append(params, "mport="+mport)
+	}
+	if e.HopInterval > 0 {
+		params = append(params, "mportHopInt="+strconv.Itoa(e.HopInterval))
 	}
 
 	return "hysteria2://" + url.QueryEscape(userUUID) + "@" + e.Address + ":" + strconv.Itoa(port) +

@@ -22,15 +22,18 @@ type AdminRealityEndpointRequest struct {
 	SortOrder  *int   `json:"sort_order,omitempty"`
 	InboundTag string `json:"inbound_tag,omitempty"`
 
-	Address     string `json:"address"`
-	Port        *int   `json:"port,omitempty"`
-	ServerName  string `json:"server_name"`
-	PublicKey   string `json:"public_key"`
-	ShortID     string `json:"short_id,omitempty"`
-	SpiderX     string `json:"spider_x,omitempty"`
-	Flow        string `json:"flow,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	Remarks     string `json:"remarks,omitempty"`
+	Address          string `json:"address"`
+	Port             *int   `json:"port,omitempty"`
+	ServerName       string `json:"server_name"`
+	PublicKey        string `json:"public_key"`
+	ShortID          string `json:"short_id,omitempty"`
+	SpiderX          string `json:"spider_x,omitempty"`
+	Flow             string `json:"flow,omitempty"`
+	Fingerprint      string `json:"fingerprint,omitempty"`
+	Remarks          string `json:"remarks,omitempty"`
+	FragmentLength   string `json:"fragment_length,omitempty"`
+	FragmentInterval string `json:"fragment_interval,omitempty"`
+	FragmentPackets  string `json:"fragment_packets,omitempty"`
 }
 
 // ListEnabledRealityEndpoints возвращает включённые Reality-эндпоинты,
@@ -42,7 +45,8 @@ func (r *Repository) ListEnabledRealityEndpoints(ctx context.Context) ([]Reality
 	rows, err := r.pool.Query(queryCtx, `
 		SELECT
 			reality_key, COALESCE(server_key, ''), enabled, sort_order, inbound_tag,
-			address, port, server_name, public_key, short_id, spider_x, flow, fingerprint, remarks
+			address, port, server_name, public_key, short_id, spider_x, flow, fingerprint, remarks,
+			fragment_length, fragment_interval, fragment_packets
 		FROM vpn_reality_endpoints
 		WHERE enabled = TRUE
 		ORDER BY sort_order, id
@@ -59,6 +63,7 @@ func (r *Repository) ListEnabledRealityEndpoints(ctx context.Context) ([]Reality
 			&e.RealityKey, &e.ServerKey, &e.Enabled, &e.SortOrder, &e.InboundTag,
 			&e.Address, &e.Port, &e.ServerName, &e.PublicKey, &e.ShortID,
 			&e.SpiderX, &e.Flow, &e.Fingerprint, &e.Remarks,
+			&e.FragmentLength, &e.FragmentInterval, &e.FragmentPackets,
 		); err != nil {
 			return nil, err
 		}
@@ -71,6 +76,15 @@ func (r *Repository) ListEnabledRealityEndpoints(ctx context.Context) ([]Reality
 func (r *Repository) UpsertAdminRealityEndpoint(ctx context.Context, req AdminRealityEndpointRequest) error {
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+
+	fragCfg := FragmentConfig{
+		Length:   req.FragmentLength,
+		Interval: req.FragmentInterval,
+		Packets:  req.FragmentPackets,
+	}
+	if err := fragCfg.Validate(); err != nil {
+		return err
+	}
 
 	enabled := true
 	if req.Enabled != nil {
@@ -95,14 +109,16 @@ func (r *Repository) UpsertAdminRealityEndpoint(ctx context.Context, req AdminRe
 	_, err := r.pool.Exec(queryCtx, `
 		INSERT INTO vpn_reality_endpoints (
 			reality_key, server_key, enabled, sort_order, inbound_tag,
-			address, port, server_name, public_key, short_id, spider_x, flow, fingerprint, remarks
+			address, port, server_name, public_key, short_id, spider_x, flow, fingerprint, remarks,
+			fragment_length, fragment_interval, fragment_packets
 		) VALUES (
 			$1, $2, $3, $4, $5,
 			$6, $7, $8, $9, $10,
 			COALESCE(NULLIF($11, ''), '/'),
 			COALESCE(NULLIF($12, ''), 'xtls-rprx-vision'),
 			COALESCE(NULLIF($13, ''), 'chrome'),
-			COALESCE(NULLIF($14, ''), 'reality')
+			COALESCE(NULLIF($14, ''), 'reality'),
+			$15, $16, $17
 		)
 		ON CONFLICT (reality_key) DO UPDATE SET
 			server_key = EXCLUDED.server_key,
@@ -118,11 +134,15 @@ func (r *Repository) UpsertAdminRealityEndpoint(ctx context.Context, req AdminRe
 			flow = EXCLUDED.flow,
 			fingerprint = EXCLUDED.fingerprint,
 			remarks = EXCLUDED.remarks,
+			fragment_length = EXCLUDED.fragment_length,
+			fragment_interval = EXCLUDED.fragment_interval,
+			fragment_packets = EXCLUDED.fragment_packets,
 			updated_at = now()
 	`,
 		req.RealityKey, serverKey, enabled, sortOrder, req.InboundTag,
 		req.Address, port, req.ServerName, req.PublicKey, req.ShortID,
 		req.SpiderX, req.Flow, req.Fingerprint, req.Remarks,
+		fragCfg.Length, fragCfg.Interval, fragCfg.Packets,
 	)
 	return err
 }
