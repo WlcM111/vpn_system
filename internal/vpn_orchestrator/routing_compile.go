@@ -21,7 +21,9 @@ import (
 // Xray-JSON доставляется заголовком `routing` (base64). Профиль Happ/Incy —
 // deeplink'ом в теле подписки (.../onadd/): он даёт АВТО-АКТИВАЦИЮ профиля,
 // то есть пользователю не нужно ничего включать руками. В заголовок профиль
-// Happ/Incy не дублируется — см. routingHeaderPayload.
+// Happ/Incy не дублируется — см. routingHeaderPayload. Профиль Happ/Incy
+// выключается полем манифеста happ_profile: любой профиль заставляет эти
+// клиенты скачивать геофайлы.
 // ============================================================================
 
 type clientGroup string
@@ -331,8 +333,11 @@ func happValues(in []string) []string {
 // compileHappRoutingB64 собирает профиль в формате Happ/Incy.
 // Name держим стабильным: клиенты обновляют профиль с тем же именем,
 // а не плодят дубликаты при каждом обновлении подписки.
+//
+// Пустая строка — профиль не отдаётся: манифеста нет, правил нет или
+// профиль выключен полем happ_profile (тогда Happ/Incy не качают геофайлы).
 func compileHappRoutingB64(m *RoutingManifest) string {
-	if m == nil {
+	if !m.happProfileEnabled() {
 		return ""
 	}
 

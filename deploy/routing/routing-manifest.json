@@ -1,6 +1,7 @@
 {
   "version": 5,
   "name": "House VPN RU",
+  "happ_profile": false,
   "dns": {
     "domestic_ip": "77.88.8.8",
     "domestic_doh": "https://77.88.8.8/dns-query",

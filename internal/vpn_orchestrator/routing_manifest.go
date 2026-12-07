@@ -35,6 +35,16 @@ type RoutingManifest struct {
 		RemoteDoH   string `json:"remote_doh"`
 	} `json:"dns"`
 
+	// HappProfile — отдавать ли профиль маршрутизации Happ/Incy в теле
+	// подписки (deeplink .../routing/onadd/). Любой такой профиль заставляет
+	// Happ и Incy скачивать геофайлы: при добавлении профиля и при каждом
+	// обновлении подписки (по документации Happ — не чаще раза в неделю),
+	// даже если правила геофайлы не используют. false — профиль не отдаётся,
+	// и из-за подписки клиенты геофайлы не качают; уже установленный у клиента
+	// профиль остаётся как есть. Поле не задано — профиль отдаётся.
+	// На Xray-клиентов (заголовок routing) поле не влияет.
+	HappProfile *bool `json:"happ_profile,omitempty"`
+
 	DirectDomains []string `json:"direct_domains"`
 	DirectIPs     []string `json:"direct_ips"`
 	ProxyDomains  []string `json:"proxy_domains"`
@@ -51,6 +61,11 @@ type RoutingManifest struct {
 		GeoIPURL    string   `json:"geoip_url"`
 		GeoSiteURL  string   `json:"geosite_url"`
 	} `json:"geo_rules"`
+}
+
+// happProfileEnabled сообщает, отдавать ли профиль Happ/Incy (см. HappProfile).
+func (m *RoutingManifest) happProfileEnabled() bool {
+	return m != nil && (m.HappProfile == nil || *m.HappProfile)
 }
 
 // hasRules сообщает, есть ли в манифесте хоть одно правило. Пустой манифест

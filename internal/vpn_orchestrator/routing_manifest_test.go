@@ -103,6 +103,54 @@ func TestCompileXrayRouting(t *testing.T) {
 	})
 }
 
+// Поле happ_profile выключает только профиль Happ/Incy. Без поля профиль
+// отдаётся, как раньше; правила для Xray-клиентов не зависят от поля.
+func TestHappProfileSwitch(t *testing.T) {
+	on, off := true, false
+	cases := []struct {
+		name string
+		val  *bool
+		want bool
+	}{
+		{"поле не задано — профиль отдаётся", nil, true},
+		{"happ_profile=true — профиль отдаётся", &on, true},
+		{"happ_profile=false — профиля нет", &off, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := manifestWithDirect("domain:example.ru")
+			m.HappProfile = tc.val
+			happB64 := compileHappRoutingB64(m)
+			if got := happB64 != ""; got != tc.want {
+				t.Fatalf("профиль собран: %v, ожидалось %v", got, tc.want)
+			}
+			if got := len(routingBodyLines(clientGroupHapp, happB64)) > 0; got != tc.want {
+				t.Fatalf("строки маршрутизации в подписке Happ: %v, ожидалось %v", got, tc.want)
+			}
+			if compileXrayRoutingB64(m) == "" {
+				t.Fatal("роутинг Xray не собрался")
+			}
+		})
+	}
+}
+
+func TestHappProfileSwitchFromJSON(t *testing.T) {
+	var m RoutingManifest
+	if err := json.Unmarshal([]byte(`{"happ_profile": false, "direct_domains": ["domain:example.ru"]}`), &m); err != nil {
+		t.Fatalf("не разбирается: %v", err)
+	}
+	if compileHappRoutingB64(&m) != "" {
+		t.Fatal(`"happ_profile": false не выключил профиль Happ/Incy`)
+	}
+	var legacy RoutingManifest
+	if err := json.Unmarshal([]byte(`{"direct_domains": ["domain:example.ru"]}`), &legacy); err != nil {
+		t.Fatalf("не разбирается: %v", err)
+	}
+	if compileHappRoutingB64(&legacy) == "" {
+		t.Fatal("без поля happ_profile профиль должен отдаваться, как раньше")
+	}
+}
+
 func TestCompileHappRouting(t *testing.T) {
 	t.Run("nil даёт пустой результат", func(t *testing.T) {
 		if got := compileHappRoutingB64(nil); got != "" {

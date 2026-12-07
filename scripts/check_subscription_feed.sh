@@ -8,7 +8,8 @@
 # клиенты Xray (v2RayTun, Streisand) и Happ/Incy, и выводит:
 #   - каждую строку подписки: протокол, адрес и название;
 #   - что все адреса принадлежат серверу каскада (по умолчанию cas-main-1);
-#   - адреса геофайлов в профиле маршрутизации Happ/Incy и его LastUpdated.
+#   - что в подписке Happ/Incy нет профиля маршрутизации (.../routing/...):
+#     такой профиль заставляет эти клиенты скачивать геофайлы.
 # Ссылка (токен) пользователя не выводится. Ничего не меняет.
 
 set +x
@@ -19,7 +20,6 @@ readonly SCRIPT_NAME="check_subscription_feed.sh"
 KEEP="cas-main-1"
 PG_CONTAINER="vpn-platform-postgres"
 FEED_LOCAL="${HV_FEED_LOCAL:-http://127.0.0.1:8084}"
-GEO_MIRROR="geo.race-src.com"
 
 say() { printf '%s\n' "$*" >&2; }
 die() {
@@ -77,8 +77,8 @@ code_h="$(printf 'url = "%s"\n' "$FEED_LOCAL/sub/$token?c=happ" | curl -s --nopr
 [ "$code_x" = 200 ] || die "оркестратор ответил $code_x на запрос подписки"
 [ "$code_h" = 200 ] || die "оркестратор ответил $code_h на запрос подписки Happ"
 
-KEEP="$KEEP" HOSTS="$hosts" GEO_MIRROR="$GEO_MIRROR" TMPD="$tmp" python3 -I - <<'PY'
-import base64, json, os, sys, urllib.parse
+KEEP="$KEEP" HOSTS="$hosts" TMPD="$tmp" python3 -I - <<'PY'
+import base64, os, sys, urllib.parse
 
 tmp = os.environ["TMPD"]
 keep_hosts = {h.strip().lower() for h in os.environ["HOSTS"].splitlines() if h.strip()}
@@ -105,29 +105,25 @@ if not lines:
     ok = False
     print("  ✗ подписка пуста")
 
-happ_lines = decode(open(os.path.join(tmp, "happ.b"), "rb").read()).splitlines()
-profile = None
-for l in happ_lines:
-    if l.startswith("happ://routing/onadd/"):
-        b = l[len("happ://routing/onadd/"):]
-        profile = json.loads(base64.b64decode(b + "=" * (-len(b) % 4)))
-        break
-print("Профиль маршрутизации Happ/Incy:")
-if profile is None:
-    print("  ✗ профиля нет в подписке")
-    ok = False
+happ_lines = [l for l in decode(open(os.path.join(tmp, "happ.b"), "rb").read()).splitlines() if "://" in l]
+routing = [l for l in happ_lines if "://routing/" in l or "://autorouting/" in l]
+servers = [l for l in happ_lines if l not in routing]
+bad = sorted({(urllib.parse.urlsplit(l).hostname or "").lower() for l in servers} - keep_hosts)
+print("Подписка Happ/Incy:")
+if servers and not bad:
+    print("  ✓ строк серверов: %d, все — %s" % (len(servers), os.environ["KEEP"]))
 else:
-    mirror = os.environ["GEO_MIRROR"]
-    for k in ("Geoipurl", "Geositeurl"):
-        v = profile.get(k, "")
-        mark = "✗" if mirror in v else "✓"
-        if mirror in v:
-            ok = False
-        print("  %s %s = %s" % (mark, k, v))
-    print("    LastUpdated = %s" % profile.get("LastUpdated", ""))
+    ok = False
+    print("  ✗ строк серверов: %d, чужие адреса: %s" % (len(servers), ", ".join(bad) or "—"))
+if routing:
+    ok = False
+    for l in routing:
+        print("  ✗ профиль маршрутизации: %s… — Happ/Incy будут качать геофайлы" % l[:40])
+else:
+    print("  ✓ профиля маршрутизации нет — Happ и Incy не качают геофайлы из-за подписки")
 
 if ok:
-    print("Итог: в подписке только сервер %s, геофайлы — со стандартных адресов." % os.environ["KEEP"])
+    print("Итог: в подписке только сервер %s, профиля маршрутизации с геофайлами нет." % os.environ["KEEP"])
 else:
     print("Итог: есть отклонения (отмечены ✗).")
     sys.exit(1)

@@ -87,26 +87,28 @@ func TestShippedManifestCoversRequiredServices(t *testing.T) {
 	}
 }
 
-// Раздача геофайлов с собственного зеркала (geo.race-src.com) снята. Боевой
-// манифест не должен ссылаться на свои адреса: зеркала больше нет, и профиль
-// Happ/Incy с такими ссылками не смог бы загрузить геофайлы. Клиент получает
-// стандартные адреса — те же, что в профиле Happ по умолчанию.
-func TestShippedManifestUsesStandardGeoFiles(t *testing.T) {
+// Раздача геофайлов снята целиком. Своего зеркала (geo.race-src.com) больше
+// нет, а профиль Happ/Incy в подписке не отдаётся: любой такой профиль
+// заставляет Happ и Incy скачивать геофайлы при добавлении и при обновлении
+// подписки. Xray-клиенты по-прежнему получают свои правила в заголовке routing.
+func TestShippedManifestSendsNoHappProfile(t *testing.T) {
 	m := loadShippedManifest(t)
 	if m.GeoRules.GeoIPURL != "" || m.GeoRules.GeoSiteURL != "" {
 		t.Fatalf("в манифесте остались свои адреса геофайлов: geoip_url=%q geosite_url=%q",
 			m.GeoRules.GeoIPURL, m.GeoRules.GeoSiteURL)
 	}
-	happ := decodeHapp(t, compileHappRoutingB64(&m))
-	if happ.Geoipurl != happGeoIPURL || happ.Geositeurl != happGeoSiteURL {
-		t.Fatalf("профиль Happ: Geoipurl=%q Geositeurl=%q, ожидались стандартные %q и %q",
-			happ.Geoipurl, happ.Geositeurl, happGeoIPURL, happGeoSiteURL)
+	if m.HappProfile == nil || *m.HappProfile {
+		t.Fatal("happ_profile должен быть false: профиль Happ/Incy заставляет клиентов качать геофайлы")
 	}
-	// Ссылки на геофайлы изменились — клиенты Happ обновят профиль и
-	// перекачают геобазы, только если метка LastUpdated выросла. Метка
-	// выводится из version, поэтому версия обязана быть поднята (была 4).
-	if m.Version < 5 {
-		t.Fatalf("version = %d: после смены адресов геофайлов версию нужно поднять", m.Version)
+	happB64 := compileHappRoutingB64(&m)
+	if happB64 != "" {
+		t.Fatal("профиль Happ/Incy собрался, хотя happ_profile=false")
+	}
+	if lines := routingBodyLines(clientGroupHapp, happB64); len(lines) != 0 {
+		t.Fatalf("в подписку Happ/Incy попадают строки маршрутизации: %v", lines)
+	}
+	if compileXrayRoutingB64(&m) == "" {
+		t.Fatal("роутинг Xray-клиентов пропал — happ_profile на него влиять не должен")
 	}
 }
 
@@ -114,6 +116,10 @@ func TestShippedManifestUsesStandardGeoFiles(t *testing.T) {
 // Профиль должен собираться для обеих групп клиентов.
 func TestShippedManifestCompilesWithGlobalProxy(t *testing.T) {
 	m := loadShippedManifest(t)
+	// В боевом манифесте профиль Happ/Incy выключен (happ_profile=false), но
+	// если его включат обратно, он обязан собираться правильно.
+	on := true
+	m.HappProfile = &on
 	happ := decodeHapp(t, compileHappRoutingB64(&m))
 	if happ.GlobalProxy != "true" {
 		t.Errorf("GlobalProxy = %q: несовпавший трафик должен идти через VPN", happ.GlobalProxy)
