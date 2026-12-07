@@ -4,8 +4,9 @@
 Platega, какие гарантии он даёт, что означают статусы заказа и что делать,
 когда заказ требует решения человека.
 
-Источник контракта API — официальная документация https://docs.platega.io
-(проверено 2026-11-05, редакция документации от 2026-10-27): авторизация,
+Источник контракта API — официальная документация https://docs.platega.com
+(прежний адрес docs.platega.io перенаправляет туда; проверено 2026-12-07):
+базовый адрес API `https://api.payplatform.cc`, авторизация,
 «Создание платежной ссылки с заданным методом», «Проверка статуса оплаты
 платежа», «Колбэки — общая информация», колбэки CONFIRMED / CANCELED /
 CHARGEBACKED / PARTIALLY_REFUNDED / DISPUTED, схемы PaymentMethodInt,
@@ -107,7 +108,7 @@ CreateTransactionRequest, TransactionStatusResponse, CallbackPayload.
 | `PLATEGA_MERCHANT_ID` | да* | — | ID мерчанта (UUID) |
 | `PLATEGA_SECRET` | да* | — | API-ключ |
 | `PLATEGA_PAYMENT_METHOD` | нет | `2` | PaymentMethodInt: 2 СБП QR, 3 ЕРИП, 11 карты, 12 международная, 13 крипто, 14 Sberpay |
-| `PLATEGA_API_BASE` | нет | `https://app.platega.io` | адрес API |
+| `PLATEGA_API_BASE` | нет | `https://api.payplatform.cc` | адрес API (для серверов в Европе документация предлагает `https://api.eu.payplatform.cc`) |
 | `PLATEGA_RETURN_URL` | нет | адрес из команды бота | куда вернуть покупателя |
 | `PLATEGA_FAILED_URL` | нет | = адрес возврата | куда вернуть при неуспехе |
 | `PLATEGA_RECONCILE_TICK` | нет | `30s` | период воркера сверки |
@@ -119,6 +120,20 @@ billing пишет ошибку в журнал и тоже не включае�
 
 Ключи записывает `scripts/setup_platega_env.sh` (скрытый ввод, проверка
 настоящим парсером Docker Compose, резервная копия, атомарная замена).
+
+Подключение на Центре одной командой — `scripts/connect_platega.sh`: спрашивает
+ключи тем же `setup_platega_env.sh`, до перезапуска проверяет их в самой
+Platega (`GET /transaction/<случайный UUID>`: 404 — ключи приняты, 401/403 —
+нет, тогда сервисы не перезапускаются), пересоздаёт billing-service и
+tg-bot-gateway и проверяет, что Platega включена и колбэк отвечает через
+nginx.
+
+Тестовый платёж — `scripts/platega_test_payment.sh`: отправляет ту же команду,
+что бот после выбора «Способ 1 - рекомендуемый», печатает ссылку на оплату и
+следит за путём платежа до начисления подписки и команды ноде. Тестового
+режима у Platega нет: платёж настоящий (тариф на 30 дней по цене
+`PLAN_MONTHLY_PRICE_RUB`), покупатель получает подписку как при обычной
+покупке.
 
 В ЛК Platega (Настройки → Callback URLs) указывается
 `https://<PUBLIC_DOMAIN>/webhooks/platega`. Колбэк проверяется по заголовкам

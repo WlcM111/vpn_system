@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "name": "House VPN RU",
   "dns": {
     "domestic_ip": "77.88.8.8",
@@ -337,8 +337,6 @@
   "geo_rules": {
     "enabled": false,
     "direct_sites": [],
-    "direct_ips": [],
-    "geoip_url": "https://geo.race-src.com/geo/geoip.dat",
-    "geosite_url": "https://geo.race-src.com/geo/geosite.dat"
+    "direct_ips": []
   }
 }

@@ -3,8 +3,9 @@
 #   1. Генерация PKI (CA, серверный PKCS12 keystore/truststore, клиентский
 #      сертификат для нод) для шифрования трафика Kafka (mTLS на внешнем
 #      порту 19092).
-#   2. Прописывание настроек Kafka SSL, TRIAL_SERVER=RO и включение транспортов
-#      (Reality, Hysteria2, XHTTP) в .env (с резервной копией, атомарно).
+#   2. Прописывание настроек Kafka SSL, TRIAL_SERVER=cas-main-1 (каскад США)
+#      и включение транспортов (Reality, Hysteria2, XHTTP) в .env (с
+#      резервной копией, атомарно).
 #   3. Закрытие лишних открытых портов в UFW и ограничение доступа к
 #      Docker-порту Kafka 19092 через цепочку DOCKER-USER только для белых IP
 #      нод (с systemd-юнитом).
@@ -237,7 +238,7 @@ declare -A WANT=(
 	[KAFKA_TLS_DIR]="$TLS_DIR"
 	[KAFKA_SSL_PASSWORD]="$SSL_PASS"
 	[KAFKA_SSL_CLIENT_AUTH]=required
-	[TRIAL_SERVER]=RO
+	[TRIAL_SERVER]=cas-main-1
 	[SUBSCRIPTION_DEFAULT_COUNTRY]=RO
 	[CDN_CONFIG_ENABLED]=true
 	[HYSTERIA_CONFIG_ENABLED]=true

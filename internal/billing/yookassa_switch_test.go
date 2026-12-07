@@ -50,3 +50,17 @@ func TestPlategaCreateFailedNotificationRespectsYooKassaSwitch(t *testing.T) {
 		}
 	}
 }
+
+// Ошибка создания платежа YooKassa предлагает «Способ 1», только если Platega
+// сейчас принимает оплату.
+func TestYooKassaCreateFailedMessageRespectsPlategaAvailability(t *testing.T) {
+	on := yooKassaCreateFailedMessage(true)
+	if !strings.Contains(on, methodLabelPlatega) || !strings.Contains(on, methodLabelYooKassa) {
+		t.Errorf("Platega on: %q", on)
+	}
+	off := yooKassaCreateFailedMessage(false)
+	if strings.Contains(off, methodLabelPlatega) || !strings.Contains(off, methodLabelYooKassa) ||
+		!strings.Contains(strings.ToLower(off), "деньги не списывались") {
+		t.Errorf("Platega off: %q", off)
+	}
+}

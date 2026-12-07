@@ -408,21 +408,25 @@ func (r *Repository) ActivatePaidTx(ctx context.Context, tx pgx.Tx, telegramID i
 	// Журнал начислений — источник инварианта «один платёж = одно начисление».
 	// Пишем ДО обновления срока: конфликт по UNIQUE означает, что этот платёж
 	// уже учтён, и продлевать второй раз нельзя.
+	//
+	// Интервал начисления — тот, на который реально продлевается подписка:
+	// от GREATEST(expires_at, now) — той же базы, что в UPDATE ниже (строка
+	// уже заблокирована getStateForUpdateTx). Раньше в журнал писалось
+	// now..now+N дней, и для продления действующей подписки запись не
+	// совпадала с фактическим сроком.
 	if paymentID != "" {
 		tag, gErr := tx.Exec(ctx, `
 			INSERT INTO subscription_grants (
 				telegram_id, source, business_key, duration_days,
 				effective_from, effective_until, granted_at
 			)
-			VALUES (
-				$1::bigint,
-				'paid',
-				$2::text,
-				$3::int,
-				$4::timestamptz,
-				$4::timestamptz + make_interval(days => $3::int),
-				$4::timestamptz
-			)
+			SELECT $1::bigint, 'paid', $2::text, $3::int,
+			       b.base, b.base + make_interval(days => $3::int), $4::timestamptz
+			FROM (
+				SELECT GREATEST(COALESCE(expires_at, $4::timestamptz), $4::timestamptz) AS base
+				FROM user_subscriptions
+				WHERE telegram_id = $1::bigint
+			) b
 			ON CONFLICT (telegram_id, source, business_key) DO NOTHING
 		`, telegramID, paymentID, durationDays, now)
 		if gErr != nil {

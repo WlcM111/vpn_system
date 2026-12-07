@@ -16,7 +16,7 @@ import (
 //	PLATEGA_ENABLED               рубильник (по умолчанию включён при заданных ключах; false/0 выключает)
 //	PLATEGA_MERCHANT_ID           UUID мерчанта (ЛК Platega → Настройки)
 //	PLATEGA_SECRET                API-ключ
-//	PLATEGA_API_BASE              адрес API, по умолчанию https://app.platega.io
+//	PLATEGA_API_BASE              адрес API, по умолчанию https://api.payplatform.cc
 //	PLATEGA_PAYMENT_METHOD        код способа оплаты (PaymentMethodInt), по умолчанию 2 (СБП QR)
 //	PLATEGA_RETURN_URL            адрес возврата после оплаты (необязательно)
 //	PLATEGA_FAILED_URL            адрес возврата при неуспехе (необязательно)

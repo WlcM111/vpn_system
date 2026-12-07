@@ -49,6 +49,19 @@ func testCreateRequest() CreateRequest {
 	}
 }
 
+// Базовый адрес по умолчанию — тот, что указан в документации (раздел
+// «Авторизация» на docs.platega.com). Прежний app.platega.io там больше не
+// упоминается; возврат к нему — регрессия.
+func TestDefaultBaseURLIsDocumentedHost(t *testing.T) {
+	if DefaultBaseURL != "https://api.payplatform.cc" {
+		t.Fatalf("DefaultBaseURL = %q, по документации https://api.payplatform.cc", DefaultBaseURL)
+	}
+	cfg := Config{BaseURL: DefaultBaseURL, MerchantID: testMerchant, Secret: testSecret, PaymentMethod: MethodSBPQR}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("конфигурация с адресом по умолчанию не проходит проверку: %v", err)
+	}
+}
+
 func TestConfigValidate(t *testing.T) {
 	const secret = "SECRET-VALUE-123"
 	good := Config{BaseURL: DefaultBaseURL, MerchantID: testMerchant, Secret: secret, PaymentMethod: MethodSBPQR}
@@ -76,7 +89,7 @@ func TestConfigValidate(t *testing.T) {
 }
 
 // Контракт POST /transaction/process: путь, заголовки, тело — как в
-// документации (docs.platega.io, «Создание платежной ссылки с заданным
+// документации (docs.platega.com, «Создание платежной ссылки с заданным
 // методом»).
 func TestCreateTransactionContract(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -248,7 +261,7 @@ func TestCreateTransactionRejectsBadInput(t *testing.T) {
 	}
 }
 
-// Контракт GET /transaction/{id} (docs.platega.io, «Проверка статуса оплаты
+// Контракт GET /transaction/{id} (docs.platega.com, «Проверка статуса оплаты
 // платежа», схема TransactionStatusResponse).
 func TestGetTransactionContract(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

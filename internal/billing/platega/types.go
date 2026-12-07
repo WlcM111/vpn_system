@@ -10,8 +10,8 @@ import (
 
 // Status — статус транзакции Platega в терминах API.
 //
-// Источник: https://docs.platega.io (схемы PaymentStatus и статус платежа в
-// колбэке; проверено 2026-11-05, редакция документации от 2026-10-27).
+// Источник: https://docs.platega.com (схема PaymentStatus, статус платежа в
+// колбэке и в ответе GET /transaction/{id}; проверено 2026-12-07).
 // PENDING возвращает только GET /transaction/{id}: в колбэках он не приходит.
 type Status string
 

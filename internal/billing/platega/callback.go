@@ -21,9 +21,9 @@ var ErrCallbackMalformed = errors.New("platega: malformed callback")
 
 // Callback — колбэк Platega о смене статуса транзакции.
 //
-// Источник: https://docs.platega.io, разделы «Колбэки — общая информация» и
+// Источник: https://docs.platega.com, разделы «Колбэки — общая информация» и
 // CONFIRMED/CANCELED/CHARGEBACKED/PARTIALLY_REFUNDED/DISPUTED (проверено
-// 2026-11-05). Тело: id (UUID), amount (number), currency, status, payload
+// 2026-12-07). Тело: id (UUID), amount (number), currency, status, payload
 // (обязательные), paymentMethod (integer), paymentLinkId, subscriptionId,
 // nextChargeAt (необязательные).
 //

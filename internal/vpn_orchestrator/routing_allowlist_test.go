@@ -87,6 +87,29 @@ func TestShippedManifestCoversRequiredServices(t *testing.T) {
 	}
 }
 
+// Раздача геофайлов с собственного зеркала (geo.race-src.com) снята. Боевой
+// манифест не должен ссылаться на свои адреса: зеркала больше нет, и профиль
+// Happ/Incy с такими ссылками не смог бы загрузить геофайлы. Клиент получает
+// стандартные адреса — те же, что в профиле Happ по умолчанию.
+func TestShippedManifestUsesStandardGeoFiles(t *testing.T) {
+	m := loadShippedManifest(t)
+	if m.GeoRules.GeoIPURL != "" || m.GeoRules.GeoSiteURL != "" {
+		t.Fatalf("в манифесте остались свои адреса геофайлов: geoip_url=%q geosite_url=%q",
+			m.GeoRules.GeoIPURL, m.GeoRules.GeoSiteURL)
+	}
+	happ := decodeHapp(t, compileHappRoutingB64(&m))
+	if happ.Geoipurl != happGeoIPURL || happ.Geositeurl != happGeoSiteURL {
+		t.Fatalf("профиль Happ: Geoipurl=%q Geositeurl=%q, ожидались стандартные %q и %q",
+			happ.Geoipurl, happ.Geositeurl, happGeoIPURL, happGeoSiteURL)
+	}
+	// Ссылки на геофайлы изменились — клиенты Happ обновят профиль и
+	// перекачают геобазы, только если метка LastUpdated выросла. Метка
+	// выводится из version, поэтому версия обязана быть поднята (была 4).
+	if m.Version < 5 {
+		t.Fatalf("version = %d: после смены адресов геофайлов версию нужно поднять", m.Version)
+	}
+}
+
 // Всё, что не в списке, обязано уходить в VPN: у Happ это GlobalProxy=true.
 // Профиль должен собираться для обеих групп клиентов.
 func TestShippedManifestCompilesWithGlobalProxy(t *testing.T) {

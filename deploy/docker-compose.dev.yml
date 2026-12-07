@@ -166,7 +166,7 @@ services:
       PLATEGA_ENABLED: ${PLATEGA_ENABLED:-}
       PLATEGA_MERCHANT_ID: ${PLATEGA_MERCHANT_ID:-}
       PLATEGA_SECRET: ${PLATEGA_SECRET:-}
-      PLATEGA_API_BASE: ${PLATEGA_API_BASE:-https://app.platega.io}
+      PLATEGA_API_BASE: ${PLATEGA_API_BASE:-https://api.payplatform.cc}
       PLATEGA_PAYMENT_METHOD: ${PLATEGA_PAYMENT_METHOD:-2}
       PLATEGA_RETURN_URL: ${PLATEGA_RETURN_URL:-}
       PLATEGA_FAILED_URL: ${PLATEGA_FAILED_URL:-}
@@ -260,7 +260,9 @@ services:
       NODE_DEFAULT_MAX_USERS: ${NODE_DEFAULT_MAX_USERS:-400}
       NODE_DEFAULT_WEIGHT: ${NODE_DEFAULT_WEIGHT:-100}
       BALANCER_SOFT_OVERFLOW: ${BALANCER_SOFT_OVERFLOW:-true}
-      TRIAL_SERVER: ${TRIAL_SERVER:-RO}
+      # Пробная подписка — только каскад США (сервер cas-main-1). Румыния и
+      # Эстония выведены: аренда закончилась.
+      TRIAL_SERVER: ${TRIAL_SERVER:-cas-main-1}
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
       KAFKA_BROKERS: kafka:9092
       REDIS_ADDR: redis:6379

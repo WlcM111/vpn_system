@@ -4,10 +4,11 @@
 // то, как статус транзакции превращается в решение о заказе. Всё, что
 // касается хранения, транзакций и outbox, живёт в пакете billing.
 //
-// Контракт API взят из официальной документации https://docs.platega.io
-// (проверено 2026-11-05; редакция документации от 2026-10-27):
+// Контракт API взят из официальной документации https://docs.platega.com
+// (прежний адрес docs.platega.io перенаправляет туда; проверено 2026-12-07):
 //
-//	Базовый адрес:  https://app.platega.io/
+//	Базовый адрес:  https://api.payplatform.cc (для серверов в Европе
+//	                документация предлагает https://api.eu.payplatform.cc)
 //	Авторизация:    заголовки X-MerchantId (UUID) и X-Secret (API-ключ)
 //	Создание:       POST /transaction/process
 //	Статус:         GET  /transaction/{id}
@@ -35,8 +36,9 @@ import (
 	"time"
 )
 
-// DefaultBaseURL — базовый адрес API из документации.
-const DefaultBaseURL = "https://app.platega.io"
+// DefaultBaseURL — базовый адрес API из документации (раздел «Авторизация»).
+// Прежний адрес https://app.platega.io в документации больше не упоминается.
+const DefaultBaseURL = "https://api.payplatform.cc"
 
 // maxResponseBytes — предел чтения ответа API. Ответы создания и статуса
 // занимают сотни байт; лимит защищает от неожиданно большого тела.

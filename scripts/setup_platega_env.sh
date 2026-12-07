@@ -489,8 +489,13 @@ else
 	say ""
 	say "Адрес колбэка для ЛК Platega (Настройки → Callback URLs): https://<PUBLIC_DOMAIN>/webhooks/platega"
 fi
-say ""
-say "Эти параметры читает billing-service, а PLATEGA_MERCHANT_ID — ещё и tg-bot-gateway (проверка"
-say "доступности «Способа 1»): они вступят в силу, когда контейнеры будут пересозданы"
-say "(docker compose up -d --no-deps billing-service tg-bot-gateway; restart не перечитывает .env)."
-say "Сервисы не перезапускались. Дальше — шаги развёртывания из APPLY_DEPLOY_RU.md."
+# Под scripts/connect_platega.sh проверку ключей и пересоздание контейнеров
+# выполняет он сам — подсказка про ручные шаги не нужна.
+if [ -z "${HV_CONNECT_PLATEGA:-}" ]; then
+	say ""
+	say "Эти параметры читает billing-service, а PLATEGA_MERCHANT_ID — ещё и tg-bot-gateway (проверка"
+	say "доступности «Способа 1»): они вступят в силу, когда контейнеры будут пересозданы"
+	say "(docker compose up -d --no-deps billing-service tg-bot-gateway; restart не перечитывает .env)."
+	say "Сервисы не перезапускались. Проверить ключи в Platega и пересоздать оба контейнера —"
+	say "scripts/connect_platega.sh."
+fi

@@ -379,13 +379,25 @@ func (s *Service) finishYooKassaCreateError(ctx context.Context, orderID string,
 	}
 	if err := s.publishNotificationTx(saveCtx, tx, &kafkacontracts.TgNotification{
 		TelegramID: telegramID,
-		Message: "❌ Не удалось создать платёж " + methodLabelYooKassa + ". Деньги не списывались.\n\n" +
-			"Оплатите " + methodLabelPlatega + " или попробуйте этот способ ещё раз чуть позже 👇",
-		Keyboard: kafkacontracts.TgKeyboardPaymentMethod,
+		Message:    yooKassaCreateFailedMessage(s.platega != nil),
+		Keyboard:   kafkacontracts.TgKeyboardPaymentMethod,
 	}); err != nil {
 		return err
 	}
 	return tx.Commit(saveCtx)
+}
+
+// yooKassaCreateFailedMessage — текст пользователю, когда платёж YooKassa
+// создать не удалось. «Способ 1» предлагается, только если Platega принимает
+// оплату: иначе пользователь получил бы ответ «способ недоступен» на
+// рекомендованный ему же способ (зеркально plategaCreateFailedNotification).
+func yooKassaCreateFailedMessage(plategaAvailable bool) string {
+	if !plategaAvailable {
+		return "❌ Не удалось создать платёж " + methodLabelYooKassa + ". Деньги не списывались.\n\n" +
+			"Попробуйте этот способ ещё раз чуть позже 👇"
+	}
+	return "❌ Не удалось создать платёж " + methodLabelYooKassa + ". Деньги не списывались.\n\n" +
+		"Оплатите " + methodLabelPlatega + " или попробуйте этот способ ещё раз чуть позже 👇"
 }
 
 // yooKassaHTTPError — ответ YooKassa с кодом не 200/202.
