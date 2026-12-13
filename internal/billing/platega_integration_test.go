@@ -736,6 +736,87 @@ func TestPlategaVerificationMismatchGoesToReview(t *testing.T) {
 	}
 }
 
+// Комиссия Platega на плательщике: GET отдаёт сумму с комиссией
+// (89.00 → 97.00, как на Центре 09.12.2026). Подписка выдаётся, событие
+// несёт цену тарифа, сообщения о ручной проверке нет.
+func TestPlategaPayerCommissionGrants(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	cmd := checkoutCmd(kafkacontracts.BillingPaymentProviderPlatega)
+	if err := e.svc.HandleCreateSubscriptionCheckout(ctx, cmd); err != nil {
+		t.Fatal(err)
+	}
+	o := e.order(cmd.CommandID)
+	e.pg.mu.Lock()
+	e.pg.txs[o.PaymentID].status = "CONFIRMED"
+	e.pg.txs[o.PaymentID].amount = "97.0"
+	e.pg.mu.Unlock()
+	if err := e.svc.CheckPlategaPayment(ctx, cmd.CommandID, o.PaymentID, 1); err != nil {
+		t.Fatal(err)
+	}
+	got := e.order(cmd.CommandID)
+	if got.Status != "succeeded" || got.PaidAt == nil || got.ReviewReason != "" || got.ProviderStatus != "CONFIRMED" {
+		t.Fatalf("order %+v", got)
+	}
+	evs := e.events("billing.payment_succeeded")
+	if len(evs) != 1 || evs[0]["amount_value"] != "89.00" || evs[0]["payment_id"] != o.PaymentID {
+		t.Fatalf("events %v", evs)
+	}
+	for _, n := range e.notifications() {
+		if strings.Contains(n.Message, "ручной проверки") {
+			t.Fatalf("review notice sent: %+v", n)
+		}
+	}
+}
+
+// Заказ, ушедший в ручную проверку до исправления (amount_mismatch из-за
+// комиссии), возвращается на сверку командой из docs/payments-platega.md
+// (её же выполняет scripts/platega_recheck_review.sh) и получает подписку
+// обычным путём — ровно один раз.
+func TestPlategaReviewedCommissionOrderRecheckedGrantsOnce(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	cmd := checkoutCmd(kafkacontracts.BillingPaymentProviderPlatega)
+	if err := e.svc.HandleCreateSubscriptionCheckout(ctx, cmd); err != nil {
+		t.Fatal(err)
+	}
+	o := e.order(cmd.CommandID)
+	e.pg.mu.Lock()
+	e.pg.txs[o.PaymentID].status = "CONFIRMED"
+	e.pg.txs[o.PaymentID].amount = "97"
+	e.pg.mu.Unlock()
+	// Состояние, в котором заказы остались на Центре после старой проверки.
+	if _, err := e.pool.Exec(ctx, `UPDATE payments SET status = 'review_required', review_reason = 'amount_mismatch',
+		provider_status = 'CONFIRMED', next_check_at = NULL WHERE order_id = $1`, cmd.CommandID); err != nil {
+		t.Fatal(err)
+	}
+	// Воркер ручную очередь не трогает.
+	if err := e.svc.ReconcilePlatega(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.order(cmd.CommandID).Status; st != "review_required" {
+		t.Fatalf("status before recheck %s", st)
+	}
+	tag, err := e.pool.Exec(ctx, `UPDATE payments SET status = 'pending', review_reason = '', next_check_at = now(), updated_at = now()
+		WHERE order_id = $1 AND provider = 'platega' AND status = 'review_required' AND paid_at IS NULL`, cmd.CommandID)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("recheck update: %v rows=%d", err, tag.RowsAffected())
+	}
+	for i := 0; i < 2; i++ {
+		if err := e.svc.ReconcilePlatega(ctx); err != nil {
+			t.Fatal(err)
+		}
+		e.makeDue(cmd.CommandID) // повторный проход не должен выдать второй раз
+	}
+	got := e.order(cmd.CommandID)
+	if got.Status != "succeeded" || got.PaidAt == nil || got.ReviewReason != "" {
+		t.Fatalf("order after recheck %+v", got)
+	}
+	if n := len(e.events("billing.payment_succeeded")); n != 1 {
+		t.Fatalf("payment_succeeded events = %d", n)
+	}
+}
+
 func TestPlategaCanceledThenLateConfirmation(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()

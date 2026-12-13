@@ -186,9 +186,48 @@ func TestSchedules(t *testing.T) {
 	}
 }
 
+// Комиссия Platega на плательщике: Platega прибавляет её к счёту и
+// округляет вверх, поэтому оплачено больше суммы заказа. Реальные случаи с
+// Центра: 89.00 → 97.00 и 249.00 → 269.00. Подписка выдаётся; недоплата —
+// по-прежнему ручная проверка.
+func TestDecidePayerCommission(t *testing.T) {
+	now := t0.Add(2 * time.Minute)
+	cases := []struct {
+		name        string
+		order, paid int64
+		st          Status
+		want        LocalStatus
+		grant       bool
+		reason      string
+	}{
+		{"89 → 97 подтверждено", 8900, 9700, StatusConfirmed, LocalSucceeded, true, ""},
+		{"249 → 269 подтверждено", 24900, 26900, StatusConfirmed, LocalSucceeded, true, ""},
+		{"ровно сумма заказа", 8900, 8900, StatusConfirmed, LocalSucceeded, true, ""},
+		{"с комиссией, ещё не оплачено", 8900, 9612, StatusPending, LocalPending, false, ""},
+		{"с комиссией, отменено", 8900, 9700, StatusCanceled, LocalCanceled, false, ""},
+		{"недоплата на копейку", 8900, 8899, StatusConfirmed, LocalReviewRequired, false, "amount_mismatch"},
+		{"недоплата, ещё не оплачено", 24900, 20000, StatusPending, LocalReviewRequired, false, "amount_mismatch"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := snap(LocalPending)
+			s.AmountMinor = c.order
+			tx := txOf(c.st)
+			tx.AmountMinor = c.paid
+			d := Decide(s, tx, now)
+			if d.Status != c.want || d.Grant != c.grant || d.Reason != c.reason {
+				t.Fatalf("got status=%s grant=%v reason=%q, want %s/%v/%q", d.Status, d.Grant, d.Reason, c.want, c.grant, c.reason)
+			}
+			if c.grant && d.NotifyReview {
+				t.Fatal("review notice on a granted payment")
+			}
+		})
+	}
+}
+
 // Свойство: при любом порядке, дублях и опозданиях наблюдений подписка
 // выдаётся не более одного раза и только после наблюдения CONFIRMED с
-// совпадающими данными.
+// данными заказа и суммой не меньше суммы заказа.
 func TestDecideRandomSequences(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261105))
 	statuses := []Status{StatusPending, StatusConfirmed, StatusCanceled, StatusDisputed, StatusChargebacked, StatusPartiallyRefunded}
@@ -202,13 +241,16 @@ func TestDecideRandomSequences(t *testing.T) {
 		for step := 0; step < 12; step++ {
 			now = now.Add(time.Duration(rng.Intn(120)) * time.Minute)
 			tx := txOf(statuses[rng.Intn(len(statuses))])
-			if rng.Intn(15) == 0 {
-				tx.AmountMinor++ // изредка — несовпадение суммы
+			switch rng.Intn(15) {
+			case 0:
+				tx.AmountMinor-- // изредка — недоплата
+			case 1:
+				tx.AmountMinor += 800 // комиссия Platega на плательщике
 			}
 			d := Decide(s, tx, now)
 			if d.Grant {
 				grants++
-				if tx.Status != StatusConfirmed || tx.AmountMinor != s.AmountMinor {
+				if tx.Status != StatusConfirmed || tx.AmountMinor < s.AmountMinor {
 					t.Fatalf("grant on %s amount=%d", tx.Status, tx.AmountMinor)
 				}
 				sawConfirmed = true

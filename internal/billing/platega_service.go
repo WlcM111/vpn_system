@@ -537,7 +537,9 @@ func (s *Service) applyPlategaTransaction(ctx context.Context, orderID string, p
 		slog.Info("platega order transition",
 			"order_id", orderID, "payment_id", o.PaymentID,
 			"from", o.Status, "to", d.Status,
-			"provider_status", d.ProviderStatus, "grant", d.Grant, "reason", d.Reason)
+			"provider_status", d.ProviderStatus, "grant", d.Grant, "reason", d.Reason,
+			"order_amount", platega.FormatMinor(snap.AmountMinor),
+			"paid_amount", platega.FormatMinor(ptx.AmountMinor))
 	}
 
 	if d.Grant {

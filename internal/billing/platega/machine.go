@@ -19,6 +19,11 @@ import (
 // подтверждении (paid_at IS NULL). Повторный CONFIRMED (например, после
 // снятия спора DISPUTED → CONFIRMED) статус возвращает, но подписку повторно
 // не выдаёт.
+//
+// Сумма транзакции может быть больше суммы заказа: если в ЛК Platega комиссия
+// переложена на плательщика, Platega прибавляет её к счёту и округляет вверх
+// (заказ 89.00 → оплачено 97.00, 249.00 → 269.00). Подписка выдаётся, если
+// оплачено не меньше цены тарифа; см. verify.
 // ============================================================================
 
 // LocalStatus — статус заказа Platega в таблице payments.
@@ -43,8 +48,9 @@ const (
 	// (документация допускает CANCELED → CONFIRMED), поэтому проверки
 	// продолжаются с затухающей частотой.
 	LocalCanceled LocalStatus = "canceled"
-	// LocalReviewRequired — данные транзакции не совпали с заказом или
-	// переход недопустим. Автоматически из него не выходим.
+	// LocalReviewRequired — данные транзакции не совпали с заказом (другой
+	// id/payload/валюта или оплачено меньше суммы заказа) либо переход
+	// недопустим. Автоматически из него не выходим.
 	LocalReviewRequired LocalStatus = "review_required"
 	// LocalDisputed — по платежу открыт спор.
 	LocalDisputed LocalStatus = "disputed"
@@ -183,6 +189,13 @@ func Decide(s Snapshot, tx Transaction, now time.Time) Decision {
 }
 
 // verify сверяет транзакцию с заказом. Пустая строка — совпадает.
+//
+// Транзакция привязана к заказу идентификатором и payload из нашего же
+// запроса создания; сумму в запрос кладёт сервер из тарифа. Поэтому сумма
+// проверяется снизу: оплачено не меньше суммы заказа. Больше — нормальный
+// случай, когда комиссию Platega платит покупатель (в ЛК Platega она
+// прибавляется к счёту и округляется вверх). Меньше — недоплата, ручная
+// проверка (amount_mismatch).
 func verify(s Snapshot, tx Transaction) string {
 	if tx.ID != "" && !SameID(tx.ID, s.PaymentID) {
 		return "id_mismatch"
@@ -197,7 +210,7 @@ func verify(s Snapshot, tx Transaction) string {
 	if tx.Payload != "" && tx.Payload != expected {
 		return "payload_mismatch"
 	}
-	if tx.AmountMinor != s.AmountMinor {
+	if tx.AmountMinor < s.AmountMinor {
 		return "amount_mismatch"
 	}
 	if !strings.EqualFold(strings.TrimSpace(tx.Currency), strings.TrimSpace(s.Currency)) {

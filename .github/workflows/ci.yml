@@ -21,7 +21,9 @@ env:
   #
   # 1.26.11 закрывает GO-2026-6859 (падение HTTP/1-сервера из-за гонки
   # MaxBytesReader в net/http): на 1.26.10 govulncheck валил сборку.
-  GO_VERSION: "1.26.11"
+  # 1.26.12 закрывает GO-2026-7049, GO-2026-7051 и GO-2026-7052 (net/http,
+  # net/http/httputil): на 1.26.11 govulncheck валит сборку.
+  GO_VERSION: "1.26.12"
 
 jobs:
   sql-schema:
