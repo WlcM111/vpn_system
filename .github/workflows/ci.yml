@@ -28,7 +28,10 @@ env:
 jobs:
   sql-schema:
     name: SQL против схемы
-    runs-on: ubuntu-latest
+    # ubuntu-latest с ноября 2026 — Ubuntu 26.04, в её репозитории нет
+    # postgresql-16. Схему проверяем на Postgres 16, как в продакшене
+    # (postgres:16-alpine), поэтому задача закреплена на ubuntu-24.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Установить Postgres 16
