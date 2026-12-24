@@ -130,6 +130,14 @@ func (r *Repository) scanState(row pgx.Row) (*SubscriptionState, error) {
 	return &s, nil
 }
 
+// getStateForUpdateTx читает состояние подписки под блокировкой строки.
+//
+// Закончившийся период отдаётся как expired, но в базу это НЕ записывается:
+// закрывает подписку только тот, кто публикует событие для оркестратора, —
+// sweep-воркер или биллинг. Раньше закрытие записывалось прямо здесь, без
+// события: стоило человеку нажать кнопку в боте сразу после окончания, как
+// подписка закрывалась молча, sweep её больше не видел, а ключ на узлах
+// продолжал работать.
 func (r *Repository) getStateForUpdateTx(ctx context.Context, tx pgx.Tx, telegramID int64) (*SubscriptionState, error) {
 	row := tx.QueryRow(ctx, `
 		SELECT
@@ -155,55 +163,50 @@ func (r *Repository) getStateForUpdateTx(ctx context.Context, tx pgx.Tx, telegra
 	if err != nil {
 		return nil, fmt.Errorf("select subscription state: %w", err)
 	}
-
-	if err := r.expireIfNeededTx(ctx, tx, s); err != nil {
-		return nil, err
-	}
-
+	presentLapsedAsExpired(s, time.Now().UTC())
 	return s, nil
 }
 
-func (r *Repository) expireIfNeededTx(ctx context.Context, tx pgx.Tx, s *SubscriptionState) error {
-	now := time.Now().UTC()
-
-	shouldExpire := false
-	if (s.Status == StatusTrial || s.Status == StatusActive) && s.ExpiresAt != nil && !s.ExpiresAt.After(now) {
-		shouldExpire = true
+// presentLapsedAsExpired показывает закончившийся период как expired: и тексты
+// бота, и правила выдачи обязаны видеть, что доступа уже нет, даже если
+// sweep-воркер ещё не дошёл до этой строки.
+func presentLapsedAsExpired(s *SubscriptionState, now time.Time) {
+	lapsed := false
+	switch s.Status {
+	case StatusTrial, StatusActive:
+		lapsed = s.ExpiresAt != nil && !s.ExpiresAt.After(now)
+	case StatusGrace:
+		lapsed = s.GraceUntil != nil && !s.GraceUntil.After(now)
 	}
-	if s.Status == StatusGrace && s.GraceUntil != nil && !s.GraceUntil.After(now) {
-		shouldExpire = true
+	if !lapsed {
+		return
 	}
+	s.Status = StatusExpired
+	s.AutoRenewEnabled = false
+	s.CancelAtPeriodEnd = true
+	s.DaysLeft = 0
+}
 
-	if !shouldExpire {
-		return nil
-	}
-
+// closeLapsedPeriodTx закрывает в базе закончившийся период перед выдачей
+// нового. Вызывается только непосредственно перед продлением, в транзакции,
+// которая опубликует событие активации: узлам отзыв не нужен, а новый период
+// не должен унаследовать настройки прошлого (автопродление, статус «пробный»).
+func (r *Repository) closeLapsedPeriodTx(ctx context.Context, tx pgx.Tx, telegramID int64) error {
 	if _, err := tx.Exec(ctx, `
 		UPDATE user_subscriptions
-		SET status = $2,
+		SET status = 'expired',
 			auto_renew_enabled = false,
 			cancel_at_period_end = true,
 			access_rev = access_rev + 1,
 			updated_at = now()
 		WHERE telegram_id = $1
-	`, s.TelegramID, string(StatusExpired)); err != nil {
-		return fmt.Errorf("expire subscription: %w", err)
+		  AND (
+		        (status IN ('trial', 'active') AND expires_at <= now())
+		     OR (status = 'grace' AND grace_until <= now())
+		      )
+	`, telegramID); err != nil {
+		return fmt.Errorf("close lapsed period tx: %w", err)
 	}
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE subscription_tokens
-		SET expires_at = $2,
-			updated_at = now()
-		WHERE telegram_id = $1
-	`, s.TelegramID, now); err != nil {
-		return fmt.Errorf("expire token: %w", err)
-	}
-
-	s.Status = StatusExpired
-	s.AutoRenewEnabled = false
-	s.CancelAtPeriodEnd = true
-	s.DaysLeft = 0
-	s.AccessRev++
 	return nil
 }
 
@@ -435,6 +438,10 @@ func (r *Repository) ActivatePaidTx(ctx context.Context, tx pgx.Tx, telegramID i
 		if tag.RowsAffected() == 0 {
 			return s, false, nil
 		}
+	}
+
+	if err := r.closeLapsedPeriodTx(ctx, tx, telegramID); err != nil {
+		return nil, false, err
 	}
 
 	// Семантика: успешный платёж может только ВКЛЮЧИТЬ автопродление и сбросить

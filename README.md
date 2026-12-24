@@ -93,6 +93,11 @@ Auto-renewing subscriptions get a longer margin, because billing owns them
 during its retry and grace window — the sweep acts as a safety net rather than
 a competing mechanism.
 
+A reconcile pass compares what every node reports with what users are entitled
+to and sends commands only where they differ: a key the node lost is restored, a
+key without access behind it is revoked — even on a node that has already been
+removed from service ([ADR 0006](docs/adr/0006-state-based-node-reconcile.md)).
+
 ### VPN transport layer
 
 Every node offers three transports simultaneously, so blocking one does not

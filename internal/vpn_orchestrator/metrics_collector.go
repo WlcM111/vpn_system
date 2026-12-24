@@ -2,6 +2,8 @@ package vpn_orchestrator
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -24,6 +26,14 @@ type MetricsCollector struct {
 
 	kafkaBrokers []string
 	lagTargets   []lagTarget
+	// onlineNodes — узлы на связи по последнему сбору: очередь команд каждого
+	// из них входит в сбор отставания (см. collectKafkaLag).
+	onlineNodes []string
+
+	// backupDir — каталог резервных копий (см. backup_age.go); backupProblem —
+	// последняя ошибка проверки, чтобы не повторять её в журнале каждую минуту.
+	backupDir     string
+	backupProblem string
 }
 
 // Параметры TCP-проверки VPN-портов нод в collectNodes: таймаут одной
@@ -33,10 +43,17 @@ const (
 	nodeProbeParallelism = 16
 )
 
+// lagTarget — группа потребителей и топик, за отставанием которых следим.
 type lagTarget struct {
 	group string
 	topic string
 }
+
+// nodeAgentGroupPrefix — агент узла читает vpn.commands группой
+// vpn-node-agent-<node_id>.
+const nodeAgentGroupPrefix = "vpn-node-agent-"
+
+var errNoPartitions = errors.New("topic has no partitions")
 
 func NewMetricsCollector(pool *pgxpool.Pool, interval, heavyInterval, heartbeatTTL time.Duration, kafkaBrokers []string) *MetricsCollector {
 	if interval <= 0 {
@@ -62,6 +79,7 @@ func NewMetricsCollector(pool *pgxpool.Pool, interval, heavyInterval, heartbeatT
 			{"user-subscription-service", commonkafka.TopicSubscriptionCommands},
 			{"user-subscription-service", commonkafka.TopicBillingEvents},
 			{"crypto-billing-service", commonkafka.TopicCryptoCommands},
+			{"tg-bot-gateway", commonkafka.TopicTgNotifications},
 		},
 	}
 }
@@ -103,7 +121,9 @@ func (c *MetricsCollector) collectLight(ctx context.Context) {
 	if err := c.collectPostgresHealth(cctx); err != nil {
 		slog.Warn("[metrics] collect postgres health failed", "err", err)
 	}
-	c.collectKafkaLag(cctx)
+	if err := c.collectKafkaLag(cctx); err != nil {
+		slog.Warn("[metrics] collect kafka lag failed", "err", err)
+	}
 
 	commonmetrics.MetricsCollectorLastRun.Set(float64(time.Now().Unix()))
 }
@@ -115,8 +135,11 @@ func (c *MetricsCollector) collectHeavy(ctx context.Context) {
 	if err := c.collectSubscriptions(cctx); err != nil {
 		slog.Error("[metrics] collect subscriptions failed", "err", err)
 	}
-	if err := c.collectSubscriptionLifecycle(cctx); err != nil {
-		slog.Error("[metrics] collect subscription lifecycle failed", "err", err)
+	if err := c.collectSegments(cctx); err != nil {
+		slog.Error("[metrics] collect segments failed", "err", err)
+	}
+	if err := c.collectOverdueSubscriptions(cctx); err != nil {
+		slog.Error("[metrics] collect overdue subscriptions failed", "err", err)
 	}
 	if err := c.collectCryptoInvoices(cctx); err != nil {
 		slog.Warn("[metrics] collect crypto invoices failed", "err", err)
@@ -127,34 +150,40 @@ func (c *MetricsCollector) collectHeavy(ctx context.Context) {
 	if err := c.collectRenewedThisMonth(cctx); err != nil {
 		slog.Warn("[metrics] collect renewed this month failed", "err", err)
 	}
-	if err := c.collectSegments(cctx); err != nil {
-		slog.Warn("[metrics] collect segments failed", "err", err)
-	}
+	c.collectBackupAge()
 }
 
+// collectSegments раскладывает пользователей по тому, на каком основании у них
+// есть доступ. Статуса подписки для этого мало: бонусная кампания и реферальная
+// награда продлевают пробный период, оставляя статус «trial», а человеку без
+// оплат дают статус «active», — и панель показывала бонус как пробные и платные
+// подписки. Поэтому пробный период считается идущим по журналу начислений, а
+// платящий — по оплатам (тем же, что в scripts/bonus_campaign.sh).
 func (c *MetricsCollector) collectSegments(ctx context.Context) error {
 	rows, err := c.pool.Query(ctx, `
+		WITH payers AS (
+			SELECT telegram_id FROM subscription_grants WHERE source = 'paid'
+			UNION SELECT telegram_id FROM payments WHERE status = 'succeeded' AND checkout_type = 'subscription_purchase'
+			UNION SELECT telegram_id FROM crypto_invoices WHERE status = 'paid'
+		)
 		SELECT segment, count(*)
 		FROM (
 			SELECT
 				CASE
 					WHEN us.status = 'none' THEN 'never_started'
-					WHEN us.status IN ('trial','active','grace')
-					     AND (us.expires_at IS NULL OR us.expires_at <= now())
-					     THEN 'pending_revoke'
-					WHEN us.status = 'trial' AND EXISTS (
-						SELECT 1 FROM payments p
-						WHERE p.telegram_id = us.telegram_id AND p.status = 'succeeded'
-					) THEN 'trial_after_paid'
-					WHEN us.status = 'trial' THEN 'trial_new'
-					WHEN us.status IN ('active','grace') THEN 'paid_active'
-					WHEN us.status = 'expired' AND EXISTS (
-						SELECT 1 FROM payments p
-						WHERE p.telegram_id = us.telegram_id AND p.status = 'succeeded'
-					) THEN 'churned_paid'
-					ELSE 'churned_trial'
+					WHEN us.status = 'expired' AND p.telegram_id IS NOT NULL THEN 'churned_paid'
+					WHEN us.status = 'expired' THEN 'churned_trial'
+					WHEN COALESCE(CASE WHEN us.status = 'grace' THEN us.grace_until ELSE us.expires_at END, '-infinity') <= now()
+					     THEN CASE WHEN us.status = 'trial' THEN 'pending_revoke_trial' ELSE 'pending_revoke_paid' END
+					WHEN us.status = 'trial' AND NOT EXISTS (
+						SELECT 1 FROM subscription_grants g
+						WHERE g.telegram_id = us.telegram_id AND g.source = 'trial' AND g.effective_until <= now()
+					) THEN CASE WHEN p.telegram_id IS NOT NULL THEN 'trial_after_paid' ELSE 'trial_new' END
+					WHEN p.telegram_id IS NOT NULL THEN 'paid_active'
+					ELSE 'bonus'
 				END AS segment
 			FROM user_subscriptions us
+			LEFT JOIN payers p ON p.telegram_id = us.telegram_id
 		) t
 		GROUP BY segment
 	`)
@@ -163,15 +192,7 @@ func (c *MetricsCollector) collectSegments(ctx context.Context) error {
 	}
 	defer rows.Close()
 
-	found := map[string]float64{
-		"never_started":    0,
-		"trial_new":        0,
-		"trial_after_paid": 0,
-		"paid_active":      0,
-		"churned_trial":    0,
-		"churned_paid":     0,
-		"pending_revoke":   0,
-	}
+	found := make(map[string]float64)
 	for rows.Next() {
 		var segment string
 		var cnt float64
@@ -184,9 +205,58 @@ func (c *MetricsCollector) collectSegments(ctx context.Context) error {
 		return err
 	}
 
-	for segment, cnt := range found {
+	pendingTrial, pendingPaid := found["pending_revoke_trial"], found["pending_revoke_paid"]
+	for segment, cnt := range map[string]float64{
+		"never_started":    found["never_started"],
+		"trial_new":        found["trial_new"],
+		"trial_after_paid": found["trial_after_paid"],
+		"bonus":            found["bonus"],
+		"paid_active":      found["paid_active"],
+		"churned_trial":    found["churned_trial"],
+		"churned_paid":     found["churned_paid"],
+		"pending_revoke":   pendingTrial + pendingPaid,
+	} {
 		commonmetrics.SubscriptionsBySegment.WithLabelValues(segment).Set(cnt)
 	}
+
+	trialActive := found["trial_new"] + found["trial_after_paid"]
+	for _, l := range []struct {
+		kind, lifecycle string
+		value           float64
+	}{
+		{"trial", "active", trialActive},
+		{"trial", "expired", pendingTrial},
+		{"trial", "total", trialActive + pendingTrial},
+		{"trial", "churned", found["churned_trial"]},
+		{"bonus", "active", found["bonus"]},
+		{"paid", "active", found["paid_active"]},
+		{"paid", "expired", pendingPaid},
+		{"paid", "total", found["paid_active"] + pendingPaid},
+		{"paid", "churned", found["churned_paid"]},
+	} {
+		commonmetrics.SubscriptionsByLifecycle.WithLabelValues(l.kind, l.lifecycle).Set(l.value)
+	}
+	return nil
+}
+
+// collectOverdueSubscriptions считает подписки, которые давно закончились, но
+// не закрыты: обычно sweep-воркер закрывает их через 15–20 минут после
+// окончания, а с автопродлением — через 7 дней (его ведёт биллинг). Ненулевое
+// значение означает, что люди пользуются VPN без права на доступ.
+func (c *MetricsCollector) collectOverdueSubscriptions(ctx context.Context) error {
+	var overdue float64
+	if err := c.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM user_subscriptions
+		WHERE (
+		        status IN ('trial', 'active')
+		        AND expires_at <= now() - CASE WHEN auto_renew_enabled THEN interval '8 days' ELSE interval '1 hour' END
+		      )
+		   OR (status = 'grace' AND grace_until <= now() - interval '1 hour')
+	`).Scan(&overdue); err != nil {
+		return err
+	}
+	commonmetrics.SubscriptionsOverdue.Set(overdue)
 	return nil
 }
 
@@ -235,59 +305,6 @@ func (c *MetricsCollector) collectSubscriptions(ctx context.Context) error {
 		commonmetrics.SubscriptionsByStatus.WithLabelValues(status).Set(cnt)
 	}
 	return rows.Err()
-}
-
-func (c *MetricsCollector) collectSubscriptionLifecycle(ctx context.Context) error {
-	var (
-		trialActive, trialExpired float64
-		paidActive, paidExpired   float64
-		trialChurned, paidChurned float64
-	)
-
-	err := c.pool.QueryRow(ctx, `
-		SELECT
-			COUNT(*) FILTER (
-				WHERE status = 'trial' AND expires_at IS NOT NULL AND expires_at > now()
-			) AS trial_active,
-			COUNT(*) FILTER (
-				WHERE status = 'trial' AND (expires_at IS NULL OR expires_at <= now())
-			) AS trial_expired,
-			COUNT(*) FILTER (
-				WHERE status IN ('active', 'grace') AND expires_at IS NOT NULL AND expires_at > now()
-			) AS paid_active,
-			COUNT(*) FILTER (
-				WHERE status IN ('active', 'grace') AND (expires_at IS NULL OR expires_at <= now())
-			) AS paid_expired,
-			COUNT(*) FILTER (
-				WHERE status = 'expired' AND NOT EXISTS (
-					SELECT 1 FROM payments p
-					WHERE p.telegram_id = us.telegram_id AND p.status = 'succeeded'
-				)
-			) AS trial_churned,
-			COUNT(*) FILTER (
-				WHERE status = 'expired' AND EXISTS (
-					SELECT 1 FROM payments p
-					WHERE p.telegram_id = us.telegram_id AND p.status = 'succeeded'
-				)
-			) AS paid_churned
-		FROM user_subscriptions us
-	`).Scan(&trialActive, &trialExpired, &paidActive, &paidExpired, &trialChurned, &paidChurned)
-	if err != nil {
-		return err
-	}
-
-	commonmetrics.SubscriptionsByLifecycle.WithLabelValues("trial", "active").Set(trialActive)
-	commonmetrics.SubscriptionsByLifecycle.WithLabelValues("trial", "expired").Set(trialExpired)
-	commonmetrics.SubscriptionsByLifecycle.WithLabelValues("trial", "total").Set(trialActive + trialExpired)
-
-	commonmetrics.SubscriptionsByLifecycle.WithLabelValues("paid", "active").Set(paidActive)
-	commonmetrics.SubscriptionsByLifecycle.WithLabelValues("paid", "expired").Set(paidExpired)
-	commonmetrics.SubscriptionsByLifecycle.WithLabelValues("paid", "total").Set(paidActive + paidExpired)
-
-	commonmetrics.SubscriptionsByLifecycle.WithLabelValues("trial", "churned").Set(trialChurned)
-	commonmetrics.SubscriptionsByLifecycle.WithLabelValues("paid", "churned").Set(paidChurned)
-
-	return nil
 }
 
 // collectNodes — нагрузка, вместимость, живость нод (с различением «заблокировано»
@@ -342,7 +359,8 @@ func (c *MetricsCollector) collectNodes(ctx context.Context) error {
 	}
 
 	type nodeRow struct {
-		serverKey, country, title  string
+		serverKey, nodeID          string
+		country, title             string
 		enabled                    bool
 		maxUsers, activeUsers      int
 		lastHB                     *time.Time
@@ -355,7 +373,7 @@ func (c *MetricsCollector) collectNodes(ctx context.Context) error {
 	}
 
 	rows, err := c.pool.Query(ctx, `
-		SELECT s.server_key, s.country_code, s.title, s.enabled,
+		SELECT s.server_key, s.node_id, s.country_code, s.title, s.enabled,
 			s.max_users,
 			COALESCE(a.active_users, 0) AS active_users,
 			s.last_heartbeat_at,
@@ -375,7 +393,7 @@ func (c *MetricsCollector) collectNodes(ctx context.Context) error {
 	var nodes []nodeRow
 	for rows.Next() {
 		var n nodeRow
-		if err := rows.Scan(&n.serverKey, &n.country, &n.title, &n.enabled, &n.maxUsers, &n.activeUsers, &n.lastHB,
+		if err := rows.Scan(&n.serverKey, &n.nodeID, &n.country, &n.title, &n.enabled, &n.maxUsers, &n.activeUsers, &n.lastHB,
 			&n.onlineUsers, &n.uplinkBps, &n.downlinkBps, &n.bandwidthMbps, &n.publicHost, &n.port); err != nil {
 			rows.Close()
 			return err
@@ -430,6 +448,7 @@ func (c *MetricsCollector) collectNodes(ctx context.Context) error {
 		capacityTotal, activeTotal                                                   float64
 	)
 	now := time.Now()
+	c.onlineNodes = c.onlineNodes[:0]
 
 	for _, n := range nodes {
 		if !n.enabled {
@@ -446,7 +465,7 @@ func (c *MetricsCollector) collectNodes(ctx context.Context) error {
 		bwPct := 0.0
 		configured := 0.0
 		if n.bandwidthMbps > 0 {
-			bwPct = float64(n.uplinkBps+n.downlinkBps) / (float64(n.bandwidthMbps) * 1_000_000) * 100.0
+			bwPct = bandwidthShare(n.uplinkBps, n.downlinkBps, n.bandwidthMbps) * 100.0
 			configured = 1.0
 		}
 		commonmetrics.NodeBandwidthPercent.WithLabelValues(lbl...).Set(bwPct)
@@ -469,6 +488,9 @@ func (c *MetricsCollector) collectNodes(ctx context.Context) error {
 			commonmetrics.NodeHeartbeatAgeSeconds.WithLabelValues(lbl...).Set(age.Seconds())
 			if age <= c.heartbeatTTL {
 				hbAlive = true
+				if n.nodeID != "" {
+					c.onlineNodes = append(c.onlineNodes, n.nodeID)
+				}
 			}
 		} else {
 			commonmetrics.NodeHeartbeatAgeSeconds.WithLabelValues(lbl...).Set(-1)
@@ -594,34 +616,31 @@ func (c *MetricsCollector) collectCryptoRevenue(ctx context.Context) error {
 	return rows.Err()
 }
 
+// outboxDepthQuery считает только события, которые ещё не опубликованы.
+//
+// Каждый статус берётся своим подзапросом: так Postgres читает маленькие
+// частичные индексы (pending/retry, processing, failed). Прежний
+// GROUP BY status по всей таблице каждые 15 секунд полностью перечитывал
+// историю опубликованного за неделю — это была самая тяжёлая операция базы.
+const outboxDepthQuery = `
+	SELECT
+		(SELECT count(*) FROM event_outbox WHERE status = 'pending'),
+		(SELECT count(*) FROM event_outbox WHERE status = 'retry'),
+		(SELECT count(*) FROM event_outbox WHERE status = 'processing'),
+		(SELECT count(*) FROM event_outbox WHERE status = 'failed')
+`
+
 func (c *MetricsCollector) collectOutboxDepth(ctx context.Context) error {
-	rows, err := c.pool.Query(ctx, `
-		SELECT status, COUNT(*) FROM event_outbox GROUP BY status
-	`)
-	if err != nil {
+	var pending, retry, processing, failed float64
+	if err := c.pool.QueryRow(ctx, outboxDepthQuery).Scan(&pending, &retry, &processing, &failed); err != nil {
 		return err
 	}
-	defer rows.Close()
-
-	known := []string{"pending", "processing", "retry", "published", "failed"}
-	for _, s := range known {
-		commonmetrics.OutboxDepth.WithLabelValues(s).Set(0)
-	}
-
-	var failed float64
-	for rows.Next() {
-		var status string
-		var cnt float64
-		if err := rows.Scan(&status, &cnt); err != nil {
-			return err
-		}
-		commonmetrics.OutboxDepth.WithLabelValues(status).Set(cnt)
-		if status == "failed" {
-			failed = cnt
-		}
-	}
+	commonmetrics.OutboxDepth.WithLabelValues("pending").Set(pending)
+	commonmetrics.OutboxDepth.WithLabelValues("retry").Set(retry)
+	commonmetrics.OutboxDepth.WithLabelValues("processing").Set(processing)
+	commonmetrics.OutboxDepth.WithLabelValues("failed").Set(failed)
 	commonmetrics.OutboxFailedTotal.Set(failed)
-	return rows.Err()
+	return nil
 }
 
 func (c *MetricsCollector) collectPostgresHealth(ctx context.Context) error {
@@ -638,77 +657,115 @@ func (c *MetricsCollector) collectPostgresHealth(ctx context.Context) error {
 	return nil
 }
 
-func (c *MetricsCollector) collectKafkaLag(ctx context.Context) {
+// collectKafkaLag выставляет отставание групп потребителей — на нём держатся
+// алерты KafkaConsumerLagHigh и KafkaConsumerLagStuck. Кроме сервисов Центра
+// сюда входят узлы на связи: пока команда стоит в очереди узла, отозванный ключ
+// работает, а новый — ещё нет. Об узлах без связи сообщают алерты NodeDown и
+// NodeBlocked, их очередь не считается.
+func (c *MetricsCollector) collectKafkaLag(ctx context.Context) error {
 	if len(c.kafkaBrokers) == 0 {
-		return
+		return nil
 	}
 	client := &kafkago.Client{
 		Addr:      kafkago.TCP(c.kafkaBrokers...),
 		Transport: commonkafka.TransportFromEnv(),
 	}
 
-	for _, t := range c.lagTargets {
-		lag, err := fetchConsumerLag(ctx, client, t.group, t.topic)
+	targets := append([]lagTarget(nil), c.lagTargets...)
+	for _, nodeID := range c.onlineNodes {
+		targets = append(targets, lagTarget{nodeAgentGroupPrefix + nodeID, commonkafka.TopicVPNCommands})
+	}
+
+	var errs []error
+	lags := make(map[lagTarget]map[int]int64, len(targets))
+	for _, t := range targets {
+		lag, err := fetchConsumerLag(ctx, client, t)
 		if err != nil {
-			slog.Debug("[metrics] kafka lag fetch failed", "group", t.group, "topic", t.topic, "err", err)
+			errs = append(errs, fmt.Errorf("group %s topic %s: %w", t.group, t.topic, err))
 			continue
 		}
+		lags[t] = lag
+	}
+
+	commonmetrics.KafkaConsumerLag.Reset()
+	for t, lag := range lags {
 		for partition, l := range lag {
-			commonmetrics.KafkaConsumerLag.
-				WithLabelValues(t.topic, t.group, strconv.Itoa(partition)).
-				Set(float64(l))
+			commonmetrics.KafkaConsumerLag.WithLabelValues(t.topic, t.group, strconv.Itoa(partition)).Set(float64(l))
 		}
 	}
+	return errors.Join(errs...)
 }
 
-func fetchConsumerLag(ctx context.Context, client *kafkago.Client, group, topic string) (map[int]int64, error) {
+// fetchConsumerLag считает отставание группы по партициям топика: последний
+// offset партиции минус закоммиченный группой.
+//
+// Партиции перечисляются явно: на запрос offset'ов с пустым списком партиций
+// брокер отвечает пустым списком, а не «всеми», — из-за этого метрики раньше не
+// было вообще, и оба алерта молчали. Если группа в партиции ещё ничего не
+// закоммитила, отсчёт идёт от начала партиции: оттуда консьюмер и начнёт читать.
+func fetchConsumerLag(ctx context.Context, client *kafkago.Client, t lagTarget) (map[int]int64, error) {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	offsetsResp, err := client.OffsetFetch(cctx, &kafkago.OffsetFetchRequest{
-		GroupID: group,
-		Topics:  map[string][]int{topic: nil},
-	})
+	meta, err := client.Metadata(cctx, &kafkago.MetadataRequest{Topics: []string{t.topic}})
 	if err != nil {
 		return nil, err
 	}
-	committed := make(map[int]int64)
-	for _, p := range offsetsResp.Topics[topic] {
-		committed[p.Partition] = p.CommittedOffset
-	}
-	if len(committed) == 0 {
-		return nil, nil
-	}
-
-	reqOffsets := make(map[string][]kafkago.OffsetRequest)
-	for partition := range committed {
-		reqOffsets[topic] = append(reqOffsets[topic], kafkago.OffsetRequest{
-			Partition: partition,
-			Timestamp: kafkago.LastOffset,
-		})
-	}
-	listResp, err := client.ListOffsets(cctx, &kafkago.ListOffsetsRequest{
-		Topics: reqOffsets,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	lag := make(map[int]int64)
-	for _, po := range listResp.Topics[topic] {
-		last := po.LastOffset
-		comm, ok := committed[po.Partition]
-		if !ok {
+	var partitions []int
+	for _, topic := range meta.Topics {
+		if topic.Name != t.topic {
 			continue
 		}
-		if comm < 0 {
-			comm = 0
+		if topic.Error != nil {
+			return nil, topic.Error
 		}
-		l := last - comm
-		if l < 0 {
-			l = 0
+		for _, p := range topic.Partitions {
+			partitions = append(partitions, p.ID)
 		}
-		lag[po.Partition] = l
+	}
+	if len(partitions) == 0 {
+		return nil, errNoPartitions
+	}
+
+	fetched, err := client.OffsetFetch(cctx, &kafkago.OffsetFetchRequest{
+		GroupID: t.group,
+		Topics:  map[string][]int{t.topic: partitions},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if fetched.Error != nil {
+		return nil, fetched.Error
+	}
+	from := make(map[int]int64, len(partitions))
+	requests := make([]kafkago.OffsetRequest, 0, len(partitions))
+	for _, p := range fetched.Topics[t.topic] {
+		if p.Error != nil {
+			return nil, fmt.Errorf("committed offset of partition %d: %w", p.Partition, p.Error)
+		}
+		from[p.Partition] = p.CommittedOffset
+		requests = append(requests, kafkago.LastOffsetOf(p.Partition))
+		if p.CommittedOffset < 0 {
+			requests = append(requests, kafkago.FirstOffsetOf(p.Partition))
+		}
+	}
+
+	listed, err := client.ListOffsets(cctx, &kafkago.ListOffsetsRequest{
+		Topics: map[string][]kafkago.OffsetRequest{t.topic: requests},
+	})
+	if err != nil {
+		return nil, err
+	}
+	lag := make(map[int]int64, len(partitions))
+	for _, p := range listed.Topics[t.topic] {
+		if p.Error != nil {
+			return nil, fmt.Errorf("last offset of partition %d: %w", p.Partition, p.Error)
+		}
+		start := from[p.Partition]
+		if start < 0 {
+			start = p.FirstOffset
+		}
+		lag[p.Partition] = max(p.LastOffset-start, 0)
 	}
 	return lag, nil
 }

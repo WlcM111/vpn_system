@@ -138,10 +138,14 @@ func TestE2EBonusCampaignGrantsOnlyChurnedUsers(t *testing.T) {
 		if err := pool.QueryRow(ctx, `SELECT status, expires_at FROM user_subscriptions WHERE telegram_id=$1`, tg).Scan(&status, &expires); err != nil {
 			t.Fatal(err)
 		}
+		// Считаются только сообщения о бонусе: пробный период trial-churned-10d в
+		// сидах закончился, но не закрыт, и при закрытии человеку уходит ещё и
+		// сообщение об окончании.
 		var ledger, notifs int
 		if err := pool.QueryRow(ctx, `
 			SELECT (SELECT count(*) FROM subscription_grants WHERE telegram_id=$1 AND source='admin' AND business_key=$2),
-			       (SELECT count(*) FROM event_outbox WHERE topic='tg.notifications' AND message_key=$3 AND created_at >= $4)`,
+			       (SELECT count(*) FROM event_outbox WHERE topic='tg.notifications' AND message_key=$3 AND created_at >= $4
+			           AND payload->>'message' LIKE '%бонус уже начислен%')`,
 			tg, campaign, strconv.FormatInt(tg, 10), started).Scan(&ledger, &notifs); err != nil {
 			t.Fatal(err)
 		}

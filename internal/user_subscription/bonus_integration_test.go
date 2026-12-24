@@ -289,8 +289,10 @@ func TestBonusGrantDefersWhileBillingRenewalLive(t *testing.T) {
 			}
 			continue
 		}
-		if after.ledger != 0 || after.events != 0 || after.notifs != 0 || after.status == "active" ||
-			(after.expires.After(time.Now()) && !after.expires.Equal(before.expires)) {
+		// Отложено — значит не изменилось ничего: закончившаяся подписка, которую
+		// ещё продлевает биллинг (222), не закрывается и самим обращением к ней.
+		if after.ledger != 0 || after.events != 0 || after.notifs != 0 || after.status != before.status ||
+			!after.expires.Equal(before.expires) || after.accessRev != before.accessRev {
 			t.Fatalf("%d (%s): want deferred, before %+v after %+v", c.tg, c.status, before, after)
 		}
 	}

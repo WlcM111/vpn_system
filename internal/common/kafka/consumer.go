@@ -127,6 +127,10 @@ func RunConsumerWithDLT(ctx context.Context, reader *kafkago.Reader, serviceName
 		dlt = func(ctx context.Context, msg Message, cause error) error {
 			return publishDLT(ctx, dltProducer, dltTopic, msg, serviceName, cause)
 		}
+		// Ряд «dlt» заводится сразу, с нуля: алерт KafkaMessageInDLT смотрит на
+		// прирост счётчика, а появление ряда приростом не считается — первое
+		// после запуска сервиса сообщение в DLT осталось бы без алерта.
+		commonmetrics.KafkaConsumedTotal.WithLabelValues(reader.Config().Topic, "dlt")
 	}
 	return runConsumer(ctx, reader, serviceName, handle, dlt)
 }

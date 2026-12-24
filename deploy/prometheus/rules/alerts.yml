@@ -163,17 +163,20 @@ groups:
   - name: infrastructure
     interval: 30s
     rules:
+      # Метрику выставляет vpn-orchestrator по каталогу копий (BACKUP_DIR в
+      # docker-compose, на сервере — PG_BACKUP_DIR из .env). 0 — копий нет или
+      # каталог недоступен: алерт сработает и в этом случае.
       - alert: BackupMissing
         expr: time() - vpn_backup_last_success_timestamp_seconds > 108000
         for: 30m
         labels:
           severity: critical
         annotations:
-          summary: "Backup не создавался более 30 часов"
+          summary: "Нет свежей резервной копии базы"
           description: >-
-            Последний успешный backup был
-            {{ $value | humanizeDuration }} назад. Проверить:
-            journalctl -u vpn-backup.service -n 50
+            Больше 30 часов не появлялось новой копии базы, или каталог с
+            копиями недоступен. Проверить на Центре:
+            ls -lt /root/pg_backups | head; crontab -l | grep backup
 
       - alert: NodeBandwidthNotConfigured
         expr: vpn_platform_node_bandwidth_configured == 0
@@ -241,3 +244,58 @@ groups:
           description: >-
             {{ $value | printf "%.0f" }} сессий ждут блокировку дольше
             5 минут подряд.
+
+  # Забирается ли доступ после окончания и есть ли он у тех, кому положен.
+  # Метрики — sweep-воркер и сверка узлов (vpn-orchestrator, reconcile).
+  - name: access
+    interval: 30s
+    rules:
+      - alert: SubscriptionsNotClosed
+        expr: vpn_platform_subscriptions_overdue > 0
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Подписки закончились, но не закрыты"
+          description: >-
+            {{ $value | printf "%.0f" }} подписок закончились больше часа
+            назад, а доступ ещё открыт: воркер окончания в
+            user-subscription-service не работает. Проверить:
+            docker logs --since 1h vpn-platform-user-subscription-service
+
+      - alert: NodeKeysWithoutAccess
+        expr: vpn_platform_node_keys_stray > 0
+        for: 45m
+        labels:
+          severity: critical
+        annotations:
+          summary: "На узле {{ $labels.node_id }} живут ключи без доступа"
+          description: >-
+            Узел {{ $labels.node_id }} держит {{ $value | printf "%.0f" }}
+            ключей людей, у которых доступа нет, и сверка не смогла их снять
+            за 45 минут. Проверить:
+            docker logs --since 1h vpn-platform-vpn-orchestrator-service | grep reconcile
+
+      - alert: NodeKeysMissing
+        expr: vpn_platform_node_keys_missing > 0
+        for: 45m
+        labels:
+          severity: warning
+        annotations:
+          summary: "На узле {{ $labels.node_id }} нет ключей у людей с доступом"
+          description: >-
+            У {{ $value | printf "%.0f" }} человек есть доступ, а узел
+            {{ $labels.node_id }} их ключ не подтвердил или потерял, и повторная
+            отправка не помогает уже 45 минут: подключиться они не могут.
+
+      - alert: NodeReconcileStalled
+        expr: time() - vpn_platform_reconcile_last_run_timestamp > 3600
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Сверка узлов не выполняется"
+          description: >-
+            Последний удачный проход сверки узлов был больше часа назад:
+            потерянные команды и лишние ключи никто не исправляет. Проверить:
+            docker logs --since 1h vpn-platform-vpn-orchestrator-service | grep reconcile

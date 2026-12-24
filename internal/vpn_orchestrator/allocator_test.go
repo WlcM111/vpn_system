@@ -1,6 +1,9 @@
 package vpn_orchestrator
 
 import (
+	"bytes"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
@@ -306,5 +309,40 @@ func TestSortPoolItems(t *testing.T) {
 	// исходный срез не должен мутировать
 	if in[0].ItemKey != "c" {
 		t.Error("SortPoolItems изменил исходный срез")
+	}
+}
+
+// Переполненная страна — повод для одного предупреждения в час, а не для
+// строки на каждую выдачу: аллокатор вызывается на каждого пользователя.
+func TestAllocateWarnsAboutOverflowOncePerHour(t *testing.T) {
+	var log bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(prev)
+
+	now := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
+	items := []PoolItem{poolItem(1, "at-a", "at-1", "AT", 10), poolItem(2, "us-a", "us-1", "US", 20)}
+	a := NewAllocator(90*time.Second, true)
+	allocate := func(at time.Time) {
+		t.Helper()
+		got := itemKeys(a.Allocate(items, map[string][]ServerLoad{
+			"AT": {serverLoad("at-1", "AT", 442, 400, 100, time.Second, at)},
+			"US": {serverLoad("us-1", "US", 1000, 1000, 100, time.Second, at)},
+		}, noSticky, at))
+		if !equalStrings(got, []string{"at-a", "us-a"}) {
+			t.Fatalf("переполненные ноды выдаются, пока других нет: %v", got)
+		}
+	}
+	warnings := func() int { return strings.Count(log.String(), "all nodes over capacity") }
+
+	for i := 0; i < 500; i++ {
+		allocate(now.Add(time.Duration(i) * time.Second))
+	}
+	if n := warnings(); n != 2 {
+		t.Fatalf("предупреждений %d, ожидалось 2 (по одному на страну)", n)
+	}
+	allocate(now.Add(time.Hour))
+	if n := warnings(); n != 4 {
+		t.Fatalf("через час предупреждений %d, ожидалось 4", n)
 	}
 }

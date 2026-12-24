@@ -3,8 +3,16 @@ package vpn_orchestrator
 import (
 	"log/slog"
 	"sort"
+	"sync"
 	"time"
 )
+
+// overflowWarnInterval — как часто напоминать в журнале о стране, где все ноды
+// переполнены. Аллокатор вызывается на каждую выдачу подписки и на каждого
+// пользователя в сверке: без ограничения одна переполненная нода писала
+// десятки тысяч одинаковых строк в сутки. Загрузку нод показывает метрика
+// vpn_platform_node_load_percent.
+const overflowWarnInterval = time.Hour
 
 // Allocator выбирает, какие пул-айтемы и на каких нодах выдать пользователю.
 // Модель «пул серверов одной страны»: пользователь видит ОДИН профиль на страну
@@ -13,6 +21,9 @@ import (
 type Allocator struct {
 	heartbeatTTL time.Duration
 	softOverflow bool
+
+	mu             sync.Mutex
+	overflowWarned map[string]time.Time // страна → когда предупреждали
 }
 
 // NewAllocator создаёт балансировщик.
@@ -26,6 +37,21 @@ func NewAllocator(heartbeatTTL time.Duration, softOverflow bool) *Allocator {
 		heartbeatTTL = 90 * time.Second
 	}
 	return &Allocator{heartbeatTTL: heartbeatTTL, softOverflow: softOverflow}
+}
+
+// warnOverflow пишет о переполненной стране не чаще overflowWarnInterval.
+func (a *Allocator) warnOverflow(country string, nodes int, now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if last, ok := a.overflowWarned[country]; ok && now.Sub(last) < overflowWarnInterval {
+		return
+	}
+	if a.overflowWarned == nil {
+		a.overflowWarned = make(map[string]time.Time)
+	}
+	a.overflowWarned[country] = now
+	slog.Warn("vpn-orchestrator all nodes over capacity in country, using overflow (consider adding a node)",
+		"country", country, "overflow_nodes", nodes)
 }
 
 // SortPoolItems — стабильная сортировка по sort_order (для предсказуемого порядка в фиде).
@@ -111,8 +137,7 @@ func (a *Allocator) Allocate(items []PoolItem, servers map[string][]ServerLoad, 
 		if len(pool) == 0 {
 			// Все живые ноды страны переполнены.
 			if a.softOverflow && len(overflow) > 0 {
-				slog.Warn("vpn-orchestrator all nodes over capacity in country, using overflow (consider adding a node)",
-					"country", country, "overflow_nodes", len(overflow))
+				a.warnOverflow(country, len(overflow), now)
 				pool = overflow
 			} else {
 				// softOverflow выключен или живых нод нет вообще — страну пропускаем.

@@ -85,7 +85,7 @@ type ServerLoad struct {
 	OnlineUsers int
 
 	// UplinkBps/DownlinkBps — скорость трафика ноды на момент последнего
-	// heartbeat.
+	// heartbeat, БАЙТ в секунду.
 	UplinkBps   int64
 	DownlinkBps int64
 
@@ -147,10 +147,8 @@ func (s ServerLoad) LoadScore() float64 {
 	score := float64(conns+1) / float64(w)
 
 	if s.BandwidthMbps > 0 && s.MaxUsers > 0 {
-		capacityBps := float64(s.BandwidthMbps) * 1_000_000
-		usedBps := float64(s.UplinkBps + s.DownlinkBps)
-		if usedBps > 0 {
-			bwScore := usedBps / capacityBps * float64(s.MaxUsers+1) / float64(w)
+		if used := bandwidthShare(s.UplinkBps, s.DownlinkBps, s.BandwidthMbps); used > 0 {
+			bwScore := used * float64(s.MaxUsers+1) / float64(w)
 			if bwScore > score {
 				score = bwScore
 			}
@@ -158,6 +156,16 @@ func (s ServerLoad) LoadScore() float64 {
 	}
 
 	return score
+}
+
+// bandwidthShare — занятая доля канала (1.0 — канал занят полностью). Скорость
+// приходит от агента в байтах в секунду, полоса задана в мегабитах: без
+// множителя 8 загрузка канала занижалась в восемь раз. 0 — полоса не задана.
+func bandwidthShare(uplinkBytesPerSec, downlinkBytesPerSec int64, bandwidthMbps int) float64 {
+	if bandwidthMbps <= 0 {
+		return 0
+	}
+	return float64(uplinkBytesPerSec+downlinkBytesPerSec) * 8 / (float64(bandwidthMbps) * 1_000_000)
 }
 
 func (r *Repository) GetAccessByToken(ctx context.Context, token string) (*AccessState, error) {
@@ -445,6 +453,7 @@ func (r *Repository) DisableUserCredentialsTx(ctx context.Context, tx pgx.Tx, te
 		UPDATE vpn_user_node_credentials
 		SET enabled = false,
 		    access_rev = GREATEST(access_rev, $2),
+		    desired_hash = '',
 		    updated_at = now()
 		WHERE telegram_id = $1
 		RETURNING telegram_id, item_key, server_key, node_id, inbound_tag,
@@ -562,8 +571,12 @@ func (r *Repository) UpdateNodeHeartbeat(ctx context.Context, nodeID string, ser
 // NodeLoadReport — показатели нагрузки, приходящие в heartbeat.
 type NodeLoadReport struct {
 	OnlineUsers int
+	// UplinkBps/DownlinkBps — скорость в БАЙТАХ в секунду (так её считает
+	// агент; панель Grafana умножает на 8).
 	UplinkBps   int64
 	DownlinkBps int64
+	// AppliedProfiles — сколько профилей узел держит включёнными.
+	AppliedProfiles int
 }
 
 func (r *Repository) UpdateNodeHeartbeatTx(ctx context.Context, tx pgx.Tx, nodeID string, serverKey string, at time.Time, load NodeLoadReport) error {
@@ -573,10 +586,11 @@ func (r *Repository) UpdateNodeHeartbeatTx(ctx context.Context, tx pgx.Tx, nodeI
 		    online_users = $4,
 		    uplink_bps = $5,
 		    downlink_bps = $6,
+		    applied_profiles = $7,
 		    updated_at = now()
 		WHERE node_id = $1
 		  AND ($2 = '' OR server_key = $2)
-	`, nodeID, serverKey, at.UTC(), load.OnlineUsers, load.UplinkBps, load.DownlinkBps)
+	`, nodeID, serverKey, at.UTC(), load.OnlineUsers, load.UplinkBps, load.DownlinkBps, load.AppliedProfiles)
 	if err != nil {
 		return fmt.Errorf("update node heartbeat tx: %w", err)
 	}

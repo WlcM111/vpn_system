@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	commonmetrics "vpn-platform/internal/common/metrics"
+
+	"github.com/prometheus/client_golang/prometheus"
 	kafkago "github.com/segmentio/kafka-go"
 )
 
@@ -164,6 +167,42 @@ func TestConsumerCommitsAfterDLTSucceeds(t *testing.T) {
 	if poison != 20 {
 		t.Fatalf("poison message attempts = %d, want 20", poison)
 	}
+}
+
+// Алерт KafkaMessageInDLT смотрит на прирост счётчика, поэтому ряд обязан
+// появиться с нулём до первого сообщения в DLT.
+func TestDLTSeriesStartsAtZero(t *testing.T) {
+	const topic = "dlt.series.test"
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reader := NewReader([]string{"127.0.0.1:1"}, topic, "test")
+	defer func() { _ = reader.Close() }()
+	noop := func(context.Context, Message) error { return nil }
+	if err := RunConsumerWithDLT(ctx, reader, "test", noop, &Producer{}, topic+".dlt"); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(commonmetrics.KafkaConsumedTotal)
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["topic"] == topic && labels["status"] == "dlt" {
+				if v := m.GetCounter().GetValue(); v != 0 {
+					t.Fatalf("dlt = %v, want 0", v)
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("no dlt series before the first message")
 }
 
 func equal(a, b []int64) bool {

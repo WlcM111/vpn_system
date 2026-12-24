@@ -212,7 +212,10 @@ func accessAllowed(state *AccessState, now time.Time) bool {
 	}
 }
 
-func (s *Service) ensureUserCredentialsAndSyncTx(ctx context.Context, tx pgx.Tx, access *AccessState) ([]FeedItem, error) {
+// ensureUserCredentialsAndSyncTx приводит учётки пользователя к желаемому
+// составу и отправляет команды его узлам. onlyNodes ограничивает отправку
+// перечисленными узлами (reconcile чинит только разошедшиеся); nil — все узлы.
+func (s *Service) ensureUserCredentialsAndSyncTx(ctx context.Context, tx pgx.Tx, access *AccessState, onlyNodes map[string]struct{}) ([]FeedItem, error) {
 	items, err := s.selectBalancedItemsForAccess(ctx, access)
 	if err != nil {
 		return nil, err
@@ -226,16 +229,16 @@ func (s *Service) ensureUserCredentialsAndSyncTx(ctx context.Context, tx pgx.Tx,
 	// C1: публикация команд синхронизации — в той же транзакции. Ошибку публикации
 	// теперь ВОЗВРАЩАЕМ (а не только логируем): при провале вся транзакция
 	// откатывается, сообщение переобработается — так outbox-команда не потеряется.
-	if err := s.publishSyncCommands(ctx, tx, access, feedItems); err != nil {
+	if err := s.publishSyncCommands(ctx, tx, access, feedItems, onlyNodes); err != nil {
 		return nil, fmt.Errorf("publish sync commands tg=%d: %w", access.TelegramID, err)
 	}
 	return feedItems, nil
 }
 
 // ensureUserCredentialsAndSync — обёртка над Tx-версией для вызовов ВНЕ инбокс-
-// транзакции (admin HTTP, reconcile-воркер): открывает собственную транзакцию,
-// делегирует в ...Tx, коммитит. Так C1-атомарность (креды + outbox-команда)
-// сохраняется и для этих путей.
+// транзакции (admin HTTP): открывает собственную транзакцию, делегирует в
+// ...Tx, коммитит. Так C1-атомарность (креды + outbox-команда) сохраняется и
+// для этого пути. Reconcile ведёт свою транзакцию — см. reconcileSyncUser.
 func (s *Service) ensureUserCredentialsAndSync(ctx context.Context, access *AccessState) ([]FeedItem, error) {
 	tx, err := s.repo.pool.Begin(ctx)
 	if err != nil {
@@ -243,7 +246,7 @@ func (s *Service) ensureUserCredentialsAndSync(ctx context.Context, access *Acce
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	feedItems, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access)
+	feedItems, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -262,12 +265,8 @@ func (s *Service) ensureUserCredentials(ctx context.Context, access *AccessState
 	return s.repo.EnsureCredentialsForItems(ctx, access.TelegramID, access.AccessRev, items)
 }
 
-// selectBalancedItemsForAccess загружает пул-айтемы и метрики нод, затем:
-//  1. Для пробной подписки (status == "trial") ограничивает список одним
-//     сервером/локацией из настроек (TRIAL_SERVER, по умолчанию Румыния "RO").
-//  2. Через аллокатор выбирает по одному профилю на страну.
-//  3. Защищает подписку от массового выпадения стран при блокировке канала
-//     между центром в РФ и зарубежной нодой (PreserveCountriesOnMassDrop).
+// selectBalancedItemsForAccess загружает пул-айтемы и метрики нод и выбирает
+// профили пользователя (см. pickItems).
 func (s *Service) selectBalancedItemsForAccess(ctx context.Context, access *AccessState) ([]PoolItem, error) {
 	items, err := s.repo.ListEnabledPoolItems(ctx)
 	if err != nil {
@@ -277,23 +276,16 @@ func (s *Service) selectBalancedItemsForAccess(ctx context.Context, access *Acce
 		return nil, ErrNoPoolItems
 	}
 
-	var telegramID int64
-	isTrial := false
-	if access != nil {
-		telegramID = access.TelegramID
-		isTrial = strings.EqualFold(strings.TrimSpace(access.Status), "trial")
-	}
-
-	if isTrial {
-		items = FilterPoolItemsForTrial(items, resolveTrialServer(s.cfg.TrialServer))
-		if len(items) == 0 {
-			return nil, ErrNoPoolItems
-		}
-	}
-
 	servers, err := s.repo.LoadServersByCountry(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	var telegramID int64
+	status := ""
+	if access != nil {
+		telegramID = access.TelegramID
+		status = access.Status
 	}
 
 	sticky := func(itemKey string) string {
@@ -307,16 +299,36 @@ func (s *Service) selectBalancedItemsForAccess(ctx context.Context, access *Acce
 		return sk
 	}
 
-	// Аллокатор плюс защита от массового выпадения рабочих нод из подписки,
-	// если ТСПУ на стыке с центром временно заблокировал Kafka-heartbeat.
-	selected := s.allocator.AllocateWithMassDropProtection(items, servers, sticky, time.Now().UTC())
+	selected := s.pickItems(items, servers, status, sticky, time.Now().UTC())
 	if len(selected) == 0 {
 		return nil, ErrNoPoolItems
 	}
+	return selected, nil
+}
+
+// pickItems выбирает профили пользователя из уже загруженных данных — одно
+// правило для выдачи доступа и для сверки узлов:
+//  1. Для пробной подписки (status == "trial") ограничивает список одним
+//     сервером/локацией из настроек (TRIAL_SERVER, по умолчанию Румыния "RO").
+//  2. Через аллокатор выбирает по одному профилю на страну.
+//  3. Защищает подписку от массового выпадения стран при блокировке канала
+//     между центром в РФ и зарубежной нодой (PreserveCountriesOnMassDrop).
+func (s *Service) pickItems(items []PoolItem, servers map[string][]ServerLoad, status string, sticky stickyResolver, now time.Time) []PoolItem {
+	isTrial := strings.EqualFold(strings.TrimSpace(status), "trial")
+	if isTrial {
+		items = FilterPoolItemsForTrial(items, resolveTrialServer(s.cfg.TrialServer))
+		if len(items) == 0 {
+			return nil
+		}
+	}
+
+	// Аллокатор плюс защита от массового выпадения рабочих нод из подписки,
+	// если ТСПУ на стыке с центром временно заблокировал Kafka-heartbeat.
+	selected := s.allocator.AllocateWithMassDropProtection(items, servers, sticky, now)
 	if isTrial && len(selected) > 1 {
 		selected = selected[:1]
 	}
-	return selected, nil
+	return selected
 }
 
 // buildCDNProfile строит CDN-профиль пользователя для узла.
@@ -450,29 +462,14 @@ func (s *Service) buildUserProfilesWithHysteria(base kafkacontracts.VPNNodeUserP
 	return out
 }
 
-func (s *Service) publishSyncCommands(ctx context.Context, tx pgx.Tx, access *AccessState, feedItems []FeedItem) error {
+// publishSyncCommands отправляет узлам пользователя его профили и запоминает,
+// что именно отправлено (см. nodeTarget.Hash): по этой отметке reconcile не
+// повторяет команду, пока ничего не изменилось. onlyNodes ограничивает
+// отправку перечисленными узлами; nil — все узлы пользователя.
+func (s *Service) publishSyncCommands(ctx context.Context, tx pgx.Tx, access *AccessState, feedItems []FeedItem, onlyNodes map[string]struct{}) error {
 	if s.producer == nil {
 		return nil
 	}
-
-	byNode := make(map[string][]FeedItem)
-	serverByNode := make(map[string]string)
-	for _, item := range feedItems {
-		nodeID := item.PoolItem.NodeID
-		if nodeID == "" {
-			continue
-		}
-		byNode[nodeID] = append(byNode[nodeID], item)
-		serverByNode[nodeID] = item.PoolItem.ServerKey
-	}
-
-	// Эндпоинты берём ТЕМИ ЖЕ загрузчиками, что и фид подписки: набор inbound'ов,
-	// куда регистрируется пользователь, обязан совпадать с набором ссылок, которые
-	// он получит. Разъезд здесь = ссылка есть, а UUID на узле не заведён.
-	cdnEndpoints := s.loadCDNEndpoints(ctx)
-	xhttpEndpoints := s.loadXHTTPEndpoints(ctx)
-	realityEndpoints := s.loadRealityEndpoints(ctx)
-	hysteriaEndpoints := s.loadHysteriaEndpoints(ctx)
 
 	// Узлы, где CDN-квота пользователя исчерпана: их CDN-профиль в желаемое
 	// состояние не попадает, поэтому reconcile не возвращает отключённый доступ.
@@ -487,44 +484,34 @@ func (s *Service) publishSyncCommands(ctx context.Context, tx pgx.Tx, access *Ac
 		}
 	}
 
-	for nodeID, nodeItems := range byNode {
-		_, skipCDN := exhausted[nodeID]
-		profiles := make([]kafkacontracts.VPNNodeUserProfile, 0, len(nodeItems)*2)
-		for _, item := range nodeItems {
-			base := kafkacontracts.VPNNodeUserProfile{
-				ItemKey:     item.PoolItem.ItemKey,
-				CountryCode: item.PoolItem.CountryCode,
-				Title:       item.PoolItem.Title,
-				ProfileType: item.PoolItem.ProfileType,
-				InboundTag:  item.Credential.InboundTag,
-				Email:       item.Credential.Email,
-				VLESSUUID:   item.Credential.VLESSUUID,
-				Flow:        item.PoolItem.Flow,
-				Level:       item.PoolItem.Level,
-				AccessUntil: access.AccessUntil,
+	for _, target := range s.buildNodeTargets(access, feedItems, s.loadTransportEndpoints(ctx), exhausted) {
+		if onlyNodes != nil {
+			if _, ok := onlyNodes[target.NodeID]; !ok {
+				continue
 			}
-			profiles = append(profiles, s.buildUserProfilesWithHysteria(base, item.PoolItem.ServerKey, cdnEndpoints, xhttpEndpoints, realityEndpoints, hysteriaEndpoints, skipCDN)...)
 		}
-
 		cmd := kafkacontracts.NodeSyncUserCommand{
 			Type:        kafkacontracts.VPNCommandNodeSyncUser,
 			CommandID:   uuid.NewString(),
-			NodeID:      nodeID,
-			ServerKey:   serverByNode[nodeID],
+			NodeID:      target.NodeID,
+			ServerKey:   target.ServerKey,
 			TelegramID:  access.TelegramID,
 			AccessRev:   access.AccessRev,
-			AccessUntil: access.AccessUntil,
-			Profiles:    profiles,
+			AccessUntil: nodeAccessUntil(access),
+			Profiles:    target.Profiles,
 			CreatedAt:   time.Now().UTC(),
 		}
 		if err := outbox.AddTx(ctx, tx, outbox.Event{
 			AggregateType: "vpn-command",
-			AggregateID:   nodeID,
+			AggregateID:   target.NodeID,
 			Topic:         commonkafka.TopicVPNCommands,
-			MessageKey:    nodeID,
+			MessageKey:    target.NodeID,
 			EventType:     string(cmd.Type),
 			Payload:       &cmd,
 		}); err != nil {
+			return err
+		}
+		if err := s.repo.MarkCredentialsSentTx(ctx, tx, access.TelegramID, target.NodeID, target.ItemKeys, target.Hash); err != nil {
 			return err
 		}
 	}
@@ -553,10 +540,7 @@ func (s *Service) publishRevokeCommands(ctx context.Context, tx pgx.Tx, telegram
 	// Те же эндпоинты и теми же загрузчиками, что и при выдаче: отзываем доступ
 	// из всех inbound'ов, куда пользователь был заведён, иначе на узле остаётся
 	// активный UUID после потери доступа.
-	revokeCDNEndpoints := s.loadCDNEndpoints(ctx)
-	revokeXHTTPEndpoints := s.loadXHTTPEndpoints(ctx)
-	revokeRealityEndpoints := s.loadRealityEndpoints(ctx)
-	revokeHysteriaEndpoints := s.loadHysteriaEndpoints(ctx)
+	endpoints := s.loadTransportEndpoints(ctx)
 
 	for nodeID, nodeCreds := range byNode {
 		profiles := make([]kafkacontracts.VPNNodeUserProfile, 0, len(nodeCreds)*2)
@@ -569,7 +553,7 @@ func (s *Service) publishRevokeCommands(ctx context.Context, tx pgx.Tx, telegram
 			}
 			// Отзыв: CDN-профиль включаем всегда (skipCDN=false) — иначе на узле
 			// осталась бы активная CDN-учётка отозванного пользователя.
-			profiles = append(profiles, s.buildUserProfilesWithHysteria(base, cred.ServerKey, revokeCDNEndpoints, revokeXHTTPEndpoints, revokeRealityEndpoints, revokeHysteriaEndpoints, false)...)
+			profiles = append(profiles, s.buildUserProfilesWithHysteria(base, cred.ServerKey, endpoints.cdn, endpoints.xhttp, endpoints.reality, endpoints.hysteria, false)...)
 		}
 
 		cmd := kafkacontracts.NodeRevokeUserCommand{
@@ -605,7 +589,7 @@ func (s *Service) ApplyTrialStarted(ctx context.Context, tx pgx.Tx, event *kafka
 	if err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), time.Now().UTC()); err != nil {
 		return err
 	}
-	_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access)
+	_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access, nil)
 	return err
 }
 
@@ -622,7 +606,7 @@ func (s *Service) ApplyActivated(ctx context.Context, tx pgx.Tx, event *kafkacon
 	if err := s.resetCDNQuotaOnPayment(ctx, tx, event.TelegramID, event.PaymentID, event.ActivatedAt); err != nil {
 		return err
 	}
-	_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access)
+	_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access, nil)
 	return err
 }
 
@@ -640,7 +624,7 @@ func (s *Service) ApplyCanceled(ctx context.Context, tx pgx.Tx, event *kafkacont
 		return err
 	}
 	if status == "active" {
-		_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access)
+		_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access, nil)
 		return err
 	}
 	return s.publishRevokeCommands(ctx, tx, event.TelegramID, event.AccessRev, "subscription_canceled")
@@ -654,7 +638,7 @@ func (s *Service) ApplyGraceStarted(ctx context.Context, tx pgx.Tx, event *kafka
 	if err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), time.Now().UTC()); err != nil {
 		return err
 	}
-	_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access)
+	_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access, nil)
 	return err
 }
 
@@ -675,9 +659,10 @@ func (s *Service) ApplyNodeHeartbeat(ctx context.Context, tx pgx.Tx, event *kafk
 	}
 	return s.repo.UpdateNodeHeartbeatTx(ctx, tx, event.NodeID, event.ServerKey, event.CreatedAt,
 		NodeLoadReport{
-			OnlineUsers: event.OnlineUsers,
-			UplinkBps:   event.UplinkBps,
-			DownlinkBps: event.DownlinkBps,
+			OnlineUsers:     event.OnlineUsers,
+			UplinkBps:       event.UplinkBps,
+			DownlinkBps:     event.DownlinkBps,
+			AppliedProfiles: event.AppliedUsers,
 		})
 }
 

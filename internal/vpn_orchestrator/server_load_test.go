@@ -1,6 +1,7 @@
 package vpn_orchestrator
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -60,12 +61,13 @@ func TestServerLoadHasCapacity(t *testing.T) {
 // Давление по каналу учитывается наравне с числом подключений: нода может
 // быть свободна по пользователям и при этом задыхаться от одного качальщика.
 func TestServerLoadScoreUsesBandwidth(t *testing.T) {
-	// Канал 100 Мбит/с, занято 90 Мбит/с, пользователей мало.
+	// Канал 100 Мбит/с, занято 90 Мбит/с, пользователей мало. Агент сообщает
+	// скорость в байтах в секунду: 90 Мбит/с — это 11,25 МБ/с.
 	loaded := ServerLoad{
 		OnlineUsers: 2, MaxUsers: 100, Weight: 100,
 		BandwidthMbps: 100,
-		UplinkBps:     40_000_000,
-		DownlinkBps:   50_000_000,
+		UplinkBps:     5_000_000,
+		DownlinkBps:   6_250_000,
 	}
 	// Та же нода без нагрузки на канал.
 	idle := ServerLoad{
@@ -76,6 +78,12 @@ func TestServerLoadScoreUsesBandwidth(t *testing.T) {
 	if loaded.LoadScore() <= idle.LoadScore() {
 		t.Errorf("занятый канал должен повышать оценку: loaded=%v idle=%v",
 			loaded.LoadScore(), idle.LoadScore())
+	}
+	if share := bandwidthShare(loaded.UplinkBps, loaded.DownlinkBps, loaded.BandwidthMbps); math.Abs(share-0.9) > 1e-9 {
+		t.Errorf("доля канала = %v, ожидалось 0.9", share)
+	}
+	if got, want := loaded.LoadScore(), 0.9*101/100; math.Abs(got-want) > 1e-9 {
+		t.Errorf("LoadScore() = %v, ожидалось %v", got, want)
 	}
 }
 

@@ -94,13 +94,18 @@ var (
 
 	SubscriptionsByLifecycle = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "vpn_platform_subscriptions_lifecycle_total",
-		Help: "User subscriptions by kind (trial/paid) and lifecycle (active/expired/total), based on expires_at vs now().",
+		Help: "Users by kind of access (trial/bonus/paid) and lifecycle (active/expired/total/churned).",
 	}, []string{"kind", "lifecycle"})
 
 	SubscriptionsBySegment = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "vpn_platform_subscriptions_segment",
 		Help: "Users by mutually exclusive lifecycle segment.",
 	}, []string{"segment"})
+
+	SubscriptionsOverdue = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "vpn_platform_subscriptions_overdue",
+		Help: "Subscriptions that ended long ago but are still open, so the user keeps VPN access.",
+	})
 
 	SubscriptionsRenewedThisMonth = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "vpn_platform_subscriptions_renewed_month",
@@ -218,6 +223,28 @@ var (
 		Help: "Configured node uplink capacity in Mbps; 0 means not configured.",
 	}, []string{"server_key", "country", "title"})
 
+	// Сверка узлов с выданным доступом (vpn_orchestrator/reconcile_worker.go).
+	ReconcileCommandsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "vpn_platform_reconcile_commands_total",
+		Help: "Commands sent to nodes by the reconcile pass, by reason.",
+	}, []string{"reason"})
+
+	// Vec без лейблов — по той же причине, что BackupLastSuccess.
+	ReconcileLastRun = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "vpn_platform_reconcile_last_run_timestamp",
+		Help: "Unix timestamp of the last successful reconcile pass; before the first one, of the worker start.",
+	}, nil)
+
+	NodeKeysMissing = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "vpn_platform_node_keys_missing",
+		Help: "Users with access whose key the node has not confirmed or does not list, by node.",
+	}, []string{"node_id"})
+
+	NodeKeysStray = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "vpn_platform_node_keys_stray",
+		Help: "Keys the node still serves without a matching access grant, by node.",
+	}, []string{"node_id"})
+
 	MetricsCollectorLastRun = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "vpn_platform_metrics_collector_last_run_timestamp",
 		Help: "Unix timestamp of the last successful DB metrics collection.",
@@ -289,6 +316,17 @@ var (
 		Help: "Number of outbox events in failed state.",
 	})
 
+	// Имя без префикса vpn_platform_: так метрику ждёт алерт BackupMissing.
+	//
+	// Vec без лейблов вместо обычного Gauge: пакет метрик подключён ко всем
+	// сервисам, и обычный Gauge каждый из них отдавал бы с нулём — для
+	// «времени последнего события» это ложный алерт. Vec появляется только у
+	// сервиса, который его выставил.
+	BackupLastSuccess = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "vpn_backup_last_success_timestamp_seconds",
+		Help: "Unix time of the newest database backup file; 0 = none found or the directory is unreadable.",
+	}, nil)
+
 	PostgresLockWaits = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "vpn_platform_postgres_lock_waits",
 		Help: "Number of backends currently waiting on a lock.",
@@ -313,6 +351,7 @@ func init() {
 		SubscriptionsByLifecycle,
 		SubscriptionsRenewedThisMonth,
 		SubscriptionsBySegment,
+		SubscriptionsOverdue,
 		NodeActiveUsers, NodeMaxUsers, NodeLoadPercent, NodeUp, NodeBlocked, NodeProbeUp, NodeHealthState, NodeHeartbeatAgeSeconds,
 		NodesCount, PoolCapacityTotal, PoolActiveTotal, PoolItemsCount,
 		CryptoInvoicesByStatus, CryptoRevenueTotal, CryptoPaidCount,
@@ -322,12 +361,14 @@ func init() {
 		NodeTrafficBps,
 		NodeOnlineUsers,
 		NodeBandwidthPercent, MetricsCollectorLastRun,
+		ReconcileCommandsTotal, ReconcileLastRun, NodeKeysMissing, NodeKeysStray,
 		// Квота CDN-трафика
 		CDNQuotaUsedBytes, CDNQuotaRowsTotal, CDNQuotaExhaustedRows, CDNQuotaStaleRows,
 		CDNQuotaExhaustedTotal, CDNQuotaResetTotal, CDNQuotaResetErrorsTotal,
 		CDNQuotaOvershootBytes, CDNQuotaCounterResetsTotal, CDNQuotaUnclassifiedTotal,
 		// S12: метрики масштабируемости
 		KafkaConsumerLag, OutboxDepth, OutboxFailedTotal, PostgresLockWaits, PostgresConnectionsInUse,
+		BackupLastSuccess,
 	)
 }
 

@@ -28,6 +28,12 @@ type Service struct {
 	referralDaysPerMonth  int
 }
 
+// Лейбл source счётчика активаций: первая оплата или автопродление.
+const (
+	activationInitial   = "initial"
+	activationRecurring = "recurring"
+)
+
 func NewService(repo *Repository, publicBaseURL, defaultCountry string) *Service {
 	if defaultCountry == "" {
 		defaultCountry = "LT"
@@ -58,6 +64,12 @@ func NewService(repo *Repository, publicBaseURL, defaultCountry string) *Service
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			referralDaysPerMonth = n
 		}
+	}
+
+	// Ряды заводятся сразу, с нуля, — для алерта PaymentWithoutActivation
+	// (пояснение — там же, где счётчик оплат: billing.NewService).
+	for _, source := range []string{activationInitial, activationRecurring} {
+		commonmetrics.SubscriptionActivationsTotal.WithLabelValues(source, "applied")
 	}
 
 	return &Service{
@@ -473,9 +485,9 @@ func (s *Service) HandleBillingPaymentSucceeded(ctx context.Context, event *kafk
 		return err
 	}
 
-	activationSource := "initial"
+	activationSource := activationInitial
 	if event.ChargeSource == kafkacontracts.BillingChargeSourceRecurring {
-		activationSource = "recurring"
+		activationSource = activationRecurring
 	}
 
 	if !applied {

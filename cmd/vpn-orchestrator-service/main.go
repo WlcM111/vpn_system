@@ -138,11 +138,12 @@ func main() {
 
 	go outbox.RunPublisher(ctx, pool, producer, "vpn-orchestrator-service")
 
-	go svc.RunReconcileWorker(
-		ctx,
-		parseDurationEnv("RECONCILE_INTERVAL", 10*time.Minute),
-		parseIntEnv("RECONCILE_BATCH_SIZE", 200),
-	)
+	go svc.RunReconcileWorker(ctx, vpn_orchestrator.ReconcileConfig{
+		Interval:        parseDurationEnv("RECONCILE_INTERVAL", 10*time.Minute),
+		BatchSize:       parseIntEnv("RECONCILE_BATCH_SIZE", 200),
+		RefreshInterval: parseDurationEnv("RECONCILE_REFRESH_INTERVAL", 24*time.Hour),
+		Pace:            parseDurationEnv("RECONCILE_PACE", time.Second),
+	})
 
 	metricsCollector := vpn_orchestrator.NewMetricsCollector(
 		pool,
@@ -150,7 +151,7 @@ func main() {
 		parseDurationEnv("METRICS_HEAVY_INTERVAL", 60*time.Second),
 		parseDurationEnv("NODE_HEARTBEAT_TTL", 90*time.Second),
 		brokers,
-	)
+	).WithBackupDir(strings.TrimSpace(os.Getenv("BACKUP_DIR")))
 	go metricsCollector.Run(ctx)
 
 	go svc.RunCDNQuotaWorker(

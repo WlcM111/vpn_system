@@ -147,7 +147,18 @@ func (s *Service) exportQuotaMetrics(ctx context.Context) {
 		slog.Warn("[cdn-quota] summarize failed", "err", err)
 		return
 	}
+	// Свежести отчётов ждём только от узлов, где CDN выдаётся сейчас. Строки
+	// квоты остаются и после того, как CDN с узла сняли или сам узел вывели:
+	// новых отчётов по ним не будет никогда, и предупреждать об этом незачем.
+	cdnNodes, err := s.cdnNodeIDs(ctx)
+	if err != nil {
+		slog.Warn("[cdn-quota] load cdn nodes failed", "err", err)
+		return
+	}
 	for _, sum := range summaries {
+		if _, ok := cdnNodes[sum.NodeID]; !ok {
+			sum.StaleRows = 0
+		}
 		commonmetrics.CDNQuotaRowsTotal.WithLabelValues(sum.NodeID).Set(float64(sum.Rows))
 		commonmetrics.CDNQuotaExhaustedRows.WithLabelValues(sum.NodeID).Set(float64(sum.ExhaustedRows))
 		commonmetrics.CDNQuotaUsedBytes.WithLabelValues(sum.NodeID).Set(float64(sum.UsedBytesTotal))
@@ -160,4 +171,16 @@ func (s *Service) exportQuotaMetrics(ctx context.Context) {
 				"fail_mode", string(s.cfg.CDNQuota.FailMode))
 		}
 	}
+}
+
+// cdnNodeIDs — узлы, где пользователям сейчас выдаётся CDN-профиль.
+func (s *Service) cdnNodeIDs(ctx context.Context) (map[string]struct{}, error) {
+	endpoints := s.loadCDNEndpoints(ctx)
+	serverKeys := make([]string, 0, len(endpoints))
+	for _, e := range endpoints {
+		if e.ServerKey != "" {
+			serverKeys = append(serverKeys, e.ServerKey)
+		}
+	}
+	return s.repo.NodeIDsByServerKeys(ctx, serverKeys)
 }

@@ -18,14 +18,16 @@ import (
 // ЗАЧЕМ. Раньше отзыв доступа происходил ТОЛЬКО через биллинг: воркер
 // LockExpiredGraceProfiles выбирал людей из billing_recurring_profiles со
 // статусом grace/expiring. У кого рекуррентного профиля в этих статусах нет —
-// доступ не отзывался никогда. Плюс expireIfNeededTx (ленивое истечение при
-// чтении строки) меняет статус, но НЕ публикует событие, поэтому нода об
-// отзыве не узнаёт и UUID остаётся зарегистрированным.
+// доступ не отзывался никогда.
 //
 // ЧТО ДЕЛАЕТ. Периодически ищет подписки с истёкшим сроком и переводит их в
 // expired через ту же MarkSuspendedTx + SubscriptionSuspendedEvent, что
 // использует биллинг. Дальше срабатывает существующая цепочка:
 //   SubscriptionSuspendedEvent → ApplySuspended → publishRevokeCommands → нода.
+//
+// Кроме него подписку закрывает только биллинг — и тоже с событием. Чтение
+// состояния (кнопки бота) закончившуюся подписку лишь показывает закрытой, см.
+// getStateForUpdateTx: иначе закрытие проходило бы молча, мимо узлов.
 //
 // ОТСРОЧКИ. Наивное «истёк → отозвать» сломало бы автопродление: биллинг
 // делает ретраи (15м/6ч/24ч) и держит grace, и всё это время статус остаётся
@@ -35,8 +37,11 @@ import (
 //     сетка на случай, если биллинг сломался;
 //   - grace с истёкшим grace_until → короткая отсрочка (grace уже закончился).
 //
-// УВЕДОМЛЕНИЯ НЕ ШЛЁТ: об окончании подписки сообщает RunExpirationReminderWorker
-// (стадия stageExpired). Дублировать не нужно.
+// УВЕДОМЛЕНИЕ. О закрытии пробного периода и подписки человек узнаёт в той же
+// транзакции — если об этом окончании ему ещё не написал воркер напоминаний.
+// Раньше писал только он, раз в час и только пока подписка не закрыта, а
+// закрывается она через 15–20 минут: большинство сообщения не получали. Об
+// окончании льготного периода пишет биллинг (HandleBillingAccessExpired).
 // ============================================================================
 
 const (
@@ -133,6 +138,13 @@ func (s *Service) suspendExpiredOne(ctx context.Context, c ExpiredCandidate, pla
 		reason = "grace_period_expired"
 	}
 
+	// Состояние напоминаний читается до закрытия: после него статус уже
+	// expired, и чем была подписка — пробным или платной — не узнать.
+	reminder, err := s.repo.LockReminderCandidateTx(ctx, tx, c.TelegramID)
+	if err != nil {
+		return false, err
+	}
+
 	state, err := s.repo.MarkSuspendedTx(ctx, tx, c.TelegramID, s.defaultCountry, reason)
 	if err != nil {
 		return false, err
@@ -146,6 +158,12 @@ func (s *Service) suspendExpiredOne(ctx context.Context, c ExpiredCandidate, pla
 		AccessRev:   state.AccessRev,
 	}); err != nil {
 		return false, err
+	}
+
+	if reminder != nil && decideReminderStage(*reminder, time.Now().UTC()) == stageExpired {
+		if err := s.sendReminderTx(ctx, tx, *reminder, stageExpired); err != nil {
+			return false, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {

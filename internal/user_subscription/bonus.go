@@ -106,9 +106,8 @@ func renderBonusMessage(tmpl string, until time.Time, days int) string {
 }
 
 // GrantBonusDaysTx начисляет бонусные дни кампании campaign. Строка подписки
-// блокируется FOR UPDATE (с ленивым истечением), запись в журнал делается до
-// продления: конфликт UNIQUE означает, что бонус уже начислен, и подписка не
-// меняется.
+// блокируется FOR UPDATE, запись в журнал делается до продления: конфликт
+// UNIQUE означает, что бонус уже начислен, и подписка не меняется.
 func (r *Repository) GrantBonusDaysTx(ctx context.Context, tx pgx.Tx, telegramID int64, country string, days int, campaign string) (BonusGrantResult, error) {
 	if days < 1 || days > maxBonusDays {
 		return BonusGrantResult{}, fmt.Errorf("grant bonus tx: days %d out of range", days)
@@ -154,6 +153,10 @@ func (r *Repository) GrantBonusDaysTx(ctx context.Context, tx pgx.Tx, telegramID
 		return BonusGrantResult{}, fmt.Errorf("record bonus grant tx: %w", err)
 	}
 	until = until.UTC()
+
+	if err := r.closeLapsedPeriodTx(ctx, tx, telegramID); err != nil {
+		return BonusGrantResult{}, err
+	}
 
 	// Платёжный контур не трогаем: план, last_payment_id и автопродление
 	// остаются как были. Статус — как у реферальной награды: доступ без

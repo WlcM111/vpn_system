@@ -1,7 +1,17 @@
+# Журналы контейнеров хранятся с ротацией. По умолчанию Docker её не делает:
+# файл растёт, пока есть место (журнал Kafka дорос до 2,6 ГБ). Настройка
+# действует с пересоздания контейнера.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 services:
   postgres:
     image: postgres:16-alpine
     container_name: vpn-platform-postgres
+    logging: *default-logging
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
@@ -20,6 +30,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: vpn-platform-redis
+    logging: *default-logging
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     ports:
@@ -35,6 +46,7 @@ services:
   kafka:
     image: apache/kafka:3.9.1
     container_name: vpn-platform-kafka
+    logging: *default-logging
     restart: unless-stopped
     environment:
       KAFKA_NODE_ID: 1
@@ -74,17 +86,23 @@ services:
       - "127.0.0.1:9092:9092"
       - "19092:19092"
     healthcheck:
+      # Каждая проверка запускает отдельную JVM и секунду-две занимает ядро.
+      # Часто она нужна только при старте, пока брокера ждут остальные сервисы.
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 30
+      interval: 60s
+      timeout: 15s
+      retries: 5
+      start_period: 180s
+      start_interval: 5s
     volumes:
       - kafka_data:/var/lib/kafka/data
+      - ./kafka/log4j.properties:/mnt/shared/config/log4j.properties:ro
       - ${KAFKA_TLS_DIR:-/var/tmp}:/etc/kafka/secrets:ro
 
   kafka-init:
     image: apache/kafka:3.9.1
     container_name: vpn-platform-kafka-init
+    logging: *default-logging
     depends_on:
       kafka:
         condition: service_healthy
@@ -98,6 +116,7 @@ services:
   migrate:
     image: postgres:16-alpine
     container_name: vpn-platform-migrate
+    logging: *default-logging
     depends_on:
       postgres:
         condition: service_healthy
@@ -132,6 +151,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.billing-service
     container_name: vpn-platform-billing-service
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       postgres:
@@ -197,6 +217,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.user-subscription-service
     container_name: vpn-platform-user-subscription-service
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       postgres:
@@ -243,6 +264,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.vpn-orchestrator-service
     container_name: vpn-platform-vpn-orchestrator-service
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       postgres:
@@ -297,11 +319,21 @@ services:
       OUTBOX_CLEANUP_INTERVAL: ${OUTBOX_CLEANUP_INTERVAL:-1h}
       OUTBOX_PUBLISHED_TTL: ${OUTBOX_PUBLISHED_TTL:-168h}
       INBOX_PROCESSED_TTL: ${INBOX_PROCESSED_TTL:-720h}
+      # Сверка узлов: проход раз в RECONCILE_INTERVAL отправляет команды только
+      # там, где узел разошёлся с выданным доступом; каждая учётка дополнительно
+      # обновляется раз в RECONCILE_REFRESH_INTERVAL; RECONCILE_PACE — пауза
+      # между пользователями при массовой отправке.
       RECONCILE_INTERVAL: ${RECONCILE_INTERVAL:-10m}
       RECONCILE_BATCH_SIZE: ${RECONCILE_BATCH_SIZE:-200}
+      RECONCILE_REFRESH_INTERVAL: ${RECONCILE_REFRESH_INTERVAL:-24h}
+      RECONCILE_PACE: ${RECONCILE_PACE:-1s}
       METRICS_COLLECT_INTERVAL: ${METRICS_COLLECT_INTERVAL:-15s}
+      # Каталог резервных копий базы — для алерта BackupMissing. Пока
+      # PG_BACKUP_DIR не задан, контроль выключен.
+      BACKUP_DIR: ${PG_BACKUP_DIR:+/backups}
     volumes:
       - ./routing:/app/routing:ro
+      - ${PG_BACKUP_DIR:-/var/tmp}:/backups:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8084/readyz || exit 1"]
       interval: 10s
@@ -316,6 +348,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.crypto-billing-service
     container_name: vpn-platform-crypto-billing-service
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       postgres:
@@ -361,6 +394,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.tg-bot-gateway
     container_name: vpn-platform-tg-bot-gateway
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       postgres:
@@ -420,6 +454,7 @@ services:
   prometheus:
     image: prom/prometheus:v2.55.1
     container_name: vpn-platform-prometheus
+    logging: *default-logging
     restart: unless-stopped
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
@@ -440,6 +475,7 @@ services:
   alertmanager:
     image: prom/alertmanager:v0.27.0
     container_name: vpn-platform-alertmanager
+    logging: *default-logging
     restart: unless-stopped
     environment:
       HTTPS_PROXY: ${TG_HTTPS_PROXY:-}
@@ -459,6 +495,7 @@ services:
   grafana:
     image: grafana/grafana:11.3.1
     container_name: vpn-platform-grafana
+    logging: *default-logging
     restart: unless-stopped
     environment:
       GF_SECURITY_ADMIN_USER: ${GF_SECURITY_ADMIN_USER:-admin}

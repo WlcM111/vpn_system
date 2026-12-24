@@ -92,6 +92,12 @@ func NewService(repo *Repository, producer *commonkafka.Producer) *Service {
 
 		YooKassaCheckoutDisabled: yooKassaCheckoutSwitchedOff(),
 	}
+	// Ряд заводится сразу, с нуля: алерт PaymentWithoutActivation сравнивает
+	// приросты счётчиков, а появление ряда приростом не считается — первую после
+	// запуска оплату без выданной подписки он не увидел бы. Вторую половину
+	// сравнения так же заводит user-subscription-service.
+	commonmetrics.BillingPaymentsTotal.WithLabelValues("succeeded")
+
 	if cfg.YooKassaCheckoutDisabled {
 		slog.Warn("billing: YooKassa checkout is disabled (YOOKASSA_CHECKOUT_ENABLED=false): payment method 2 reports unavailability; webhooks and refunds of existing payments keep working")
 	}

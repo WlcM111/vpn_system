@@ -2,6 +2,7 @@ package user_subscription
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -19,6 +20,10 @@ import (
 //     окончания. К каждому — кнопка «Купить подписку».
 //   • Пробный период (status='trial'): только за 1 день до конца и в момент
 //     окончания, с текстом про окончание пробного периода и кнопкой покупки.
+//
+// Об окончании обычно успевает написать sweep-воркер: он закрывает подписку
+// через 15–20 минут, а этот воркер работает раз в час. Здесь веха expired
+// остаётся для подписок с автопродлением, которые ждут биллинг дольше.
 //
 // Дедупликация: в user_subscriptions есть last_reminder_stage и reminder_anchor_at.
 // last_reminder_stage хранит последнюю отправленную «веху» ('d7'/'d3'/'d1'/'expired'),
@@ -79,20 +84,19 @@ func (s *Service) processExpirationReminders(ctx context.Context) error {
 		return fmt.Errorf("find reminder candidates: %w", err)
 	}
 
-	now := time.Now().UTC()
 	var sent int
 	for _, c := range candidates {
-		stage := decideReminderStage(c, now)
-		if stage == stageNone {
+		if decideReminderStage(c, time.Now().UTC()) == stageNone {
 			continue
 		}
-
-		if err := s.sendReminder(ctx, c, stage); err != nil {
-			slog.Error("user-subscription send reminder failed",
-				"telegram_id", c.TelegramID, "stage", stage, "err", err)
+		done, err := s.sendReminder(ctx, c.TelegramID)
+		if err != nil {
+			slog.Error("user-subscription send reminder failed", "telegram_id", c.TelegramID, "err", err)
 			continue
 		}
-		sent++
+		if done {
+			sent++
+		}
 	}
 
 	if sent > 0 {
@@ -172,32 +176,46 @@ func stageRank(s reminderStage) int {
 	}
 }
 
-// sendReminder формирует текст и в одной транзакции публикует уведомление
-// (через outbox) и фиксирует отправленную веху (dedup).
-func (s *Service) sendReminder(ctx context.Context, c reminderCandidate, stage reminderStage) error {
+// sendReminder отправляет положенную веху. Кандидат перечитывается под
+// блокировкой строки: пока воркер идёт по списку, человек мог продлить подписку
+// или sweep-воркер — закрыть её и уже написать об окончании. false — слать
+// нечего.
+func (s *Service) sendReminder(ctx context.Context, telegramID int64) (bool, error) {
 	tx, err := s.repo.BeginTx(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	isTrial := c.Status == string(StatusTrial)
-	text := reminderText(isTrial, stage, c.ExpiresAt)
+	c, err := s.repo.LockReminderCandidateTx(ctx, tx, telegramID)
+	if err != nil || c == nil {
+		return false, err
+	}
+	stage := decideReminderStage(*c, time.Now().UTC())
+	if stage == stageNone {
+		return false, nil
+	}
+	if err := s.sendReminderTx(ctx, tx, *c, stage); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
+// sendReminderTx формирует текст, публикует уведомление (через outbox) и
+// фиксирует отправленную веху (dedup) — в переданной транзакции.
+func (s *Service) sendReminderTx(ctx context.Context, tx pgx.Tx, c reminderCandidate, stage reminderStage) error {
 	if err := s.notifyTx(ctx, tx, kafkacontracts.TgNotification{
 		TelegramID: c.TelegramID,
-		Message:    text,
+		Message:    reminderText(c.Status == string(StatusTrial), stage, c.ExpiresAt),
 		ParseMode:  "Markdown",
 		Keyboard:   kafkacontracts.TgKeyboardTrialOrBuy, // содержит «Купить подписку»
 	}); err != nil {
 		return err
 	}
-
-	if err := s.repo.MarkReminderSentTx(ctx, tx, c.TelegramID, string(stage), c.ExpiresAt); err != nil {
-		return err
-	}
-
-	return tx.Commit(ctx)
+	return s.repo.MarkReminderSentTx(ctx, tx, c.TelegramID, string(stage), c.ExpiresAt)
 }
 
 // reminderText формирует текст напоминания.
@@ -262,25 +280,54 @@ func (r *Repository) FindReminderCandidates(ctx context.Context) ([]reminderCand
 
 	var out []reminderCandidate
 	for rows.Next() {
-		var (
-			c         reminderCandidate
-			lastStage *string
-			anchorAt  *time.Time
-		)
-		if err := rows.Scan(&c.TelegramID, &c.Status, &c.ExpiresAt, &lastStage, &anchorAt); err != nil {
+		c, err := scanReminderCandidate(rows)
+		if err != nil {
 			return nil, err
 		}
-		if lastStage != nil {
-			c.LastReminderStage = *lastStage
-		}
-		if anchorAt != nil {
-			c.ReminderAnchorSet = true
-			c.ReminderAnchorAt = anchorAt.UTC()
-		}
-		c.ExpiresAt = c.ExpiresAt.UTC()
-		out = append(out, c)
+		out = append(out, *c)
 	}
 	return out, rows.Err()
+}
+
+// LockReminderCandidateTx читает состояние напоминаний одной подписки под
+// блокировкой строки. nil — подписка не пробная и не действующая (закрыта,
+// в льготном периоде) либо без срока: напоминать не о чем.
+func (r *Repository) LockReminderCandidateTx(ctx context.Context, tx pgx.Tx, telegramID int64) (*reminderCandidate, error) {
+	c, err := scanReminderCandidate(tx.QueryRow(ctx, `
+		SELECT telegram_id, status, expires_at, last_reminder_stage, reminder_anchor_at
+		FROM user_subscriptions
+		WHERE telegram_id = $1
+		  AND status IN ('trial', 'active')
+		  AND expires_at IS NOT NULL
+		FOR UPDATE
+	`, telegramID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock reminder candidate: %w", err)
+	}
+	return c, nil
+}
+
+func scanReminderCandidate(row pgx.Row) (*reminderCandidate, error) {
+	var (
+		c         reminderCandidate
+		lastStage *string
+		anchorAt  *time.Time
+	)
+	if err := row.Scan(&c.TelegramID, &c.Status, &c.ExpiresAt, &lastStage, &anchorAt); err != nil {
+		return nil, err
+	}
+	if lastStage != nil {
+		c.LastReminderStage = *lastStage
+	}
+	if anchorAt != nil {
+		c.ReminderAnchorSet = true
+		c.ReminderAnchorAt = anchorAt.UTC()
+	}
+	c.ExpiresAt = c.ExpiresAt.UTC()
+	return &c, nil
 }
 
 // MarkReminderSentTx фиксирует отправленную веху и привязывает её к текущему

@@ -99,7 +99,7 @@
     },
     {
       "type": "stat",
-      "title": "Активные подписки",
+      "title": "Платящие с доступом",
       "id": 2,
       "gridPos": {
         "h": 4,
@@ -145,7 +145,7 @@
     },
     {
       "type": "stat",
-      "title": "Триалы",
+      "title": "Пробный период идёт",
       "id": 3,
       "gridPos": {
         "h": 4,
@@ -159,7 +159,7 @@
       },
       "targets": [
         {
-          "expr": "sum(vpn_platform_subscriptions_total{status=\"trial\",service=\"vpn-orchestrator\"})",
+          "expr": "sum(vpn_platform_subscriptions_lifecycle_total{kind=\"trial\",lifecycle=\"active\",service=\"vpn-orchestrator\"})",
           "refId": "A",
           "instant": true
         }
@@ -192,7 +192,7 @@
     {
       "id": 7,
       "type": "stat",
-      "title": "Триалы (активные / ушли)",
+      "title": "Пробный период (идёт / ушли после него)",
       "gridPos": { "h": 4, "w": 6, "x": 0, "y": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
@@ -233,14 +233,19 @@
     {
       "id": 8,
       "type": "stat",
-      "title": "Подписки (активные / ушли)",
+      "title": "Подписки (платящие / бонус / ушли)",
       "gridPos": { "h": 4, "w": 6, "x": 6, "y": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
           "refId": "A",
           "expr": "sum(vpn_platform_subscriptions_lifecycle_total{kind=\"paid\",lifecycle=\"active\",service=\"vpn-orchestrator\"})",
-          "legendFormat": "активные"
+          "legendFormat": "платящие"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(vpn_platform_subscriptions_lifecycle_total{kind=\"bonus\",lifecycle=\"active\",service=\"vpn-orchestrator\"})",
+          "legendFormat": "бонус, не платили"
         },
         {
           "refId": "C",
@@ -264,6 +269,10 @@
           "color": { "mode": "fixed", "fixedColor": "green" }
         },
         "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "бонус, не платили" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }]
+          },
           {
             "matcher": { "id": "byName", "options": "ушли" },
             "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }]
@@ -306,7 +315,8 @@
       "gridPos": { "h": 8, "w": 6, "x": 18, "y": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "refId": "A", "expr": "sum(vpn_platform_subscriptions_segment{segment=\"paid_active\",service=\"vpn-orchestrator\"})", "legendFormat": "платят сейчас" },
+        { "refId": "A", "expr": "sum(vpn_platform_subscriptions_segment{segment=\"paid_active\",service=\"vpn-orchestrator\"})", "legendFormat": "платили, доступ есть" },
+        { "refId": "H", "expr": "sum(vpn_platform_subscriptions_segment{segment=\"bonus\",service=\"vpn-orchestrator\"})", "legendFormat": "бонус, не платили" },
         { "refId": "B", "expr": "sum(vpn_platform_subscriptions_segment{segment=\"trial_new\",service=\"vpn-orchestrator\"})", "legendFormat": "первый триал" },
         { "refId": "C", "expr": "sum(vpn_platform_subscriptions_segment{segment=\"trial_after_paid\",service=\"vpn-orchestrator\"})", "legendFormat": "триал после оплаты" },
         { "refId": "D", "expr": "sum(vpn_platform_subscriptions_segment{segment=\"churned_paid\",service=\"vpn-orchestrator\"})", "legendFormat": "ушли платившие" },
@@ -324,7 +334,7 @@
       "fieldConfig": {
         "defaults": { "color": { "mode": "fixed", "fixedColor": "blue" } },
         "overrides": [
-          { "matcher": { "id": "byName", "options": "платят сейчас" },
+          { "matcher": { "id": "byName", "options": "платили, доступ есть" },
             "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
           { "matcher": { "id": "byName", "options": "триал после оплаты" },
             "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "yellow" } }] },
@@ -714,7 +724,7 @@
       "title": "Проблемные ноды",
       "id": 12,
       "gridPos": {
-        "h": 7,
+        "h": 3,
         "w": 7,
         "x": 17,
         "y": 6
@@ -742,6 +752,79 @@
         "graphMode": "none",
         "justifyMode": "center",
         "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "unit": "short",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Доступ под контролем (норма — нули)",
+      "description": "Подписок не закрыто — закончились больше часа назад, а доступ ещё открыт. Лишних ключей — ключи на узлах у людей без доступа, их снимает сверка узлов в течение 20 минут. Без ключа — у человека есть доступ, а узел его ключ не подтвердил или потерял.",
+      "id": 113,
+      "gridPos": {
+        "h": 4,
+        "w": 7,
+        "x": 17,
+        "y": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(vpn_platform_subscriptions_overdue{service=\"vpn-orchestrator\"})",
+          "refId": "A",
+          "legendFormat": "подписок не закрыто",
+          "instant": true
+        },
+        {
+          "expr": "sum(vpn_platform_node_keys_stray{service=\"vpn-orchestrator\"})",
+          "refId": "B",
+          "legendFormat": "лишних ключей",
+          "instant": true
+        },
+        {
+          "expr": "sum(vpn_platform_node_keys_missing{service=\"vpn-orchestrator\"})",
+          "refId": "C",
+          "legendFormat": "людей без ключа",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "vertical",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"

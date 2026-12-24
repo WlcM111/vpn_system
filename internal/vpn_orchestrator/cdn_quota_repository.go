@@ -403,6 +403,32 @@ func (r *Repository) SummarizeQuotas(ctx context.Context, staleAfter time.Durati
 	return out, rows.Err()
 }
 
+// NodeIDsByServerKeys возвращает node_id включённых серверов по их ключам.
+func (r *Repository) NodeIDsByServerKeys(ctx context.Context, serverKeys []string) (map[string]struct{}, error) {
+	out := make(map[string]struct{}, len(serverKeys))
+	if len(serverKeys) == 0 {
+		return out, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT node_id
+		FROM vpn_servers
+		WHERE enabled = true AND node_id <> '' AND server_key = ANY($1::text[])
+	`, serverKeys)
+	if err != nil {
+		return nil, fmt.Errorf("node ids by server keys: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var nodeID string
+		if err := rows.Scan(&nodeID); err != nil {
+			return nil, fmt.Errorf("scan node id: %w", err)
+		}
+		out[nodeID] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
 // ListQuotasForCalendarReset отдаёт пары, у которых период отличается от
 // целевого календарного, порционно (keyset-пагинация по (telegram_id, node_id)).
 func (r *Repository) ListQuotasForCalendarReset(

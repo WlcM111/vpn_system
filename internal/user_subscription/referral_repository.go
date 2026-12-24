@@ -172,6 +172,10 @@ func (r *Repository) RedeemReferralMonthsTx(ctx context.Context, tx pgx.Tx, tele
 		return 0, nil, err
 	}
 
+	if err := r.closeLapsedPeriodTx(ctx, tx, telegramID); err != nil {
+		return 0, nil, err
+	}
+
 	addDays := available * daysPerMonth
 	var newExpiresAt time.Time
 	if err := tx.QueryRow(ctx, `
