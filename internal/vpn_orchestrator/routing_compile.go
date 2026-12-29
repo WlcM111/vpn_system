@@ -41,6 +41,7 @@ const (
 	clientFamilyIncy      clientFamily = "incy"
 	clientFamilyStreisand clientFamily = "streisand"
 	clientFamilyV2RayTun  clientFamily = "v2raytun"
+	clientFamilyV2Rage    clientFamily = "v2rage"
 )
 
 // Стандартные гео-базы (те же, что в профиле по умолчанию Happ).
@@ -107,7 +108,7 @@ func detectClientGroup(r *http.Request) clientGroup {
 	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("c"))) {
 	case "happ", "incy":
 		return clientGroupHapp
-	case "xray", "v2raytun", "streisand":
+	case "xray", "v2raytun", "streisand", "v2rage":
 		return clientGroupXray
 	}
 
@@ -144,6 +145,8 @@ func detectClientFamily(r *http.Request) clientFamily {
 		return clientFamilyV2RayTun
 	case "streisand":
 		return clientFamilyStreisand
+	case "v2rage":
+		return clientFamilyV2Rage
 	case "happ":
 		if strings.Contains(xClient, "incy") || strings.Contains(ua, "incy") {
 			return clientFamilyIncy
@@ -166,6 +169,8 @@ func detectClientFamily(r *http.Request) clientFamily {
 		return clientFamilyHapp
 	case strings.Contains(ua, "streisand"):
 		return clientFamilyStreisand
+	case strings.Contains(ua, "v2rage"):
+		return clientFamilyV2Rage
 	case strings.Contains(ua, "v2raytun"), strings.Contains(ua, "v2ray"), strings.Contains(ua, "xray"):
 		return clientFamilyV2RayTun
 	default:

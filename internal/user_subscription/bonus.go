@@ -10,8 +10,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"vpn-platform/internal/accounts"
 	commonmetrics "vpn-platform/internal/common/metrics"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/nudges"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -112,7 +114,8 @@ func (r *Repository) GrantBonusDaysTx(ctx context.Context, tx pgx.Tx, telegramID
 	if days < 1 || days > maxBonusDays {
 		return BonusGrantResult{}, fmt.Errorf("grant bonus tx: days %d out of range", days)
 	}
-	if err := r.ensureUserAndStateTx(ctx, tx, telegramID, country); err != nil {
+	telegramID, err := r.ensureUserAndStateTx(ctx, tx, telegramID, country)
+	if err != nil {
 		return BonusGrantResult{}, err
 	}
 	s, err := r.getStateForUpdateTx(ctx, tx, telegramID)
@@ -176,6 +179,9 @@ func (r *Repository) GrantBonusDaysTx(ctx context.Context, tx pgx.Tx, telegramID
 	if _, err := r.ensureTokenTx(ctx, tx, telegramID, &until); err != nil {
 		return BonusGrantResult{}, err
 	}
+	if err := nudges.ScheduleFirstAccessTx(ctx, tx, telegramID, "admin", time.Now().UTC()); err != nil {
+		return BonusGrantResult{}, err
+	}
 
 	s, err = r.getStateForUpdateTx(ctx, tx, telegramID)
 	if err != nil {
@@ -230,6 +236,9 @@ func (s *Service) HandleGrantBonus(ctx context.Context, cmd *kafkacontracts.Gran
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if cmd.TelegramID, err = accounts.EnsureTx(ctx, tx, cmd.TelegramID); err != nil {
+		return err
+	}
 
 	res, err := s.repo.GrantBonusDaysTx(ctx, tx, cmd.TelegramID, s.defaultCountry, cmd.Days, cmd.Campaign)
 	if err != nil {
@@ -254,7 +263,7 @@ func (s *Service) HandleGrantBonus(ctx context.Context, cmd *kafkacontracts.Gran
 	// открывается).
 	if err := s.publishSubscriptionEventTx(ctx, tx, &kafkacontracts.SubscriptionActivatedEvent{
 		Type:        kafkacontracts.SubscriptionEventActivated,
-		TelegramID:  cmd.TelegramID,
+		TelegramID:  state.TelegramID,
 		PlanCode:    state.CurrentPlanCode,
 		ActivatedAt: time.Now().UTC(),
 		ActiveUntil: *state.ExpiresAt,

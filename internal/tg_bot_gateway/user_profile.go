@@ -25,7 +25,7 @@ import (
 // Ошибки только логирует: это вспомогательные данные, ломать обработку
 // сообщения из-за них нельзя.
 func (a *App) rememberUserProfile(ctx context.Context, from *tgbotapi.User) {
-	if a.pgPool == nil || from == nil || from.ID == 0 {
+	if a.pgPool == nil || a.accounts == nil || from == nil || from.ID == 0 {
 		return
 	}
 
@@ -53,5 +53,10 @@ func (a *App) rememberUserProfile(ctx context.Context, from *tgbotapi.User) {
 	`, from.ID, username, firstName, lastName)
 	if err != nil {
 		log.Printf("[tg-bot] remember user profile failed id=%d: %v", from.ID, err)
+		return
+	}
+	// Человек пишет боту — значит, бот больше не заблокирован.
+	if err := a.accounts.SetBotBlocked(queryCtx, from.ID, false); err != nil {
+		log.Printf("[tg-bot] reset bot blocked failed id=%d: %v", from.ID, err)
 	}
 }

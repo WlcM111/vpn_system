@@ -1,0 +1,246 @@
+/* Sofia Sans: узкое начертание для заголовков (высокие буквы, как дома на
+   улице), обычное — для текста. Файлы готовит scripts/build_fonts.py. */
+@font-face {
+  font-family: "Sofia Condensed";
+  src: url("/fonts/sofia-condensed-cyrillic.woff2") format("woff2");
+  font-weight: 1 1000;
+  font-display: swap;
+  unicode-range: U+0400-045F, U+20BD, U+2116;
+}
+@font-face {
+  font-family: "Sofia Condensed";
+  src: url("/fonts/sofia-condensed-latin.woff2") format("woff2");
+  font-weight: 1 1000;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+2000-206F;
+}
+@font-face {
+  font-family: "Sofia";
+  src: url("/fonts/sofia-cyrillic.woff2") format("woff2");
+  font-weight: 1 1000;
+  font-display: swap;
+  unicode-range: U+0400-045F, U+20BD, U+2116;
+}
+@font-face {
+  font-family: "Sofia";
+  src: url("/fonts/sofia-latin.woff2") format("woff2");
+  font-weight: 1 1000;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+2000-206F;
+}
+/* Пока шрифт грузится, системный подогнан по ширине: строки не прыгают. */
+@font-face {
+  font-family: "Condensed Fallback";
+  src:
+    local("Arial Narrow"), local("Liberation Sans Narrow"), local("Arial"), local("Roboto"), local("Liberation Sans");
+  size-adjust: 68%;
+  ascent-override: 118%;
+  descent-override: 34%;
+  line-gap-override: 0%;
+}
+
+:root {
+  --ink: #1a0f36;
+  --ink-soft: #4b3f69;
+  --night: #211247;
+  --night-2: #35207a;
+  --violet: #5a32d4;
+  --violet-deep: #4322a8;
+  --lilac: #c8b5ff;
+  --lilac-2: #ddd0ff;
+  --mist: #f1ebff;
+  --paper: #fff;
+  /* Свет в окне. Только «доступ есть» и главное действие. */
+  --light: #ffd66b;
+  --light-soft: #ffedbd;
+  --alarm: #a5103f;
+
+  --display: "Sofia Condensed", "Condensed Fallback", "Arial Narrow", sans-serif;
+  --text: "Sofia", system-ui, "Segoe UI", Roboto, sans-serif;
+
+  --pad: clamp(1rem, 4vw, 3.5rem);
+  --wide: 80rem;
+  /* Поля полосы на всю ширину: содержимое встаёт по сетке страницы. */
+  --edge: max(var(--pad), (100% - var(--wide)) / 2);
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --focus: var(--violet);
+
+  /* Острых углов нет. То, на что нажимают, — «таблетка»; карточки и сцены —
+     крупный радиус; у вложенного он меньше на отступ, и дуги идут параллельно. */
+  --pill: 62.5rem;
+  --r-s: 1.25rem;
+  --r-m: 2rem;
+  --r-l: clamp(2rem, 1.6rem + 1.6vw, 3rem);
+  /* Граница поля и переключателя: не меньше 3:1 к любому фону сайта. */
+  --stroke: #7d5fdc;
+  --soft: 0 0.125rem 0.25rem rgb(58 31 150 / 0.05), 0 1.25rem 2.5rem -1.25rem rgb(58 31 150 / 0.28);
+}
+
+*,
+::before,
+::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--mist);
+  color: var(--ink);
+  font-family: var(--text);
+  font-size: 100%;
+  line-height: 1.5;
+  text-size-adjust: 100%;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-text-size-adjust: 100%;
+  scroll-padding-top: 6rem;
+}
+/* На большом экране всё крупнее, если хватает и высоты: иначе главная кнопка
+   ушла бы под нижний край. */
+@media (width >= 1800px) and (height >= 920px) {
+  html {
+    font-size: 112.5%;
+  }
+}
+@media (width >= 2400px) and (height >= 1080px) {
+  html {
+    font-size: 131.25%;
+  }
+}
+
+body {
+  margin: 0;
+  min-width: 20rem;
+  font-size: 1.125rem;
+  font-feature-settings: "kern";
+  -webkit-tap-highlight-color: transparent;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-family: var(--display);
+  font-weight: 800;
+  line-height: 0.92;
+  text-wrap: balance;
+  overflow-wrap: break-word;
+}
+h1 {
+  font-size: clamp(3.25rem, 2rem + 6vw, 6rem);
+}
+h2 {
+  font-size: clamp(2rem, 1.6rem + 1.6vw, 2.75rem);
+}
+h3 {
+  font-size: 1.75rem;
+}
+:is(h1, h2):focus {
+  outline: none;
+}
+
+p,
+ul,
+ol,
+dl,
+dd,
+fieldset {
+  margin: 0;
+  padding: 0;
+}
+ul,
+ol {
+  list-style: none;
+}
+fieldset {
+  border: 0;
+  min-width: 0;
+}
+p {
+  text-wrap: pretty;
+}
+b,
+strong {
+  font-weight: 650;
+}
+a {
+  color: inherit;
+  text-underline-offset: 0.2em;
+  text-decoration-thickness: 1px;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+a:hover {
+  text-decoration-color: currentColor;
+}
+a:focus-visible {
+  border-radius: 0.375rem;
+}
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+}
+svg {
+  display: block;
+}
+code,
+.mono {
+  font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  font-size: 0.92em;
+}
+summary {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+}
+::selection {
+  background: var(--light);
+  color: var(--ink);
+}
+
+[hidden] {
+  display: none;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.muted {
+  color: var(--ink-soft);
+}
+.small {
+  font-size: 1rem;
+}
+.lead {
+  font-size: clamp(1.1875rem, 1.1rem + 0.4vw, 1.375rem);
+  line-height: 1.45;
+  max-width: 36em;
+}
+.break {
+  overflow-wrap: anywhere;
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+.icon {
+  width: 1.375rem;
+  height: 1.375rem;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
+  "files": {
+    "includes": [
+      "**",
+      "!dist",
+      "!dist-ssr",
+      "!public",
+      "!src/catalog.json",
+      "!package-lock.json",
+      "!index.html",
+      "!test-results",
+      "!playwright-report",
+      "!e2e/__screenshots__"
+    ]
+  },
+  "formatter": { "indentStyle": "space", "indentWidth": 2, "lineWidth": 120 },
+  "linter": {
+    "enabled": true,
+    "rules": { "preset": "recommended" }
+  },
+  "assist": { "actions": { "source": { "organizeImports": "on" } } }
+}

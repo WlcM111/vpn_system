@@ -5,8 +5,9 @@
 [![PostgreSQL](https://img.shields.io/badge/postgres-16-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Kafka](https://img.shields.io/badge/kafka-3.9-231F20?logo=apachekafka)](https://kafka.apache.org/)
 
-Event-driven VPN subscription platform: six Go microservices, Kafka messaging
-with transactional outbox, PostgreSQL, and Telegram as the user interface.
+Event-driven VPN subscription platform: seven Go microservices, Kafka messaging
+with transactional outbox, PostgreSQL, and two front ends to one account — a
+Telegram bot and a website.
 
 **Running in production** with paying customers, automated subscription
 lifecycle and self-registering VPN nodes.
@@ -15,19 +16,24 @@ lifecycle and self-registering VPN nodes.
 
 ## What it does
 
-Users subscribe through a Telegram bot, pay through Platega (recommended) or
-YooKassa, and get a subscription link that their VPN client refreshes
-automatically. Access is granted, renewed
-and revoked without manual intervention. VPN nodes register themselves and are
-load-balanced by country.
+Users subscribe in a Telegram bot or on the website and get a subscription link
+that their VPN client refreshes automatically. The bot takes payments through
+Platega (recommended) and YooKassa, the website through Platega only. Signing up
+needs an email address or Telegram; both can be linked to one account, and the
+subscription, payments and referrals are the same wherever the user looks.
+Access is granted, renewed and revoked without manual intervention. VPN nodes
+register themselves and are load-balanced by country.
 
 ## Architecture
 
 ```mermaid
 graph TB
     U[Telegram user] --> BOT[tg-bot-gateway]
+    B[Browser] --> WEB[web-gateway]
+    WEB -->|sign-in codes| MAIL[smtp.bz]
 
     BOT -->|commands| K{{Kafka}}
+    WEB -->|commands| K
     K --> SUB[user-subscription]
     K --> BIL[billing]
     K --> CRY[crypto-billing]
@@ -44,7 +50,9 @@ graph TB
     YK[YooKassa] -.webhook.-> BIL
     CB[CryptoBot] -.webhook.-> CRY
 
-    SUB --- PG[(PostgreSQL)]
+    WEB --- PG[(PostgreSQL)]
+    BOT --- PG
+    SUB --- PG
     BIL --- PG
     CRY --- PG
     ORC --- PG
@@ -57,8 +65,9 @@ graph TB
 | Service | Responsibility |
 |---|---|
 | `tg-bot-gateway` | Telegram UI. Holds no business logic — publishes commands, renders notifications |
-| `user-subscription` | Source of truth for subscription state: trial, active, grace, expired |
-| `billing` | One-off payments via Platega (method 1, recommended) and YooKassa (method 2): checkout, status reconciliation, grace period, refunds. See [docs/payments-platega.md](docs/payments-platega.md) |
+| `web-gateway` | The website: pages, browser API, sign-in by email or Telegram. Holds no business logic either — publishes the same commands. See [docs/site.md](docs/site.md) |
+| `user-subscription` | Source of truth for accounts and subscription state: trial, active, grace, expired. Schedules the connection help and trial tips |
+| `billing` | One-off payments via Platega (method 1, recommended) and YooKassa (method 2, bot only): checkout, status reconciliation, grace period, refunds. See [Platega](docs/payments-platega.md) and [YooKassa](docs/payments-yookassa.md) |
 | `crypto-billing` | Cryptocurrency payments via CryptoBot (USDT, TON, BTC, ETH). Implemented and deployed; the payment option is currently hidden in the bot UI |
 | `vpn-orchestrator` | Node pool, load balancing, credential issuance, subscription feed |
 | `vpn-node-agent` | Runs on each VPN node, manages Xray users over gRPC, reports traffic. Lives in a [separate repository](https://github.com/WlcM111/vpn_node_agent) |
@@ -118,23 +127,27 @@ Hysteria2 → CDN.
 
 Split routing rules travel with the subscription, so domestic traffic bypasses
 the tunnel automatically. Rules are compiled per client family: Xray-based
-clients receive one format, Happ-based clients another.
+clients receive one format, Happ-based clients another. The Happ format is
+currently switched off in the manifest (`"happ_profile": false`), so today the
+rules reach v2RayTun and Streisand only.
 
 ## Tech stack
 
 Go 1.26 · PostgreSQL 16 · Apache Kafka 3.9 (KRaft) · Redis 7 · Docker Compose ·
-Prometheus · Grafana · Terraform · GitHub Actions · Xray-core · Hysteria2
+React 19 · TypeScript · Vite · Playwright · Prometheus · Grafana · Terraform ·
+GitHub Actions · Xray-core · Hysteria2
 
 ## Project scale
 
 | | |
 |---|---|
-| Go source | 17 000+ lines across 102 files |
-| Test code | 2 400+ lines across 14 files |
-| Services | 6 |
+| Go source | 33 900+ lines across 153 files |
+| Go test code | 17 300+ lines across 75 files |
+| Website | 7 100+ lines of TypeScript and CSS, 3 900+ lines of browser tests |
+| Services | 7 |
 | Kafka topics | 16 including dead-letter topics |
-| Database migrations | 33 |
-| Prometheus metrics | 28 |
+| Database migrations | 56 |
+| Prometheus metrics | 59 |
 
 ## Getting started
 
@@ -146,7 +159,11 @@ docker compose --env-file .env -f deploy/docker-compose.dev.yml up -d --build
 ```
 
 Grafana is available on `localhost:3000`, the subscription feed on
-`localhost:8084/sub/{token}`.
+`localhost:8084/sub/{token}`, the website on `localhost:8088`. Session cookies
+are HTTPS-only, so to sign in locally use the end-to-end stand (`make e2e-up`,
+https://localhost:58443). `web-gateway` refuses to start without its settings —
+fill in the Website section of `.env` or run `scripts/setup_web_env.sh`; the
+other services do not depend on it.
 
 ## Testing
 
@@ -155,6 +172,8 @@ make test              # unit tests
 make test-race         # with the race detector
 make test-integration  # against a real PostgreSQL via testcontainers
 make e2e               # full stack: payment webhook to subscription feed
+make web-check         # website: types, linter, unit tests, production build
+make e2e-web           # website in Chromium, WebKit and Firefox on the running stand
 make cover             # coverage report
 ```
 
@@ -169,22 +188,37 @@ outbox events, `FOR UPDATE SKIP LOCKED` under concurrent workers, and inbox
 idempotency across redelivery.
 
 **The end-to-end suite** brings up the full stack — Kafka, PostgreSQL, Redis
-and three services — publishes a checkout command, delivers a payment webhook,
+and the services — publishes a checkout command, delivers a payment webhook,
 and asserts that the subscription feed ends up serving a working configuration.
-The payment provider is replaced by a stub; everything else is real.
+The payment providers, Telegram and smtp.bz are replaced by a stub; everything
+else is real.
+
+**The browser suite** drives the website on the same stand: whole journeys
+(sign-up, linking, trial, payment, connection) against the real services, and
+every screen and state for layout, accessibility, keyboard, clicks and pixel
+comparison. See [docs/site.md](docs/site.md#разработка).
 
 Coverage of the packages that carry logic:
 
-| Package | Coverage |
-|---|---|
-| `internal/common/ratelimit` | 100.0% |
-| `internal/vpn_orchestrator` | 17.4% |
-| `internal/crypto_billing` | 7.0% |
-| `internal/billing` | 1.8% |
+| Package | Unit tests | With the integration suite |
+|---|---|---|
+| `internal/common/ratelimit` | 100.0% | 100.0% |
+| `internal/billing/platega` | 94.7% | 94.7% |
+| `internal/clients` | 94.3% | 94.3% |
+| `internal/webauth` | 28.4% | 83.7% |
+| `internal/web_gateway` | 13.4% | 81.9% |
+| `internal/accounts` | 18.1% | 75.5% |
+| `internal/vpn_orchestrator` | 29.2% | 65.1% |
+| `internal/billing` | 9.2% | 54.7% |
+| `internal/user_subscription` | 6.4% | 51.5% |
+| `internal/nudges` | 42.1% | 42.1% |
+| `internal/tg_bot_gateway` | 28.3% | 38.5% |
+| `internal/crypto_billing` | 7.0% | 7.0% |
 
-The billing packages are dominated by database access and provider HTTP calls,
-which integration tests cover better than unit tests; raising their numbers is
-the next step rather than a finished one.
+The packages that move money and access are dominated by database access, so
+integration tests cover them better than unit tests do. `crypto_billing` is the
+one that still relies on unit tests alone; raising its number is the next step
+rather than a finished one.
 
 ## Quality gates
 
@@ -204,6 +238,8 @@ that forced each decision, the options considered, and what it costs:
 - [Access revocation independent of the billing provider](docs/adr/0003-access-revocation-independent-of-billing.md)
 - [AWS as an infrastructure-as-code demonstration, not production hosting](docs/adr/0004-aws-not-in-production.md)
 - [Platega as a second payment provider inside billing](docs/adr/0005-platega-second-payment-provider.md)
+- [Reconcile compares state instead of replaying it](docs/adr/0006-state-based-node-reconcile.md)
+- [The website is a second front end to one account](docs/adr/0007-website-shares-one-account.md)
 
 ## Infrastructure
 
@@ -224,8 +260,16 @@ lifecycle, node health, payment flow and consumer lag. Health endpoints
 
 ## Operations
 
+- [Website](docs/site.md): settings, deployment, checks, rollback, what to look at
+  when something is wrong.
 - [Payments through Platega](docs/payments-platega.md): order statuses,
   reconciliation, orders that need a human decision.
+- [Payments through YooKassa](docs/payments-yookassa.md): the switch, webhooks,
+  reconciliation.
+- [Client applications](docs/clients.md): download links, import schemes and
+  when they were last checked.
+- [Connection help and trial tips](docs/user-messages.md): when the bot writes,
+  to whom, and how a message is never sent twice.
 - [Bonus campaigns](docs/bonus-campaign.md): grant free days to users whose
   access recently ended and send them a bot message — once per user, only to
   them (`scripts/bonus_campaign.sh`).

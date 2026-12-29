@@ -84,7 +84,7 @@ PSQL="${PGBIN}/psql -h ${PGSOCK} -p ${PGPORT} -U vpn"
 ${PSQL} -d postgres -q -c 'CREATE DATABASE vpn_platform;'
 
 echo "── применяю миграции"
-for sd in platform billing-service tg-bot-gateway user-subscription-service vpn-orchestrator-service crypto-billing-service; do
+for sd in platform billing-service tg-bot-gateway user-subscription-service vpn-orchestrator-service crypto-billing-service web-gateway; do
   [ -d "${ROOT}/migrations/${sd}" ] || continue
   for f in $(find "${ROOT}/migrations/${sd}" -maxdepth 1 -type f -name '*.sql' | sort); do
     if ! ${PSQL} -d vpn_platform -v ON_ERROR_STOP=1 -q -f "$f" >/dev/null 2>"${PGDATA}/mig.err"; then

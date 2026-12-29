@@ -42,6 +42,9 @@ type PaymentRecord struct {
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 	CommandID          string
+	// Channel — откуда начата оплата (bot | web). Заполняется для Platega;
+	// у YooKassa заказы бывают только из бота (значение столбца по умолчанию).
+	Channel string
 }
 
 type RecurringProfile struct {
@@ -115,39 +118,13 @@ func (r *Repository) UpdatePaymentCreated(
 			confirmation_url = $4,
 			payment_method_id = COALESCE(NULLIF($5, ''), payment_method_id),
 			raw_response = $6::jsonb,
+			-- Первая сверка — через минуту: уведомление могло не дойти.
+			next_check_at = CASE WHEN $3 IN ('canceled') THEN NULL ELSE now() + interval '1 minute' END,
 			updated_at = now()
 		WHERE order_id = $1
 	`, orderID, paymentID, status, confirmationURL, paymentMethodID, rawStr)
 	if err != nil {
 		return fmt.Errorf("update payment created: %w", err)
-	}
-	return nil
-}
-
-func (r *Repository) UpdatePaymentWebhookState(
-	ctx context.Context,
-	paymentID string,
-	status string,
-	paymentMethodID string,
-	cancellationReason string,
-	raw json.RawMessage,
-) error {
-	rawStr := "{}"
-	if len(raw) > 0 {
-		rawStr = string(raw)
-	}
-
-	_, err := r.pool.Exec(ctx, `
-		UPDATE payments
-		SET status = $2,
-			payment_method_id = COALESCE(NULLIF($3, ''), payment_method_id),
-			cancellation_reason = COALESCE(NULLIF($4, ''), cancellation_reason),
-			raw_response = $5::jsonb,
-			updated_at = now()
-		WHERE payment_id = $1 AND provider = 'yookassa'
-	`, paymentID, status, paymentMethodID, cancellationReason, rawStr)
-	if err != nil {
-		return fmt.Errorf("update payment webhook state: %w", err)
 	}
 	return nil
 }

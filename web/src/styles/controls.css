@@ -1,0 +1,658 @@
+/* Кнопка — «таблетка»: при наведении в ней зажигается свет. */
+.button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  min-height: 3.375rem;
+  padding: 0.625rem 1.625rem;
+  border: 2px solid transparent;
+  border-radius: var(--pill);
+  background: none;
+  font-weight: 650;
+  line-height: 1.2;
+  text-align: center;
+  text-decoration: none;
+  transition:
+    background-color 0.24s var(--ease),
+    color 0.24s var(--ease),
+    border-color 0.24s var(--ease),
+    box-shadow 0.24s var(--ease),
+    scale 0.24s var(--ease);
+}
+.button:active {
+  scale: 0.975;
+}
+/* Самые узкие телефоны: поля меньше, а в контактах поддержки значок уступает
+   место адресу — он должен читаться целиком. */
+@media (width < 22.5rem) {
+  .button {
+    padding-inline: 1.125rem;
+  }
+  .support .icon {
+    display: none;
+  }
+}
+.button-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.button-wide {
+  width: 100%;
+}
+.button-main {
+  background: var(--violet);
+  color: var(--paper);
+  box-shadow: 0 0.75rem 1.5rem -0.75rem rgb(90 50 212 / 0.55);
+}
+.button-plain {
+  border-color: var(--lilac);
+  background: var(--paper);
+  color: var(--ink);
+}
+.button-quiet {
+  min-height: 2.75rem;
+  max-width: calc(100% + 1.75rem + 4px);
+  margin-inline: calc(-0.875rem - 2px); /* текст стоит по краю сетки */
+  padding-inline: 0.875rem;
+  color: var(--violet-deep);
+}
+@media (hover: hover) {
+  .button-main:hover {
+    background: var(--light);
+    color: var(--ink);
+    box-shadow: 0 0.75rem 1.5rem -0.75rem rgb(214 150 20 / 0.6);
+  }
+  .button-plain:hover {
+    border-color: var(--violet);
+    background: var(--lilac-2);
+  }
+  .button-quiet:hover {
+    background: var(--lilac-2);
+  }
+}
+.button-main:active {
+  background: var(--light-soft);
+  color: var(--ink);
+}
+.button-plain:active,
+.button-quiet:active {
+  background: var(--lilac);
+}
+.button:disabled {
+  cursor: default;
+  box-shadow: none;
+  scale: none;
+}
+.button-main:disabled {
+  background: var(--lilac-2);
+  color: var(--ink-soft);
+}
+.button-plain:disabled {
+  border-color: var(--lilac-2);
+  background: none;
+  color: var(--ink-soft);
+}
+.button-quiet:disabled {
+  background: none;
+  color: var(--ink-soft);
+}
+.button[data-busy] {
+  cursor: progress;
+  scale: none;
+}
+/* Надпись невидима, но остаётся названием кнопки для программы чтения. */
+.button[data-busy] .button-label {
+  opacity: 0;
+}
+/* Ожидание: три огонька загораются по очереди. */
+.button-wait {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 2.75rem;
+  height: 0.625rem;
+  background:
+    radial-gradient(closest-side, currentColor 92%, transparent) 0 0 / 0.625rem 100% no-repeat,
+    radial-gradient(closest-side, currentColor 92%, transparent) 50% 0 / 0.625rem 100% no-repeat,
+    radial-gradient(closest-side, currentColor 92%, transparent) 100% 0 / 0.625rem 100% no-repeat;
+}
+
+.icon-button {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 2.75rem;
+  height: 2.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  transition: background-color 0.24s var(--ease);
+}
+@media (hover: hover) {
+  .icon-button:hover {
+    background: color-mix(in srgb, currentColor 12%, transparent);
+  }
+}
+.text-button {
+  padding: 0;
+  border: 0;
+  border-radius: 0.375rem;
+  background: none;
+  color: var(--violet-deep);
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.field {
+  display: grid;
+  gap: 0.5rem;
+}
+.field label {
+  font-weight: 650;
+}
+.field-box {
+  display: flex;
+  align-items: center;
+  border: 2px solid var(--stroke);
+  border-radius: var(--pill);
+  background: var(--paper);
+  transition: border-color 0.24s var(--ease);
+}
+/* Рамка — outline, а не тень: её видно и в режиме высокой контрастности. */
+.field-box:focus-within {
+  border-color: var(--violet);
+  outline: 3px solid var(--stroke);
+}
+.field input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 3.375rem;
+  padding: 0 1.375rem;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  font-size: 1.1875rem;
+  outline: none;
+}
+.field input::placeholder {
+  color: #746a90;
+  opacity: 1;
+}
+.field:has([aria-invalid]) .field-box {
+  border-color: var(--alarm);
+}
+.field-hint,
+.hint {
+  color: var(--ink-soft);
+  font-size: 1rem;
+}
+.field-error {
+  display: flex;
+  gap: 0.5rem;
+  color: var(--alarm);
+  font-weight: 600;
+  font-size: 1.0625rem;
+  line-height: 1.35;
+}
+.field-error .icon {
+  width: 1.25rem;
+  height: 1.25rem;
+  margin-top: 0.1em;
+}
+.field-code input {
+  --space: 0.32em;
+  min-height: 4.5rem;
+  font-family: var(--display);
+  font-size: 3rem;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+  letter-spacing: var(--space);
+  /* Разрядка есть и после последней цифры: сдвигаем для точного центра. */
+  padding-inline: calc(1rem + var(--space)) 1rem;
+  text-align: center;
+}
+@media (width < 22.5rem) {
+  .field-code input {
+    --space: 0.24em; /* шесть цифр помещаются и стоят по центру */
+  }
+}
+.field-code input::placeholder {
+  color: #b9a9e6;
+}
+
+/* Переключатель из двух половин: белая «таблетка» переезжает под выбранную. */
+.switch {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 0.3125rem;
+  border-radius: var(--pill);
+  background: var(--lilac-2);
+}
+.switch::before {
+  content: "";
+  position: absolute;
+  inset: 0.3125rem 50% 0.3125rem 0.3125rem;
+  z-index: -1;
+  border: 2px solid var(--violet);
+  border-radius: var(--pill);
+  background: var(--paper);
+  transition: translate 0.32s var(--ease);
+}
+.switch:has(label:last-child input:checked)::before {
+  translate: 100%;
+}
+.switch label,
+.devices label,
+.apps label {
+  position: relative;
+  display: grid;
+  cursor: pointer;
+}
+.switch input,
+.devices input,
+.apps input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.switch-side {
+  display: grid;
+  place-items: center;
+  min-height: 3rem;
+  padding: 0.25rem 0.5rem;
+  border-radius: var(--pill);
+  font-weight: 650;
+  line-height: 1.15;
+  text-align: center;
+}
+/* На самых узких телефонах подпись мельче, зато в одну строку. */
+@media (width < 22.5rem) {
+  .switch-side {
+    padding-inline: 0.25rem;
+    font-size: 1rem;
+  }
+}
+input:focus-visible + :is(.switch-side, .device, .app) {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.devices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.devices legend {
+  margin-bottom: 0.625rem;
+  padding: 0;
+  font-weight: 650;
+}
+.device {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 3.25rem;
+  padding: 0.5rem 1.125rem 0.5rem 0.875rem;
+  border: 2px solid var(--lilac);
+  border-radius: var(--pill);
+  background: var(--paper);
+  font-weight: 600;
+  line-height: 1.15;
+}
+.device,
+.app {
+  transition:
+    background-color 0.24s var(--ease),
+    border-color 0.24s var(--ease),
+    color 0.24s var(--ease);
+}
+input:checked + .device {
+  border-color: var(--violet);
+  background: var(--violet);
+  color: var(--paper);
+}
+@media (hover: hover) {
+  label:hover input:not(:checked) + :is(.device, .app) {
+    border-color: var(--violet);
+  }
+}
+
+.devices > .button {
+  display: none;
+}
+@media (width < 40rem) {
+  .devices:not([data-all]) {
+    align-items: center;
+    justify-content: space-between;
+    column-gap: calc(0.875rem + 2px); /* вылет тихой кнопки */
+  }
+  .devices:not([data-all]) legend {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+  .devices:not([data-all]) label:not(:has(:checked)) {
+    display: none;
+  }
+  .devices:not([data-all]) > .button {
+    display: inline-flex;
+  }
+}
+
+.apps {
+  display: grid;
+  gap: 0.5rem;
+}
+.app {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 1rem;
+  padding: 0.75rem 1.25rem;
+  border: 2px solid var(--lilac);
+  border-radius: var(--r-s);
+  background: var(--paper);
+}
+input:checked + .app {
+  border-color: var(--violet);
+  background: var(--violet);
+  color: var(--paper);
+}
+.app small {
+  color: var(--ink-soft);
+  font-size: 1rem;
+}
+input:checked + .app small {
+  color: inherit;
+}
+
+.toggle {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.875rem;
+  min-height: 2.75rem;
+  cursor: pointer;
+}
+.toggle input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+.toggle-track {
+  position: relative;
+  flex: none;
+  width: 3.75rem;
+  height: 2.125rem;
+  border: 2px solid var(--stroke);
+  border-radius: var(--pill);
+  background: var(--lilac-2);
+  transition:
+    background-color 0.24s var(--ease),
+    border-color 0.24s var(--ease);
+}
+.toggle-track::after {
+  content: "";
+  position: absolute;
+  inset: 0.1875rem auto 0.1875rem 0.1875rem;
+  width: 1.5rem;
+  border-radius: 50%;
+  background: var(--violet);
+  transition: translate 0.32s var(--ease);
+}
+.toggle input:checked + .toggle-track {
+  border-color: var(--violet);
+  background: var(--light);
+}
+.toggle input:checked + .toggle-track::after {
+  translate: 1.625rem;
+}
+.toggle input:focus-visible + .toggle-track {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+}
+.toggle:has(input:disabled) {
+  color: var(--ink-soft);
+  cursor: default;
+}
+.toggle input:disabled + .toggle-track {
+  border-color: var(--ink-soft);
+}
+.toggle input:disabled + .toggle-track::after {
+  background: var(--ink-soft);
+}
+
+.notice {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.875rem;
+  padding: 1.125rem 1.375rem;
+  border: 2px solid var(--lilac);
+  border-radius: calc(var(--r-m) - 0.25rem);
+  background: var(--paper);
+}
+.notice > div {
+  display: grid;
+  gap: 0.375rem;
+  justify-items: start;
+  min-width: 0;
+}
+.notice > .icon {
+  margin-top: 0.1em;
+  color: var(--violet);
+}
+.notice-title {
+  font-weight: 650;
+}
+.notice-text {
+  overflow-wrap: break-word;
+}
+.notice > .notice-action {
+  grid-column: 2;
+}
+/* На узком экране кнопка начинается от края: длинная надпись помещается в строку. */
+@media (width < 40rem) {
+  .notice > .notice-action {
+    grid-column: 1 / -1;
+  }
+}
+.notice-error {
+  border-color: var(--alarm);
+}
+.notice-error > .icon,
+.notice-error .notice-title {
+  color: var(--alarm);
+}
+.notice-good {
+  border-color: var(--light);
+  background: var(--light-soft);
+}
+.notice-good > .icon {
+  color: var(--ink);
+}
+
+.skeleton {
+  display: grid;
+  gap: 0.75rem;
+}
+.skeleton-row {
+  height: 1.5rem;
+  border-radius: var(--pill);
+  background: var(--lilac-2);
+}
+.skeleton-row:nth-child(3) {
+  height: 3.375rem;
+  width: 70%;
+}
+.skeleton-row:last-child {
+  width: 45%;
+}
+
+/* Раскрывающийся блок. */
+.more > summary,
+.faq summary {
+  list-style: none;
+}
+.more > summary::-webkit-details-marker,
+.faq summary::-webkit-details-marker {
+  display: none;
+}
+.more > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-height: 2.75rem;
+  margin-inline-start: -0.625rem;
+  padding-inline: 0.625rem 1rem;
+  border-radius: var(--pill);
+  color: var(--violet-deep);
+  font-weight: 650;
+  transition: background-color 0.24s var(--ease);
+}
+@media (hover: hover) {
+  .more > summary:hover {
+    background: var(--lilac-2);
+  }
+}
+.more > summary > .icon {
+  width: 1.25rem;
+  height: 1.25rem;
+  stroke-width: 2.5;
+  transition: rotate 0.32s var(--ease);
+}
+.more[open] > summary > .icon {
+  rotate: 90deg;
+}
+.more > :not(summary) {
+  margin-top: 0.5rem;
+}
+
+.qr {
+  width: 11rem;
+  max-width: 100%;
+  height: auto;
+  flex: none;
+  border-radius: var(--r-s);
+}
+.qr-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem 1.25rem;
+}
+.qr-row > :not(.qr) {
+  flex: 1 1 13rem;
+}
+.qr-row > div {
+  display: grid;
+  gap: 0.5rem;
+}
+
+/* На телефоне диалог — лист над нижним краем, на широком окне — в центре. */
+.dialog {
+  width: min(32rem, 100% - 1rem);
+  max-width: none;
+  max-height: none;
+  margin: auto auto max(0.5rem, env(safe-area-inset-bottom));
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-m);
+  background: var(--mist);
+  color: var(--ink);
+  overscroll-behavior: contain;
+}
+.dialog[open] {
+  max-height: calc(100dvh - 1.5rem);
+  overflow-y: auto;
+}
+.dialog::backdrop {
+  background: rgb(26 15 54 / 0.58);
+  backdrop-filter: blur(6px);
+}
+.dialog-body {
+  display: grid;
+  gap: 1.25rem;
+  padding: 1.5rem 1.25rem;
+}
+.dialog header {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.dialog header .icon-button {
+  margin: -0.375rem -0.5rem 0 0;
+}
+@media (width >= 40rem) and (height >= 30rem) {
+  .dialog {
+    margin: auto;
+  }
+  .dialog-body {
+    padding: 2rem;
+  }
+}
+
+.dialog-body > .button-quiet {
+  justify-self: start;
+}
+/* Промежуток равен вылету тихой кнопки: в строке области нажатия не налезают
+   друг на друга, а перенесённая на новую строку кнопка стоит по краю сетки. */
+.row:has(> .button-quiet) {
+  column-gap: calc(0.875rem + 2px);
+}
+
+.code-flow {
+  display: grid;
+  gap: 1.25rem;
+}
+.code-more {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 calc(1.75rem + 4px); /* два вылета тихих кнопок */
+}
+.telegram-steps {
+  display: grid;
+  gap: 1rem;
+}
+
+/* Дом: один рисунок на первой странице, входе и в кабинете. Размер задаёт экран. */
+.house {
+  width: 100%;
+  height: auto;
+}
+.house-light {
+  opacity: 0;
+}
+.house-window[data-lit] .house-light {
+  opacity: 1;
+}
+/* Тёмное стекло уходит совсем, иначе вокруг света видна его кромка. */
+.house-window[data-lit] .house-dark {
+  visibility: hidden;
+}
+.house-day {
+  font-family: var(--display);
+  font-size: 44px;
+  font-weight: 800;
+  text-anchor: middle;
+  fill: var(--ink);
+}

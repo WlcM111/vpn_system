@@ -1,9 +1,13 @@
 package tg_bot_gateway
 
-import "fmt"
+import (
+	"fmt"
+
+	"vpn-platform/internal/referrals"
+)
 
 // referralScreenText формирует экран реферальной программы.
-func referralScreenText(stats *referralStatsView, botUsername string) string {
+func referralScreenText(stats *referrals.Stats, botUsername string) string {
 	link := referralLink(botUsername, stats.Code)
 
 	remainder := 0

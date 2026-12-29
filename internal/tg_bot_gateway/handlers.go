@@ -11,6 +11,7 @@ import (
 
 	commonkafka "vpn-platform/internal/common/kafka"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/webauth"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/google/uuid"
@@ -36,6 +37,14 @@ func (a *App) handleUpdate(ctx context.Context, update tgbotapi.Update) {
 	unlock := a.lockChat(chatID)
 	defer unlock()
 
+	// Переход с сайта: до ввода кода на сайте бот не создаёт ни профиль, ни
+	// аккаунт (см. handleSiteRequest).
+	if arg, ok := strings.CutPrefix(text, "/start "); ok && webauth.IsStartParam(strings.TrimSpace(arg)) {
+		log.Printf("[tg-bot] update chat=%d text=%q msg_id=%d", chatID, logText(text), msg.MessageID)
+		a.handleSiteRequest(ctx, chatID, msg.From, strings.TrimSpace(arg))
+		return
+	}
+
 	state, err := a.stateStore.Get(ctx, chatID)
 	if err != nil || state == nil {
 		log.Printf("[tg-bot] failed to get state chat=%d err=%v", chatID, err)
@@ -51,7 +60,7 @@ func (a *App) handleUpdate(ctx context.Context, update tgbotapi.Update) {
 	}
 
 	log.Printf("[tg-bot] update chat=%d user=%s step=%s text=%q msg_id=%d",
-		chatID, username, state.Step, text, msg.MessageID)
+		chatID, username, state.Step, logText(text), msg.MessageID)
 
 	if text == "/start" || strings.HasPrefix(text, "/start ") {
 		// Deep-link реферала: /start ref_<code>. Фиксируем переход до показа меню.
@@ -71,6 +80,14 @@ func (a *App) handleUpdate(ctx context.Context, update tgbotapi.Update) {
 
 	// Кнопки, убранные из меню, — только пояснение, без действия.
 	if a.handleRemovedButton(ctx, chatID, state, text) {
+		return
+	}
+
+	// Пункты меню работают на любом шаге: клавиатуру мог заменить другой
+	// сервис. Так, после оплаты приходит меню подписки, а шаг ещё «выбор
+	// способа оплаты» — и «Получить ссылку» снова предлагала бы платить.
+	if isMenuAction(text) {
+		a.handleMainMenuChoice(ctx, chatID, state, text)
 		return
 	}
 
@@ -134,6 +151,16 @@ func (a *App) sendMainMenu(chatID int64, withText bool) {
 	}
 }
 
+// isMenuAction — кнопки, у которых одно значение в любом разделе.
+func isMenuAction(text string) bool {
+	switch text {
+	case btnBuySubscription, btnMySubscription, btnTrial, btnConnect, btnDownloadVPN, btnSupport,
+		btnGetConfig, btnRotateToken, btnServicesInfo, btnReferral, btnClientHapp, btnClientXray:
+		return true
+	}
+	return false
+}
+
 func (a *App) handleMainMenuChoice(ctx context.Context, chatID int64, state *ChatState, text string) {
 	switch text {
 	case btnBuySubscription:
@@ -147,14 +174,20 @@ func (a *App) handleMainMenuChoice(ctx context.Context, chatID int64, state *Cha
 	case btnTrial:
 		a.handleStartTrial(ctx, chatID, state)
 
-	case btnDownloadVPN:
-		a.handleDownloadVPN(ctx, chatID, state)
+	// «Скачать приложение» — прежнее название этой кнопки: она осталась на
+	// старых клавиатурах.
+	case btnConnect, btnDownloadVPN:
+		a.handleConnect(ctx, chatID, state)
 
 	case btnSupport:
 		a.handleSupport(ctx, chatID, state)
 
 	case btnGetConfig:
 		a.handleGetConfig(ctx, chatID, state)
+
+	// Кнопки прежнего меню выбора приложения.
+	case btnClientHapp, btnClientXray:
+		a.handleClientChoice(ctx, chatID, state, text)
 
 	case btnRotateToken:
 		a.handleRotateToken(ctx, chatID, state)
@@ -219,10 +252,14 @@ func (a *App) handleCreateCryptoCheckout(
 		return
 	}
 
+	accountID, ok := a.account(ctx, chatID)
+	if !ok {
+		return
+	}
 	cmd := &kafkacontracts.CreateCryptoCheckoutCommand{
 		Type:       kafkacontracts.CryptoCommandCreateCheckout,
 		CommandID:  uuid.NewString(),
-		TelegramID: chatID,
+		TelegramID: accountID,
 		PlanCode:   planCode,
 		// Asset пустой — сервис подставит CRYPTOBOT_DEFAULT_ASSET (USDT по умолчанию).
 		// В будущем тут можно добавить под-меню выбора актива.
@@ -231,7 +268,7 @@ func (a *App) handleCreateCryptoCheckout(
 	opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	if err := a.kafkaProducer.PublishJSON(opCtx, commonkafka.TopicCryptoCommands, fmt.Sprint(chatID), cmd); err != nil {
+	if err := a.publisher().PublishJSON(opCtx, commonkafka.TopicCryptoCommands, fmt.Sprint(accountID), cmd); err != nil {
 		slog.Error("tg-bot publish create crypto checkout failed", "err", err)
 		a.sendText(chatID,
 			"Не удалось начать оплату криптой. Попробуй чуть позже или выбери оплату картой.",
@@ -244,7 +281,7 @@ func (a *App) handleCreateCryptoCheckout(
 		buyMenuKeyboard())
 }
 
-func (a *App) publishSubscriptionCommand(ctx context.Context, telegramID int64, cmd any) error {
+func (a *App) publishSubscriptionCommand(ctx context.Context, accountID int64, cmd any) error {
 	if !a.kafkaEnabled() {
 		return nil
 	}
@@ -252,7 +289,7 @@ func (a *App) publishSubscriptionCommand(ctx context.Context, telegramID int64, 
 	opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	return a.kafkaProducer.PublishJSON(opCtx, commonkafka.TopicSubscriptionCommands, fmt.Sprint(telegramID), cmd)
+	return a.publisher().PublishJSON(opCtx, commonkafka.TopicSubscriptionCommands, fmt.Sprint(accountID), cmd)
 }
 
 func (a *App) sendText(chatID int64, text string, keyboard tgbotapi.ReplyKeyboardMarkup) {
@@ -287,16 +324,20 @@ func (a *App) handleBindCard(ctx context.Context, chatID int64, state *ChatState
 		return
 	}
 
+	accountID, ok := a.account(ctx, chatID)
+	if !ok {
+		return
+	}
 	cmd := &kafkacontracts.BindCardCommand{
 		Type:       kafkacontracts.BillingCommandBindCard,
 		CommandID:  uuid.NewString(),
-		TelegramID: chatID,
+		TelegramID: accountID,
 	}
 
 	opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	if err := a.kafkaProducer.PublishJSON(opCtx, commonkafka.TopicBillingCommands, fmt.Sprint(chatID), cmd); err != nil {
+	if err := a.publisher().PublishJSON(opCtx, commonkafka.TopicBillingCommands, fmt.Sprint(accountID), cmd); err != nil {
 		log.Printf("[tg-bot] publish bind card command error: %v", err)
 		a.sendText(chatID, "Не удалось начать привязку карты.", buyMenuKeyboard())
 		return
@@ -322,16 +363,20 @@ func (a *App) handleUnbindCard(ctx context.Context, chatID int64, state *ChatSta
 		return
 	}
 
+	accountID, ok := a.account(ctx, chatID)
+	if !ok {
+		return
+	}
 	cmd := &kafkacontracts.UnbindCardCommand{
 		Type:       kafkacontracts.BillingCommandUnbindCard,
 		CommandID:  uuid.NewString(),
-		TelegramID: chatID,
+		TelegramID: accountID,
 	}
 
 	opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	if err := a.kafkaProducer.PublishJSON(opCtx, commonkafka.TopicBillingCommands, fmt.Sprint(chatID), cmd); err != nil {
+	if err := a.publisher().PublishJSON(opCtx, commonkafka.TopicBillingCommands, fmt.Sprint(accountID), cmd); err != nil {
 		log.Printf("[tg-bot] publish unbind card command error: %v", err)
 		a.sendText(chatID, "Не удалось отправить запрос на отвязку карты.", buyMenuKeyboard())
 		return
@@ -347,13 +392,17 @@ func (a *App) handleMySubscription(ctx context.Context, chatID int64, state *Cha
 	}
 
 	if a.kafkaEnabled() {
+		accountID, ok := a.account(ctx, chatID)
+		if !ok {
+			return
+		}
 		cmd := &kafkacontracts.GetStatusCommand{
 			Type:       kafkacontracts.SubscriptionCommandGetStatus,
 			CommandID:  uuid.NewString(),
-			TelegramID: chatID,
+			TelegramID: accountID,
 		}
 
-		if err := a.publishSubscriptionCommand(ctx, chatID, cmd); err != nil {
+		if err := a.publishSubscriptionCommand(ctx, accountID, cmd); err != nil {
 			log.Printf("[tg-bot] publish get_status error: %v", err)
 			a.sendText(chatID, "Не удалось запросить статус подписки 😔\nПопробуй позже.", mainMenuKeyboard())
 			return
@@ -387,13 +436,17 @@ func (a *App) handleStartTrial(ctx context.Context, chatID int64, state *ChatSta
 	}
 
 	if a.kafkaEnabled() {
+		accountID, ok := a.account(ctx, chatID)
+		if !ok {
+			return
+		}
 		cmd := &kafkacontracts.StartTrialCommand{
 			Type:       kafkacontracts.SubscriptionCommandStartTrial,
 			CommandID:  uuid.NewString(),
-			TelegramID: chatID,
+			TelegramID: accountID,
 		}
 
-		if err := a.publishSubscriptionCommand(ctx, chatID, cmd); err != nil {
+		if err := a.publishSubscriptionCommand(ctx, accountID, cmd); err != nil {
 			log.Printf("[tg-bot] publish start_trial error: %v", err)
 			a.sendText(chatID, "Сейчас не получается оформить пробный период 😔", mainMenuKeyboard())
 			return
@@ -420,39 +473,24 @@ func (a *App) handleStartTrial(ctx context.Context, chatID int64, state *ChatSta
 	}
 }
 
-func (a *App) handleDownloadVPN(_ context.Context, chatID int64, _ *ChatState) {
-	msg := tgbotapi.NewMessage(chatID, downloadVPNText())
-	msg.ParseMode = "Markdown"
-	msg.ReplyMarkup = mainMenuWithBackKeyboard()
-	if _, err := a.bot.Send(msg); err != nil {
-		log.Printf("[tg-bot] failed to send download text: %v", err)
-	}
-}
-
 func (a *App) handleSupport(_ context.Context, chatID int64, _ *ChatState) {
 	a.sendText(chatID, supportText(), mainMenuWithBackKeyboard())
 }
 
-// handleGetConfig показывает меню выбора приложения. Ключ выдаётся уже под
-// конкретный клиент: для Happ/Incy подписка несёт правила маршрутизации с
-// авто-активацией, для v2RayTun/Streisand — в формате их ядра.
+// handleGetConfig присылает личную ссылку. Приложение по ней определяется
+// автоматически; пошаговый импорт — под кнопкой «Подключиться».
 func (a *App) handleGetConfig(ctx context.Context, chatID int64, state *ChatState) {
-	state.Step = StepClientChoice
+	state.Step = StepMainMenu
 	if err := a.stateStore.Set(ctx, chatID, state); err != nil {
 		log.Printf("[tg-bot] failed to save state: %v", err)
 	}
-
-	msg := "📱 *Какое приложение вы используете?*\n\n" +
-		"⭐ *Happ / Incy* — рекомендуем\n" +
-		"Ключ настроится сам: при заходе на любые сайты ничего выключать не нужно, всё работает как обычно.\n\n" +
-		"*v2RayTun / Streisand*\n" +
-		"Тоже поддерживаются — ключ придёт в их формате.\n\n" +
-		"Выберите вариант ниже 👇"
-
-	a.sendMarkdown(chatID, msg, clientChoiceKeyboard())
+	if a.requestLink(ctx, chatID, "") && a.kafkaEnabled() {
+		a.sendText(chatID, "Готовлю вашу ссылку, секунду 👌", mainMenuWithBackKeyboard())
+	}
 }
 
-// handleClientChoice обрабатывает выбор приложения и запрашивает ключ под него.
+// handleClientChoice — кнопки «Happ / Incy» и «v2RayTun / Streisand» на старых
+// клавиатурах: ссылка приходит в том же виде, что и раньше.
 func (a *App) handleClientChoice(ctx context.Context, chatID int64, state *ChatState, text string) {
 	var group string
 	switch text {
@@ -460,43 +498,16 @@ func (a *App) handleClientChoice(ctx context.Context, chatID int64, state *ChatS
 		group = "happ"
 	case btnClientXray:
 		group = "xray"
-
-	case btnBack, btnMainMenu:
-		state.Step = StepMainMenu
-		_ = a.stateStore.Set(ctx, chatID, state)
-		a.sendMainMenu(chatID, true)
-		return
 	default:
-		// Любой другой текст — показать меню выбора ещё раз.
-		a.handleGetConfig(ctx, chatID, state)
+		a.handleMainMenuChoice(ctx, chatID, state, text)
 		return
 	}
-
 	state.Step = StepMainMenu
 	if err := a.stateStore.Set(ctx, chatID, state); err != nil {
 		log.Printf("[tg-bot] failed to save state: %v", err)
 	}
-
-	if a.kafkaEnabled() {
-		cmd := &kafkacontracts.GetLinksCommand{
-			Type:        kafkacontracts.SubscriptionCommandGetLinks,
-			CommandID:   uuid.NewString(),
-			TelegramID:  chatID,
-			ClientGroup: group,
-		}
-
-		if err := a.publishSubscriptionCommand(ctx, chatID, cmd); err != nil {
-			log.Printf("[tg-bot] publish get_links error: %v", err)
-			a.sendText(chatID, "Сейчас не получается сформировать ссылку доступа 😔", mainMenuWithBackKeyboard())
-			return
-		}
-
-		a.sendText(chatID, "Готовлю ваш ключ, секунду 👌", mainMenuWithBackKeyboard())
-		return
-	}
-
-	if err := a.sendSubscriptionLinksForUser(ctx, chatID); err != nil {
-		log.Printf("[tg-bot] sendSubscriptionLinksForUser error: %v", err)
+	if a.requestLink(ctx, chatID, group) && a.kafkaEnabled() {
+		a.sendText(chatID, "Готовлю вашу ссылку, секунду 👌", mainMenuWithBackKeyboard())
 	}
 }
 
@@ -508,14 +519,18 @@ func (a *App) handleRotateToken(ctx context.Context, chatID int64, state *ChatSt
 		return
 	}
 
+	accountID, ok := a.account(ctx, chatID)
+	if !ok {
+		return
+	}
 	cmd := &kafkacontracts.RotateTokenCommand{
 		Type:       kafkacontracts.SubscriptionCommandRotateToken,
 		CommandID:  uuid.NewString(),
-		TelegramID: chatID,
+		TelegramID: accountID,
 		Reason:     "user_request",
 	}
 
-	if err := a.publishSubscriptionCommand(ctx, chatID, cmd); err != nil {
+	if err := a.publishSubscriptionCommand(ctx, accountID, cmd); err != nil {
 		log.Printf("[tg-bot] publish rotate_token error: %v", err)
 		a.sendText(chatID, "Сейчас не получается перевыпустить ссылку 😔 Попробуйте позже.", mainMenuWithBackKeyboard())
 		return

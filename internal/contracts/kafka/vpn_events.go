@@ -91,6 +91,11 @@ type VPNNodeTrafficItem struct {
 	// из данных клиента. Пустое значение = агент старой версии: центр обязан
 	// считать такой трафик НЕклассифицированным и не относить его к CDN-квоте.
 	InboundTag string `json:"inbound_tag,omitempty"`
+
+	// LastConnectAt — последнее успешное подключение к отдельному серверу
+	// Hysteria2 на узле. Трафик в нём по пользователям не считается, поэтому
+	// отмечается сам факт: время, без адреса клиента и посещённых ресурсов.
+	LastConnectAt *time.Time `json:"last_connect_at,omitempty"`
 }
 
 // VPNNodeTrafficEvent — пачка трафика по всем активным пользователям узла за один
@@ -101,4 +106,11 @@ type VPNNodeTrafficEvent struct {
 	ServerKey string               `json:"server_key"`
 	Items     []VPNNodeTrafficItem `json:"items"`
 	CreatedAt time.Time            `json:"created_at"`
+
+	// XrayStartedAt — когда запущен Xray: его счётчики начинаются с нуля при
+	// каждом запуске. HysteriaAccounting — агент отмечает подключения к
+	// отдельному серверу Hysteria2 (LastConnectAt). Агенты прежней версии этих
+	// полей не присылают, и центр считает такие данные неполными.
+	XrayStartedAt      *time.Time `json:"xray_started_at,omitempty"`
+	HysteriaAccounting bool       `json:"hysteria_accounting,omitempty"`
 }

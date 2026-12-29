@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -47,7 +48,15 @@ func setupSubscriptionDB(t *testing.T, extra ...string) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	for _, dir := range append([]string{"platform", "user-subscription-service"}, extra...) {
+	// Порядок — как у контейнера migrate. Биллинг и оркестратор нужны всегда:
+	// выдача доступа читает журнал платежей и счётчики трафика.
+	dirs := []string{"platform", "billing-service", "tg-bot-gateway", "user-subscription-service", "vpn-orchestrator-service", "crypto-billing-service"}
+	for _, dir := range extra {
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	for _, dir := range dirs {
 		root := filepath.Join("..", "..", "migrations", dir)
 		entries, err := os.ReadDir(root)
 		if err != nil {
@@ -80,7 +89,7 @@ func seedExpired(t *testing.T, pool *pgxpool.Pool, svc *Service, telegramID int6
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.repo.ensureUserAndStateTx(ctx, tx, telegramID, "LT"); err != nil {
+	if _, err := svc.repo.ensureUserAndStateTx(ctx, tx, telegramID, "LT"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tx.Exec(ctx, `

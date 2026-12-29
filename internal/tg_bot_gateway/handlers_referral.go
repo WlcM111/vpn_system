@@ -24,13 +24,17 @@ func (a *App) handleReferralStartParam(ctx context.Context, chatID int64, arg st
 	if code == "" {
 		return
 	}
+	accountID, ok := a.account(ctx, chatID)
+	if !ok {
+		return
+	}
 	cmd := &kafkacontracts.ReferralAttributeCommand{
 		Type:              kafkacontracts.SubscriptionCommandReferralAttribute,
 		CommandID:         uuid.NewString(),
-		RefereeTelegramID: chatID,
+		RefereeTelegramID: accountID,
 		ReferrerCode:      code,
 	}
-	if err := a.publishSubscriptionCommand(ctx, chatID, cmd); err != nil {
+	if err := a.publishSubscriptionCommand(ctx, accountID, cmd); err != nil {
 		log.Printf("[tg-bot] referral attribute publish failed chat=%d: %v", chatID, err)
 	}
 }
@@ -40,7 +44,11 @@ func (a *App) handleReferralMenu(ctx context.Context, chatID int64, state *ChatS
 	state.Step = StepReferralMenu
 	_ = a.stateStore.Set(ctx, chatID, state)
 
-	stats, err := a.loadReferralStats(ctx, chatID)
+	accountID, ok := a.account(ctx, chatID)
+	if !ok {
+		return
+	}
+	stats, err := a.loadReferralStats(ctx, accountID)
 	if err != nil {
 		log.Printf("[tg-bot] load referral stats failed chat=%d: %v", chatID, err)
 		a.sendText(chatID, "Не удалось загрузить реферальную программу. Попробуйте позже.", referralMenuKeyboard())
@@ -75,7 +83,11 @@ func (a *App) handleReferralMenuChoice(ctx context.Context, chatID int64, state 
 // подтверждение. Telegram Bot API не умеет класть текст в буфер устройства —
 // моноширинный текст с копированием по тапу это стандартное решение.
 func (a *App) handleReferralCopyLink(ctx context.Context, chatID int64) {
-	stats, err := a.loadReferralStats(ctx, chatID)
+	accountID, ok := a.account(ctx, chatID)
+	if !ok {
+		return
+	}
+	stats, err := a.loadReferralStats(ctx, accountID)
 	if err != nil {
 		a.sendText(chatID, "Не удалось получить ссылку. Попробуйте позже.", referralMenuKeyboard())
 		return
@@ -97,12 +109,16 @@ func (a *App) handleReferralCopyLink(ctx context.Context, chatID int64) {
 // handleReferralRedeem публикует команду начисления. Результат придёт уведомлением
 // из user-subscription (как во всей системе оповещений).
 func (a *App) handleReferralRedeem(ctx context.Context, chatID int64) {
+	accountID, ok := a.account(ctx, chatID)
+	if !ok {
+		return
+	}
 	cmd := &kafkacontracts.ReferralRedeemCommand{
 		Type:       kafkacontracts.SubscriptionCommandReferralRedeem,
 		CommandID:  uuid.NewString(),
-		TelegramID: chatID,
+		TelegramID: accountID,
 	}
-	if err := a.publishSubscriptionCommand(ctx, chatID, cmd); err != nil {
+	if err := a.publishSubscriptionCommand(ctx, accountID, cmd); err != nil {
 		log.Printf("[tg-bot] referral redeem publish failed chat=%d: %v", chatID, err)
 		a.sendText(chatID, "Не удалось обработать запрос. Попробуйте позже.", referralMenuKeyboard())
 		return

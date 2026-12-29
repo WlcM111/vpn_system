@@ -111,6 +111,8 @@ func newDatabase(t *testing.T, stopBefore string) (*pgxpool.Pool, string) {
 	t.Cleanup(pool.Close)
 	applyDir(t, pool, filepath.Join("..", "..", "migrations", "platform"), "")
 	applyDir(t, pool, filepath.Join("..", "..", "migrations", "billing-service"), stopBefore)
+	// Аккаунты (почта и Telegram покупателя) хранит user-subscription.
+	applyDir(t, pool, filepath.Join("..", "..", "migrations", "user-subscription-service"), "")
 	return pool, dsn
 }
 
@@ -278,6 +280,12 @@ func (st *plategaStub) createCount() int {
 	return len(st.creates)
 }
 
+func (st *plategaStub) lastCreate() map[string]any {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.creates[len(st.creates)-1]
+}
+
 func (st *plategaStub) setMode(m string) {
 	st.mu.Lock()
 	st.mode = m
@@ -292,11 +300,22 @@ type yooStub struct {
 	srv     *httptest.Server
 	creates atomic.Int32
 	fail    atomic.Int32 // HTTP-код ошибки создания; 0 — успех
+
+	mu       sync.Mutex
+	payments map[string]map[string]any
 }
 
+// newYooStub — YooKassa по документированному контракту: платёж создаётся в
+// pending с суммой и metadata запроса, GET отдаёт его текущее состояние.
 func newYooStub(t *testing.T) *yooStub {
-	ys := &yooStub{}
+	ys := &yooStub{payments: map[string]map[string]any{}}
 	ys.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if user, pass, ok := r.BasicAuth(); !ok || user != "shop" || pass != "yoo-secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		ys.mu.Lock()
+		defer ys.mu.Unlock()
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/payments":
 			ys.creates.Add(1)
@@ -305,11 +324,23 @@ func newYooStub(t *testing.T) *yooStub {
 				_, _ = io.WriteString(w, `{"type":"error","code":"internal_server_error"}`)
 				return
 			}
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
 			id := newUUID()
-			_, _ = fmt.Fprintf(w, `{"id":%q,"status":"pending","paid":false,"confirmation":{"type":"redirect","confirmation_url":"https://yoomoney.test/%s"},"payment_method":{"id":%q,"type":"bank_card","saved":false}}`, id, id, id)
+			ys.payments[id] = map[string]any{
+				"id": id, "status": "pending", "paid": false,
+				"amount": req["amount"], "metadata": req["metadata"],
+				"confirmation":   map[string]any{"type": "redirect", "confirmation_url": "https://yoomoney.test/" + id},
+				"payment_method": map[string]any{"id": id, "type": "bank_card", "saved": false},
+			}
+			_ = json.NewEncoder(w).Encode(ys.payments[id])
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/payments/"):
-			id := strings.TrimPrefix(r.URL.Path, "/payments/")
-			_, _ = fmt.Fprintf(w, `{"id":%q,"status":"succeeded","paid":true}`, id)
+			p, ok := ys.payments[strings.TrimPrefix(r.URL.Path, "/payments/")]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(p)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -317,6 +348,21 @@ func newYooStub(t *testing.T) *yooStub {
 	t.Cleanup(ys.srv.Close)
 	return ys
 }
+
+// set меняет поля платежа на стороне YooKassa.
+func (ys *yooStub) set(id string, fields map[string]any) {
+	ys.mu.Lock()
+	defer ys.mu.Unlock()
+	if ys.payments[id] == nil {
+		ys.payments[id] = map[string]any{"id": id}
+	}
+	for k, v := range fields {
+		ys.payments[id][k] = v
+	}
+}
+
+// pay — покупатель оплатил.
+func (ys *yooStub) pay(id string) { ys.set(id, map[string]any{"status": "succeeded", "paid": true}) }
 
 // ---------------------------------------------------------------------------
 // Окружение теста.
@@ -600,7 +646,8 @@ func TestPlategaRedeliveryAfterProviderCreatingDoesNotRecreate(t *testing.T) {
 	// Имитация падения процесса сразу после отметки provider_creating.
 	rec := &PaymentRecord{OrderID: cmd.CommandID, CommandID: cmd.CommandID, TelegramID: cmd.TelegramID,
 		CheckoutType: string(kafkacontracts.BillingCheckoutTypeSubscription), PlanCode: "monthly_30d", DurationDays: 30,
-		AmountValue: "89.00", Currency: "RUB", Description: "x", IdempotenceKey: "platega:" + cmd.CommandID, Metadata: map[string]string{}}
+		AmountValue: "89.00", Currency: "RUB", Description: "x", IdempotenceKey: "platega:" + cmd.CommandID, Metadata: map[string]string{},
+		Channel: channelBot}
 	if _, err := e.svc.repo.ReservePlategaCheckout(ctx, rec, 2*time.Minute); err != nil {
 		t.Fatal(err)
 	}
@@ -998,6 +1045,7 @@ func TestYooKassaPathPreservedWithReuseAndFailureNotice(t *testing.T) {
 	// Вебхук YooKassa для этого платежа по-прежнему выдаёт подписку.
 	var paymentID string
 	_ = e.pool.QueryRow(ctx, `SELECT payment_id FROM payments WHERE order_id=$1`, old.CommandID).Scan(&paymentID)
+	e.yoo.pay(paymentID)
 	n := &yooKassaWebhookNotification{Type: "notification", Event: "payment.succeeded", Object: yooKassaWebhookObject{ID: paymentID, Status: "succeeded", Paid: true}}
 	if err := e.svc.ProcessWebhook(ctx, n, json.RawMessage(`{}`), "fp-"+paymentID); err != nil {
 		t.Fatal(err)
@@ -1077,6 +1125,7 @@ func TestYooKassaCheckoutDisabledReportsUnavailable(t *testing.T) {
 	}
 
 	// Платёж, созданный до выключения, зачисляется как раньше.
+	e.yoo.pay(paymentID)
 	wh := &yooKassaWebhookNotification{Type: "notification", Event: "payment.succeeded", Object: yooKassaWebhookObject{ID: paymentID, Status: "succeeded", Paid: true}}
 	if err := svc.ProcessWebhook(ctx, wh, json.RawMessage(`{}`), "fp-"+paymentID); err != nil {
 		t.Fatal(err)
@@ -1211,7 +1260,9 @@ func TestMigrationKeepsOldYooKassaPayments(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT provider FROM payments WHERE order_id=$1`, orderID).Scan(&provider); err != nil || provider != "yookassa" {
 		t.Fatalf("provider after migration: %q %v", provider, err)
 	}
+	applyFile(t, pool, filepath.Join("..", "..", "migrations", "billing-service", "0007_checkout_channel.sql"))
 	e := newEnvWithPool(t, pool)
+	e.yoo.set(paymentID, map[string]any{"status": "succeeded", "paid": true, "amount": map[string]any{"value": "89.00", "currency": "RUB"}})
 	n := &yooKassaWebhookNotification{Type: "notification", Event: "payment.succeeded", Object: yooKassaWebhookObject{ID: paymentID, Status: "succeeded", Paid: true}}
 	if err := e.svc.ProcessWebhook(ctx, n, json.RawMessage(`{}`), "fp-old"); err != nil {
 		t.Fatalf("late confirmation of an old payment: %v", err)

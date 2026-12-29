@@ -72,6 +72,17 @@ func selectHysteriaForServer(endpoints []HysteriaEndpoint, serverKey string) (Hy
 	return HysteriaEndpoint{}, false
 }
 
+// BuildHysteriaURLForClient строит ссылку под конкретный клиент. v2RAGE работает
+// только с одним портом и смену портов (port hopping) не поддерживает
+// (https://v2rage.com/docs/, раздел Hysteria 2), поэтому для него диапазон
+// портов убирается: основной порт узла принимает те же подключения.
+func BuildHysteriaURLForClient(e HysteriaEndpoint, userUUID string, family clientFamily) string {
+	if family == clientFamilyV2Rage {
+		e.Mport, e.HopInterval = "", 0
+	}
+	return BuildHysteriaURL(e, userUUID)
+}
+
 // BuildHysteriaURL строит hysteria2://-ссылку. Паролем выступает UUID
 // пользователя — его же проверяет node-agent при аутентификации.
 //

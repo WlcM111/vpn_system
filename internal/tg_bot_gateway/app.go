@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"vpn-platform/internal/accounts"
 	commonkafka "vpn-platform/internal/common/kafka"
 	"vpn-platform/internal/common/postgres"
 
@@ -30,15 +31,17 @@ type App struct {
 
 	kafkaProducer     *commonkafka.Producer
 	notificationsRead *kafkago.Reader
-	// billingPublisher — подмена отправки команд в billing (тесты); nil —
+	// commandPublisher — подмена отправки команд сервисам (тесты); nil —
 	// отправка через kafkaProducer.
-	billingPublisher jsonPublisher
+	commandPublisher jsonPublisher
 	chatLocks        sync.Map
 	stopOnce         sync.Once
 
 	ctx       context.Context
 	cancel    context.CancelFunc
 	pgPool    *pgxpool.Pool
+	accounts  *accounts.Repository // nil — без базы (mock-режим)
+	site      *siteConfig          // nil — сайт не настроен
 	stopCh    chan struct{}
 	documents *documentsStore
 
@@ -105,7 +108,7 @@ func NewApp() (*App, error) {
 		return nil, ErrMissingToken
 	}
 
-	bot, err := tgbotapi.NewBotAPI(token)
+	bot, err := tgbotapi.NewBotAPIWithAPIEndpoint(token, telegramAPIBase()+"/bot%s/%s")
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +176,7 @@ func NewApp() (*App, error) {
 		}
 	}
 
-	return &App{
+	app := &App{
 		bot:                   bot,
 		stateStore:            stateStore,
 		backend:               backend,
@@ -185,7 +188,21 @@ func NewApp() (*App, error) {
 		pgPool:                pgPool,
 		documents:             newDocumentsStore(),
 		referralUsersPerMonth: referralUsersPerMonth,
-	}, nil
+	}
+	if pgPool != nil {
+		app.accounts = accounts.NewRepository(pgPool)
+	}
+	app.site = app.newSiteConfig()
+	return app, nil
+}
+
+// telegramAPIBase — адрес Bot API. TELEGRAM_API_BASE нужен для собственного
+// сервера Bot API и сквозных тестов.
+func telegramAPIBase() string {
+	if base := strings.TrimRight(strings.TrimSpace(os.Getenv("TELEGRAM_API_BASE")), "/"); base != "" {
+		return base
+	}
+	return "https://api.telegram.org"
 }
 
 var ErrMissingToken = tgbotapi.Error{Message: "TELEGRAM_BOT_TOKEN is not set"}
@@ -224,7 +241,7 @@ func (a *App) Run() error {
 		select {
 		case update := <-updates:
 			if update.CallbackQuery != nil {
-				a.handleCallbackQuery(update.CallbackQuery)
+				a.handleCallbackQuery(a.ctx, update.CallbackQuery)
 				continue
 			}
 			if update.Message == nil {
@@ -298,7 +315,7 @@ func (a *App) runWebhookMode(webhookURL string) error {
 		}
 
 		if update.CallbackQuery != nil {
-			a.handleCallbackQuery(update.CallbackQuery)
+			a.handleCallbackQuery(a.ctx, update.CallbackQuery)
 		}
 		if update.Message != nil {
 			a.handleUpdate(a.ctx, update)
@@ -353,7 +370,7 @@ func (a *App) setTelegramWebhook(ctx context.Context, webhookURL string, secret 
 		return fmt.Errorf("marshal telegram webhook payload: %w", err)
 	}
 
-	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/setWebhook", a.bot.Token)
+	apiURL := fmt.Sprintf("%s/bot%s/setWebhook", telegramAPIBase(), a.bot.Token)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(body))
 	if err != nil {

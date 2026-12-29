@@ -1,0 +1,62 @@
+# Сайт House VPN. Файл собирает scripts/setup_web_nginx.sh: вместо __DOMAIN__ — адрес
+# сайта, вместо __UPSTREAM__ — адрес контейнера web-gateway. Остальные домены
+# сервера он не затрагивает: у сайта свой файл и свой server_name.
+
+# Адрес страницы без параметров: в них бывает код приглашения.
+log_format house_web '$remote_addr [$time_local] "$request_method $uri" $status $body_bytes_sent $request_time';
+limit_req_zone $binary_remote_addr zone=house_api:10m rate=20r/s;
+
+server {
+    listen 80;
+    server_name __DOMAIN__;
+    location /.well-known/acme-challenge/ { root /var/www/html; }
+    location / { return 301 https://$host$request_uri; }
+}
+# --- HTTPS: включается после выпуска сертификата ---
+server {
+    listen 443 ssl http2;
+    server_name __DOMAIN__;
+    ssl_certificate /etc/letsencrypt/live/__DOMAIN__/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/__DOMAIN__/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+    ssl_prefer_server_ciphers on;
+    ssl_session_cache shared:SSL:10m;
+    client_max_body_size 64k;
+    access_log /var/log/nginx/house-web.log house_web;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 20s;
+    # Контейнер перезапускается при обновлении: человек видит объяснение, а не
+    # стандартную страницу ошибки.
+    error_page 502 504 = @updating;
+
+    # Служебные адреса — только с самого сервера, мимо nginx.
+    location ~ ^/(livez|readyz|metrics)$ { return 404; }
+
+    location /api/ {
+        limit_req zone=house_api burst=60 nodelay;
+        limit_req_status 429;
+        error_page 502 504 = @updating_api;
+        proxy_pass http://__UPSTREAM__;
+    }
+    location / {
+        proxy_pass http://__UPSTREAM__;
+    }
+
+    location @updating {
+        default_type "text/html; charset=utf-8";
+        add_header Retry-After 30 always;
+        add_header Cache-Control no-store always;
+        return 503 '<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>House VPN обновляется</title><body style="box-sizing:border-box;margin:0;min-height:100vh;display:grid;place-content:center;padding:16px;background:#211247;color:#1a0f36;font:20px/1.5 system-ui,sans-serif"><main style="max-width:420px;padding:32px;border-radius:32px;background:#f1ebff"><h1 style="margin:0 0 8px;font-size:32px;line-height:1.15">Сайт обновляется</h1><p style="margin:0">Это займёт около минуты, страница откроется сама. VPN продолжает работать.</p></main></body></html>';
+    }
+    location @updating_api {
+        default_type "application/json; charset=utf-8";
+        add_header Retry-After 30 always;
+        add_header Cache-Control no-store always;
+        return 503 '{"error":{"code":"unavailable","message":"Сайт обновляется. Попробуйте ещё раз через минуту."}}';
+    }
+}

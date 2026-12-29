@@ -9,11 +9,13 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
+
+	"vpn-platform/internal/common/clientip"
 )
 
 type HTTPHandlers struct {
@@ -43,9 +45,14 @@ func (h *HTTPHandlers) handleYooKassaWebhook(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("YOOKASSA_ENFORCE_IP_CHECK")), "true") && !isTrustedYooKassaIP(r.RemoteAddr) {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("YOOKASSA_ENFORCE_IP_CHECK")), "true") {
+		// Адрес отправителя за nginx — в X-Real-IP: по RemoteAddr виден шлюз
+		// Docker, и проверка отклоняла бы все уведомления.
+		if ip := clientip.FromRequest(r); !isTrustedYooKassaIP(ip) {
+			slog.Warn("yookassa webhook rejected: sender is not in the YooKassa address list", "ip", ip.String())
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
 	}
 
 	expectedToken := strings.TrimSpace(os.Getenv("YOOKASSA_WEBHOOK_TOKEN"))
@@ -98,9 +105,12 @@ func (h *HTTPHandlers) handleYooKassaWebhook(w http.ResponseWriter, r *http.Requ
 	_, _ = w.Write([]byte("ok"))
 }
 
+// handleCheckoutSuccess — страница после оплаты. Возврат браузера ничего не
+// доказывает: оплату подтверждает только провайдер, поэтому страница этого и не
+// утверждает.
 func (h *HTTPHandlers) handleCheckoutSuccess(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("Платеж подтвержден. Вернись в Telegram-бота."))
+	_, _ = w.Write([]byte("Проверяем оплату. Вернитесь в Telegram-бота: он сообщит, когда платёж подтвердится."))
 }
 
 func (h *HTTPHandlers) handleCheckoutFail(w http.ResponseWriter, _ *http.Request) {
@@ -123,13 +133,8 @@ func defaultYooKassaTrustedNets() []string {
 	}
 }
 
-func isTrustedYooKassaIP(remoteAddr string) bool {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		host = remoteAddr
-	}
-	ip := net.ParseIP(strings.TrimSpace(host))
-	if ip == nil {
+func isTrustedYooKassaIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
 		return false
 	}
 
@@ -145,8 +150,7 @@ func isTrustedYooKassaIP(remoteAddr string) bool {
 	}
 
 	for _, raw := range cidrs {
-		_, network, err := net.ParseCIDR(raw)
-		if err == nil && network.Contains(ip) {
+		if network, err := netip.ParsePrefix(raw); err == nil && network.Contains(ip) {
 			return true
 		}
 	}

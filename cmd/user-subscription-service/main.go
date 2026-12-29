@@ -138,6 +138,10 @@ func main() {
 		// только для рекуррентных профилей в grace — остальные оставались с
 		// доступом бессрочно.
 		go user_subscription.RunExpirySweepWorker(ctx, svc)
+
+		// Помощь с подключением через час после первой выдачи доступа и
+		// подсказки 3-го и 5-го дня пробного периода.
+		go user_subscription.RunNudgeWorker(ctx, svc)
 	}
 
 	<-stop

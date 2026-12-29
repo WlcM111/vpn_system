@@ -22,7 +22,7 @@ scrape_configs:
     static_configs:
       - targets: ["localhost:9090"]
 
-  # 5 микросервисов платформы. Они в той же docker-сети (deploy_default),
+  # Микросервисы платформы и сайт. Они в той же docker-сети (deploy_default),
   # поэтому адресуемся по именам контейнеров, порт 9090 (METRICS_ADDR=:9090).
   # Лейбл "service" попадёт в метрики и используется в дашборде.
   - job_name: vpn-platform-services
@@ -42,6 +42,9 @@ scrape_configs:
       - targets: ["vpn-platform-tg-bot-gateway:9090"]
         labels:
           service: tg-bot-gateway
+      - targets: ["vpn-platform-web-gateway:9090"]
+        labels:
+          service: web-gateway
 
   # Alertmanager: контролируем, что он жив и доставляет уведомления.
   - job_name: alertmanager

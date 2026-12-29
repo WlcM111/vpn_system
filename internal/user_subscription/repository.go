@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"time"
 
+	"vpn-platform/internal/accounts"
+	"vpn-platform/internal/nudges"
+
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -39,17 +42,18 @@ func cloneTime(t *time.Time) *time.Time {
 	return &cp
 }
 
-func (r *Repository) ensureUserAndStateTx(ctx context.Context, tx pgx.Tx, telegramID int64, country string) error {
+// ensureUserAndStateTx возвращает аккаунт, которому принадлежат права, и
+// заводит для него строку подписки. Все дальнейшие запросы транзакции обязаны
+// использовать возвращённый номер: команда могла прийти на Telegram ID, который
+// уже привязан к аккаунту с сайта, или на поглощённую запись.
+func (r *Repository) ensureUserAndStateTx(ctx context.Context, tx pgx.Tx, telegramID int64, country string) (int64, error) {
 	if country == "" {
 		country = "LT"
 	}
 
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO telegram_users (telegram_id)
-		VALUES ($1)
-		ON CONFLICT (telegram_id) DO NOTHING
-	`, telegramID); err != nil {
-		return fmt.Errorf("insert telegram user: %w", err)
+	accountID, err := accounts.EnsureTx(ctx, tx, telegramID)
+	if err != nil {
+		return 0, err
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -59,11 +63,11 @@ func (r *Repository) ensureUserAndStateTx(ctx context.Context, tx pgx.Tx, telegr
 		)
 		VALUES ($1, $2, $3, false, false, false, 0)
 		ON CONFLICT (telegram_id) DO NOTHING
-	`, telegramID, string(StatusNone), country); err != nil {
-		return fmt.Errorf("insert subscription state: %w", err)
+	`, accountID, string(StatusNone), country); err != nil {
+		return 0, fmt.Errorf("insert subscription state: %w", err)
 	}
 
-	return nil
+	return accountID, nil
 }
 
 func (r *Repository) scanState(row pgx.Row) (*SubscriptionState, error) {
@@ -277,7 +281,8 @@ func (r *Repository) StartTrialTx(ctx context.Context, tx pgx.Tx, telegramID int
 	if trialDays <= 0 {
 		return TrialGrantResult{}, fmt.Errorf("start trial tx: non-positive trial days %d", trialDays)
 	}
-	if err := r.ensureUserAndStateTx(ctx, tx, telegramID, country); err != nil {
+	telegramID, err := r.ensureUserAndStateTx(ctx, tx, telegramID, country)
+	if err != nil {
 		return TrialGrantResult{}, err
 	}
 
@@ -289,6 +294,21 @@ func (r *Repository) StartTrialTx(ctx context.Context, tx pgx.Tx, telegramID int
 	res := TrialGrantResult{State: s, TrialDays: trialDays}
 
 	if s.TrialUsed {
+		res.Outcome = TrialAlreadyUsed
+		res.PaidActiveBefore = s.Status == StatusActive
+		return res, nil
+	}
+	// Триал один на человека: другой аккаунт с тем же почтовым ящиком или
+	// Telegram мог его уже получить.
+	acc, err := accounts.GetTx(ctx, tx, telegramID)
+	if err != nil {
+		return TrialGrantResult{}, err
+	}
+	claimed, err := accounts.TrialClaimedByOther(ctx, tx, acc)
+	if err != nil {
+		return TrialGrantResult{}, err
+	}
+	if claimed {
 		res.Outcome = TrialAlreadyUsed
 		res.PaidActiveBefore = s.Status == StatusActive
 		return res, nil
@@ -338,21 +358,32 @@ func (r *Repository) StartTrialTx(ctx context.Context, tx pgx.Tx, telegramID int
 	// Запись в журнал — часть ТОЙ ЖЕ транзакции. UNIQUE не даст создать вторую
 	// запись даже при гонке; конфликт означает, что триал уже выдан, и весь
 	// апдейт откатывается вместе с транзакцией.
-	tag, err := tx.Exec(ctx, `
+	var grantID int64
+	err = tx.QueryRow(ctx, `
 		INSERT INTO subscription_grants (
 			telegram_id, source, business_key, duration_days,
 			effective_from, effective_until, granted_at
 		)
 		VALUES ($1, 'trial', 'trial', $2, $3, $4, $3)
 		ON CONFLICT (telegram_id, source, business_key) DO NOTHING
-	`, telegramID, trialDays, now, newExpiresAt.UTC())
-	if err != nil {
-		return TrialGrantResult{}, fmt.Errorf("record trial grant tx: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
+		RETURNING id
+	`, telegramID, trialDays, now, newExpiresAt.UTC()).Scan(&grantID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		// Журнал уже содержит триал, а флаг в подписке его не показывал —
 		// значит строка подписки была пересоздана. Начисление отменяем.
 		return TrialGrantResult{}, fmt.Errorf("trial grant already recorded for tg=%d: refusing to grant twice", telegramID)
+	}
+	if err != nil {
+		return TrialGrantResult{}, fmt.Errorf("record trial grant tx: %w", err)
+	}
+	if err := r.claimTrialTx(ctx, tx, acc); err != nil {
+		return TrialGrantResult{}, err
+	}
+	if err := nudges.ScheduleFirstAccessTx(ctx, tx, telegramID, "trial", now); err != nil {
+		return TrialGrantResult{}, err
+	}
+	if err := nudges.ScheduleTrialTx(ctx, tx, telegramID, grantID, now); err != nil {
+		return TrialGrantResult{}, err
 	}
 
 	if _, err := r.ensureTokenTx(ctx, tx, telegramID, &newExpiresAt); err != nil {
@@ -372,8 +403,29 @@ func (r *Repository) StartTrialTx(ctx context.Context, tx pgx.Tx, telegramID int
 	return res, nil
 }
 
+// claimTrialTx закрепляет признаки аккаунта за выданным триалом. Если их
+// одновременно закрепил другой аккаунт, выдача откатывается: повтор команды
+// увидит его запись и ответит, что триал использован.
+func (r *Repository) claimTrialTx(ctx context.Context, tx pgx.Tx, acc *accounts.Account) error {
+	claims := acc.TrialClaims()
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO trial_claims (claim_key, account_id)
+		SELECT unnest($1::text[]), $2
+		ON CONFLICT (claim_key) DO UPDATE SET account_id = trial_claims.account_id
+		WHERE trial_claims.account_id = EXCLUDED.account_id
+	`, claims, acc.ID)
+	if err != nil {
+		return fmt.Errorf("claim trial: %w", err)
+	}
+	if tag.RowsAffected() != int64(len(claims)) {
+		return fmt.Errorf("trial of account %d was claimed concurrently", acc.ID)
+	}
+	return nil
+}
+
 func (r *Repository) ActivatePaidTx(ctx context.Context, tx pgx.Tx, telegramID int64, country, planCode string, durationDays int, paymentID string, autoRenewEnabled bool) (*SubscriptionState, bool, error) {
-	if err := r.ensureUserAndStateTx(ctx, tx, telegramID, country); err != nil {
+	telegramID, err := r.ensureUserAndStateTx(ctx, tx, telegramID, country)
+	if err != nil {
 		return nil, false, err
 	}
 
@@ -476,6 +528,9 @@ func (r *Repository) ActivatePaidTx(ctx context.Context, tx pgx.Tx, telegramID i
 	if _, err := r.ensureTokenTx(ctx, tx, telegramID, &newExpiresAt); err != nil {
 		return nil, false, err
 	}
+	if err := nudges.ScheduleFirstAccessTx(ctx, tx, telegramID, "paid", now); err != nil {
+		return nil, false, err
+	}
 
 	s, err = r.getStateForUpdateTx(ctx, tx, telegramID)
 	if err != nil {
@@ -485,7 +540,8 @@ func (r *Repository) ActivatePaidTx(ctx context.Context, tx pgx.Tx, telegramID i
 }
 
 func (r *Repository) CancelTx(ctx context.Context, tx pgx.Tx, telegramID int64, country string) (*SubscriptionState, bool, error) {
-	if err := r.ensureUserAndStateTx(ctx, tx, telegramID, country); err != nil {
+	telegramID, err := r.ensureUserAndStateTx(ctx, tx, telegramID, country)
+	if err != nil {
 		return nil, false, err
 	}
 
@@ -543,7 +599,8 @@ func (r *Repository) CancelTx(ctx context.Context, tx pgx.Tx, telegramID int64, 
 }
 
 func (r *Repository) MarkAutoRenewDisabledTx(ctx context.Context, tx pgx.Tx, telegramID int64, country string) (*SubscriptionState, error) {
-	if err := r.ensureUserAndStateTx(ctx, tx, telegramID, country); err != nil {
+	telegramID, err := r.ensureUserAndStateTx(ctx, tx, telegramID, country)
+	if err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -559,7 +616,8 @@ func (r *Repository) MarkAutoRenewDisabledTx(ctx context.Context, tx pgx.Tx, tel
 }
 
 func (r *Repository) MarkGraceStartedTx(ctx context.Context, tx pgx.Tx, telegramID int64, country string, graceUntil time.Time, reason string) (*SubscriptionState, error) {
-	if err := r.ensureUserAndStateTx(ctx, tx, telegramID, country); err != nil {
+	telegramID, err := r.ensureUserAndStateTx(ctx, tx, telegramID, country)
+	if err != nil {
 		return nil, err
 	}
 	// ВАЖНО: в grace можно перейти только из active или grace. Истёкшую (expired) подписку
@@ -679,7 +737,8 @@ func (r *Repository) LockSweepCandidateTx(ctx context.Context, tx pgx.Tx, telegr
 }
 
 func (r *Repository) MarkSuspendedTx(ctx context.Context, tx pgx.Tx, telegramID int64, country, reason string) (*SubscriptionState, error) {
-	if err := r.ensureUserAndStateTx(ctx, tx, telegramID, country); err != nil {
+	telegramID, err := r.ensureUserAndStateTx(ctx, tx, telegramID, country)
+	if err != nil {
 		return nil, err
 	}
 	now := time.Now().UTC()
@@ -708,7 +767,8 @@ func (r *Repository) MarkSuspendedTx(ctx context.Context, tx pgx.Tx, telegramID 
 }
 
 func (r *Repository) GetStatusTx(ctx context.Context, tx pgx.Tx, telegramID int64, country string) (*SubscriptionState, error) {
-	if err := r.ensureUserAndStateTx(ctx, tx, telegramID, country); err != nil {
+	telegramID, err := r.ensureUserAndStateTx(ctx, tx, telegramID, country)
+	if err != nil {
 		return nil, err
 	}
 	return r.getStateForUpdateTx(ctx, tx, telegramID)

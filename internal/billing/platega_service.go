@@ -83,23 +83,40 @@ func minutesLeft(until *time.Time, now time.Time) int {
 	return m
 }
 
-func (s *Service) plategaReturnURLs(cmdReturnURL string) (string, string) {
+func (s *Service) plategaReturnURLs(cmdReturnURL, channel string) (string, string) {
+	if channel == channelWeb {
+		// Покупатель с сайта возвращается на страницу своего заказа, а не по
+		// общему PLATEGA_RETURN_URL (он ведёт в бота). Страница сама
+		// показывает итог по данным сервера, поэтому адрес один.
+		return cmdReturnURL, cmdReturnURL
+	}
 	ret := firstNotEmpty(s.plategaCfg.ReturnURL, cmdReturnURL, s.cfg.ReturnURL)
 	failed := firstNotEmpty(s.plategaCfg.FailedURL, ret)
 	return ret, failed
 }
 
 // handleCreatePlategaCheckout создаёт (или переиспользует) счёт Platega.
-func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacontracts.CreateSubscriptionCheckoutCommand, plan Plan, commandID string) error {
+func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacontracts.CreateSubscriptionCheckoutCommand, plan Plan, commandID, channel string) error {
+	unavailable := func() error {
+		if channel == channelWeb {
+			return s.repo.RecordCheckoutOutcome(ctx, commandID, cmd.TelegramID, "", checkoutUnavailable)
+		}
+		return s.notifyMethodUnavailable(ctx, cmd.TelegramID, kafkacontracts.BillingPaymentProviderPlatega)
+	}
 	if s.platega == nil {
 		commonmetrics.BillingPlategaRequestsTotal.WithLabelValues("create", "disabled").Inc()
-		slog.Warn("platega checkout requested but platega is not configured", "telegram_id", cmd.TelegramID)
-		return s.notifyMethodUnavailable(ctx, cmd.TelegramID, kafkacontracts.BillingPaymentProviderPlatega)
+		slog.Warn("platega checkout requested but platega is not configured", "telegram_id", cmd.TelegramID, "channel", channel)
+		return unavailable()
 	}
 	amountMinor, err := platega.ParseDecimalMinor(plan.AmountValue)
 	if err != nil || amountMinor <= 0 {
 		slog.Error("platega checkout: invalid plan price", "plan", plan.Code, "err", err)
-		return s.notifyMethodUnavailable(ctx, cmd.TelegramID, kafkacontracts.BillingPaymentProviderPlatega)
+		return unavailable()
+	}
+	buyerEmail, err := s.plategaBuyerEmail(ctx, cmd.TelegramID)
+	if err != nil {
+		// До обращения к Platega — повтор команды безопасен.
+		return err
 	}
 
 	orderID := commandID
@@ -114,6 +131,7 @@ func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacon
 		Description:    plan.Title,
 		IdempotenceKey: "platega:" + commandID,
 		CommandID:      commandID,
+		Channel:        channel,
 		Metadata: map[string]string{
 			"order_id":         orderID,
 			"telegram_id":      strconv.FormatInt(cmd.TelegramID, 10),
@@ -131,6 +149,12 @@ func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacon
 		// До обращения к Platega — повтор команды безопасен.
 		return err
 	}
+	if channel == channelWeb {
+		// Сайт ждёт ответа в открытой странице: сообщаем, какой заказ показать.
+		if err := s.recordReserveOutcome(ctx, commandID, cmd.TelegramID, orderID, res); err != nil {
+			return err
+		}
+	}
 	switch res.Outcome {
 	case reserveRedelivered:
 		slog.Info("platega checkout: command already handled", "order_id", orderID)
@@ -138,9 +162,15 @@ func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacon
 	case reserveReused:
 		slog.Info("platega checkout: reusing open invoice", "order_id", res.Existing.OrderID, "telegram_id", cmd.TelegramID)
 		commonmetrics.BillingPlategaRequestsTotal.WithLabelValues("create", "reused").Inc()
+		if channel == channelWeb {
+			return nil
+		}
 		return s.publishNotification(ctx, s.plategaLinkNotification(res.Existing, res.Existing.ConfirmationURL, res.Existing.ExpiresAt, true))
 	case reserveInFlight:
 		slog.Info("platega checkout: another invoice is being created", "order_id", res.Existing.OrderID, "telegram_id", cmd.TelegramID)
+		if channel == channelWeb {
+			return nil
+		}
 		return s.publishNotification(ctx, &kafkacontracts.TgNotification{
 			TelegramID: cmd.TelegramID,
 			Message: "⏳ Счёт на оплату уже создаётся — ссылка придёт отдельным сообщением в течение минуты.\n\n" +
@@ -158,7 +188,7 @@ func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacon
 		return nil
 	}
 
-	returnURL, failedURL := s.plategaReturnURLs(cmd.ReturnURL)
+	returnURL, failedURL := s.plategaReturnURLs(cmd.ReturnURL, channel)
 	created, cerr := s.platega.CreateTransaction(ctx, platega.CreateRequest{
 		AmountMinor: amountMinor,
 		Currency:    plan.Currency,
@@ -167,7 +197,7 @@ func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacon
 		FailedURL:   failedURL,
 		Payload:     orderID,
 		OrderID:     orderID,
-		UserEmail:   platega.UserEmailForTelegram(cmd.TelegramID),
+		UserEmail:   buyerEmail,
 		UserID:      strconv.FormatInt(cmd.TelegramID, 10),
 	})
 
@@ -249,7 +279,7 @@ func (s *Service) finishPlategaCreated(ctx context.Context, orderID string, crea
 			return err
 		}
 		o.ConfirmationURL = created.RedirectURL
-		if err := s.publishNotificationTx(ctx, tx, s.plategaLinkNotification(o, created.RedirectURL, &expiresAt, false)); err != nil {
+		if err := s.notifyOrderTx(ctx, tx, o.Channel, s.plategaLinkNotification(o, created.RedirectURL, &expiresAt, false)); err != nil {
 			return err
 		}
 
@@ -294,7 +324,7 @@ func (s *Service) finishPlategaCreateError(ctx context.Context, orderID string, 
 		return err
 	}
 	if o.ConfirmationURL == "" {
-		if err := s.publishNotificationTx(ctx, tx, plategaCreateFailedNotification(o.TelegramID, ambiguous, s.yooKassaCheckoutAvailable())); err != nil {
+		if err := s.notifyOrderTx(ctx, tx, o.Channel, plategaCreateFailedNotification(o.TelegramID, ambiguous, s.yooKassaCheckoutAvailable())); err != nil {
 			return err
 		}
 	}
@@ -581,7 +611,7 @@ func (s *Service) applyPlategaTransaction(ctx context.Context, orderID string, p
 			return err
 		}
 		if !newer {
-			if err := s.publishNotificationTx(ctx, tx, &kafkacontracts.TgNotification{
+			if err := s.notifyOrderTx(ctx, tx, o.Channel, &kafkacontracts.TgNotification{
 				TelegramID: o.TelegramID,
 				Message: "Счёт " + methodLabelPlatega + " на тариф " + planSummary(o.DurationDays, o.AmountValue) +
 					" отменён или истёк — оплата по нему не поступила.\n\n" +
@@ -595,7 +625,7 @@ func (s *Service) applyPlategaTransaction(ctx context.Context, orderID string, p
 	}
 
 	if d.NotifyReview {
-		if err := s.publishNotificationTx(ctx, tx, &kafkacontracts.TgNotification{
+		if err := s.notifyOrderTx(ctx, tx, o.Channel, &kafkacontracts.TgNotification{
 			TelegramID: o.TelegramID,
 			Message: "🔎 Платёж по счёту " + methodLabelPlatega + " получен, но требует ручной проверки. " +
 				"Подписка будет активирована после неё.\n\nЕсли есть вопросы — напишите в поддержку.",
@@ -677,7 +707,7 @@ func (s *Service) sweepStalePlategaCreating(ctx context.Context) error {
 			if r.ConfirmationURL != "" {
 				continue
 			}
-			if err := s.publishNotificationTx(ctx, tx, plategaCreateFailedNotification(r.TelegramID, st.ambiguous, s.yooKassaCheckoutAvailable())); err != nil {
+			if err := s.notifyOrderTx(ctx, tx, r.Channel, plategaCreateFailedNotification(r.TelegramID, st.ambiguous, s.yooKassaCheckoutAvailable())); err != nil {
 				_ = tx.Rollback(ctx)
 				return err
 			}

@@ -1,0 +1,13 @@
+{
+  "name": "House VPN",
+  "short_name": "House VPN",
+  "start_url": "/app",
+  "display": "browser",
+  "background_color": "#211247",
+  "theme_color": "#211247",
+  "lang": "ru",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" },
+    { "src": "/icon-180.png", "sizes": "180x180", "type": "image/png" }
+  ]
+}

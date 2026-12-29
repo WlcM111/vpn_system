@@ -44,11 +44,24 @@ func MarkProcessed(ctx context.Context, tx pgx.Tx, source, messageID, messageTyp
 		INSERT INTO processed_messages (message_id, source, message_type)
 		VALUES ($1, $2, $3)
 		ON CONFLICT (message_id) DO NOTHING
-	`, source+":"+messageID, source, messageType)
+	`, inboxKey(source, messageID), source, messageType)
 	if err != nil {
 		return false, fmt.Errorf("mark processed: %w", err)
 	}
 	return ct.RowsAffected() == 1, nil
+}
+
+func inboxKey(source, messageID string) string { return source + ":" + messageID }
+
+// IsProcessed — обработал ли сервис source сообщение messageID.
+func IsProcessed(ctx context.Context, pool *pgxpool.Pool, source, messageID string) (bool, error) {
+	var done bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM processed_messages WHERE message_id = $1)
+	`, inboxKey(source, messageID)).Scan(&done); err != nil {
+		return false, fmt.Errorf("check processed: %w", err)
+	}
+	return done, nil
 }
 
 type PendingEvent struct {

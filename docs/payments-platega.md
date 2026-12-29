@@ -29,6 +29,14 @@ CreateTransactionRequest, TransactionStatusResponse, CallbackPayload.
 Тарифы, цены и сроки не менялись. Цену берёт billing из своего тарифа
 (`PLAN_*_PRICE_RUB`); бот цену в команде не передаёт.
 
+**На сайте** способ один — Platega. Канал заказа (`payments.channel`) ставит
+web-gateway в команде, из запроса браузера он не берётся: другой провайдер для
+веб-заказа отклоняет billing, а в базе это же правило держит ограничение
+`chk_payments_web_provider`. Старый заказ из бота на сайте не продолжить. Ход
+оплаты виден на странице заказа, в Telegram о веб-заказе приходит только
+подтверждение, если он привязан. Возврат с Platega ведёт на ту же страницу и
+оплату не подтверждает.
+
 ## Путь платежа
 
 ```
@@ -117,7 +125,7 @@ CreateTransactionRequest, TransactionStatusResponse, CallbackPayload.
 | `PLATEGA_SECRET` | да* | — | API-ключ |
 | `PLATEGA_PAYMENT_METHOD` | нет | `2` | PaymentMethodInt: 2 СБП QR, 3 ЕРИП, 11 карты, 12 международная, 13 крипто, 14 Sberpay |
 | `PLATEGA_API_BASE` | нет | `https://api.payplatform.cc` | адрес API (для серверов в Европе документация предлагает `https://api.eu.payplatform.cc`) |
-| `PLATEGA_RETURN_URL` | нет | адрес из команды бота | куда вернуть покупателя |
+| `PLATEGA_RETURN_URL` | нет | адрес из команды | куда вернуть покупателя бота; с сайта — всегда на страницу заказа |
 | `PLATEGA_FAILED_URL` | нет | = адрес возврата | куда вернуть при неуспехе |
 | `PLATEGA_RECONCILE_TICK` | нет | `30s` | период воркера сверки |
 | `PLATEGA_RECONCILE_BATCH_SIZE` | нет | `50` | заказов за проход |

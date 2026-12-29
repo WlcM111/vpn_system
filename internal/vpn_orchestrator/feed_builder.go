@@ -144,7 +144,7 @@ func (s *Service) buildGroupedFeedLinesWithEndpointsForClient(
 			}
 		}
 		if endpoint, ok := selectHysteriaForServer(hysteriaEndpoints, serverKey); ok {
-			if rawURL := BuildHysteriaURL(endpoint, userUUID); rawURL != "" {
+			if rawURL := BuildHysteriaURLForClient(endpoint, userUUID, family); rawURL != "" {
 				entries = append(entries, orderedFeedLink{
 					sortOrder: endpoint.SortOrder,
 					tieRank:   3,

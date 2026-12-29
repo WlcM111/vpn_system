@@ -32,6 +32,9 @@ type fakeTelegram struct {
 	mu   sync.Mutex
 	reqs []sentRequest
 	srv  *httptest.Server
+	// fail — ответ вместо успеха на sendMessage: тело или "" — оборвать
+	// соединение без ответа.
+	fail *string
 }
 
 func newFakeTelegram(t *testing.T) *fakeTelegram {
@@ -46,7 +49,16 @@ func newFakeTelegram(t *testing.T) *fakeTelegram {
 		}
 		ft.mu.Lock()
 		ft.reqs = append(ft.reqs, sentRequest{Method: method, Params: params})
+		fail := ft.fail
 		ft.mu.Unlock()
+		if fail != nil && method == "sendMessage" {
+			if *fail == "" {
+				panic(http.ErrAbortHandler)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, *fail)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch method {
 		case "getMe":
@@ -85,6 +97,7 @@ func (ft *fakeTelegram) last(t *testing.T) sentRequest {
 type published struct {
 	Topic, Key string
 	Cmd        kafkacontracts.CreateSubscriptionCheckoutCommand
+	Raw        map[string]any
 }
 
 type fakePublisher struct {
@@ -100,8 +113,10 @@ func (f *fakePublisher) PublishJSON(_ context.Context, topic, key string, v any)
 	raw, _ := json.Marshal(v)
 	var cmd kafkacontracts.CreateSubscriptionCheckoutCommand
 	_ = json.Unmarshal(raw, &cmd)
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
 	f.mu.Lock()
-	f.msgs = append(f.msgs, published{Topic: topic, Key: key, Cmd: cmd})
+	f.msgs = append(f.msgs, published{Topic: topic, Key: key, Cmd: cmd, Raw: m})
 	f.mu.Unlock()
 	return nil
 }
@@ -133,9 +148,9 @@ func newTestApp(t *testing.T) (*App, *fakeTelegram, *fakePublisher) {
 		bot:        bot,
 		stateStore: NewMemoryStateStore(),
 		// Выключенный продюсер: kafkaEnabled() = true, а любая случайная
-		// публикация мимо billingPublisher вернёт ошибку.
+		// публикация мимо commandPublisher вернёт ошибку.
 		kafkaProducer:    commonkafka.NewProducer(nil),
-		billingPublisher: pub,
+		commandPublisher: pub,
 	}
 	return app, ft, pub
 }
@@ -404,7 +419,7 @@ func TestStaleMethodButtonDoesNotCreateInvoice(t *testing.T) {
 func TestTariffButtonWithOldPriceIsNotAccepted(t *testing.T) {
 	app, _, pub := newTestApp(t)
 	send(app, btnBuySubscription)
-	send(app, planButtonLabel(btnPlanMonthly, "79"))
+	send(app, planButtonLabel("💳 Подписка 30 дней", "79"))
 	st, _ := app.stateStore.Get(context.Background(), testChat)
 	if st.Step == StepPaymentMethod || st.PendingPlan != "" || pub.count() != 0 {
 		t.Fatalf("old-price button accepted: %+v", st)
@@ -464,7 +479,7 @@ func TestMenusDoNotOfferRemovedButtons(t *testing.T) {
 			main = append(main, b.Text)
 		}
 	}
-	for _, want := range []string{btnBuySubscription, btnMySubscription, btnTrial, btnDownloadVPN, btnSupport, btnServicesInfo, btnReferral} {
+	for _, want := range []string{btnBuySubscription, btnMySubscription, btnTrial, btnConnect, btnSupport, btnServicesInfo, btnReferral} {
 		if !contains(main, want) {
 			t.Errorf("main menu lost %q", want)
 		}
@@ -483,7 +498,7 @@ func TestGroupChatIsIgnored(t *testing.T) {
 
 func TestCallbackQueryIsAnswered(t *testing.T) {
 	app, ft, _ := newTestApp(t)
-	app.handleCallbackQuery(&tgbotapi.CallbackQuery{ID: "cbq-1", From: &tgbotapi.User{ID: testChat}, Data: "old:button"})
+	app.handleCallbackQuery(context.Background(), &tgbotapi.CallbackQuery{ID: "cbq-1", From: &tgbotapi.User{ID: testChat}, Data: "old:button"})
 	answers := ft.sent("answerCallbackQuery")
 	if len(answers) != 1 || answers[0].Params["callback_query_id"] != "cbq-1" || answers[0].Params["text"] != staleCallbackText {
 		t.Fatalf("answers %v", answers)
@@ -492,7 +507,7 @@ func TestCallbackQueryIsAnswered(t *testing.T) {
 
 func TestNotificationRendersPaymentMethodKeyboard(t *testing.T) {
 	app, ft, _ := newTestApp(t)
-	if err := app.sendKafkaNotificationToUser(&kafkacontracts.TgNotification{
+	if err := app.sendKafkaNotificationToUser(context.Background(), &kafkacontracts.TgNotification{
 		TelegramID: testChat, Message: "x", Keyboard: kafkacontracts.TgKeyboardPaymentMethod,
 	}); err != nil {
 		t.Fatal(err)
@@ -501,7 +516,7 @@ func TestNotificationRendersPaymentMethodKeyboard(t *testing.T) {
 		t.Fatalf("keyboard %v", rows)
 	}
 	// Ссылка на оплату — inline URL-кнопка, без callback_data.
-	if err := app.sendKafkaNotificationToUser(&kafkacontracts.TgNotification{
+	if err := app.sendKafkaNotificationToUser(context.Background(), &kafkacontracts.TgNotification{
 		TelegramID: testChat, Message: "pay", PayURL: "https://pay.platega.io/x",
 	}); err != nil {
 		t.Fatal(err)

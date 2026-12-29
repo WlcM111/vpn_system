@@ -1,6 +1,8 @@
 package vpn_orchestrator
 
 import (
+	"time"
+
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
 )
 
@@ -28,6 +30,9 @@ type TrafficAggregate struct {
 	// CDNPerUser — только CDN-часть: [uplink, downlink]. Пользователи без
 	// CDN-трафика в карту не попадают.
 	CDNPerUser map[int64][2]int64
+
+	// LastConnect — последнее подключение к отдельному серверу Hysteria2.
+	LastConnect map[int64]time.Time
 
 	// Unclassified — сколько позиций пришло без inbound_tag. Это ожидаемо
 	// ненулевая величина: Reality- и XHTTP-профили делят один email, поэтому
@@ -57,8 +62,9 @@ func classifyTrafficItems(
 	cdnInbounds map[string]struct{},
 ) TrafficAggregate {
 	agg := TrafficAggregate{
-		PerUser:    make(map[int64][2]int64, len(items)),
-		CDNPerUser: make(map[int64][2]int64, len(items)),
+		PerUser:     make(map[int64][2]int64, len(items)),
+		LastConnect: make(map[int64]time.Time),
+		CDNPerUser:  make(map[int64][2]int64, len(items)),
 	}
 
 	for _, item := range items {
@@ -72,6 +78,9 @@ func classifyTrafficItems(
 		}
 		agg.TotalUplink += item.Uplink
 		agg.TotalDownlink += item.Downlink
+		if t := item.LastConnectAt; t != nil && t.After(agg.LastConnect[item.TelegramID]) {
+			agg.LastConnect[item.TelegramID] = *t
+		}
 
 		if len(cdnInbounds) == 0 {
 			continue

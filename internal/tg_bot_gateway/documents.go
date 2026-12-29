@@ -4,13 +4,15 @@ import (
 	"context"
 	"log"
 	"sync"
+
+	"vpn-platform/internal/legal"
 )
 
 // ============================================================================
 // Хранилище ссылок на документы (Пользовательское соглашение, Публичная оферта,
 // Политика конфиденциальности), опубликованные в Telegraph.
 //
-// При старте бота тексты из texts.go публикуются как Telegraph-страницы, а их
+// При старте бота тексты из internal/legal публикуются как Telegraph-страницы, а их
 // URL кэшируются здесь. Меню «Описание услуг» отдаёт пользователю эти ссылки.
 //
 // Потокобезопасно: создаётся один раз при старте (запись), читается из обработчиков
@@ -42,25 +44,25 @@ func (d *documentsStore) publishAll(ctx context.Context, tg *telegraphClient) {
 		return
 	}
 
-	userURL, err := tg.createPage(ctx, "Пользовательское соглашение", "House VPN", userAgreementText())
+	userURL, err := tg.createPage(ctx, "Пользовательское соглашение", "House VPN", legal.UserAgreement())
 	if err != nil {
 		log.Printf("[tg-bot] telegraph publish user agreement failed: %v", err)
 		return
 	}
 
-	offerURL, err := tg.createPage(ctx, "Публичная оферта", "House VPN", publicOfferText())
+	offerURL, err := tg.createPage(ctx, "Публичная оферта", "House VPN", legal.PublicOffer())
 	if err != nil {
 		log.Printf("[tg-bot] telegraph publish public offer failed: %v", err)
 		return
 	}
 
-	privacyURL, err := tg.createPage(ctx, "Политика конфиденциальности", "House VPN", privacyPolicyText())
+	privacyURL, err := tg.createPage(ctx, "Политика конфиденциальности", "House VPN", legal.PrivacyPolicy())
 	if err != nil {
 		log.Printf("[tg-bot] telegraph publish privacy policy failed: %v", err)
 		return
 	}
 
-	refundURL, err := tg.createPage(ctx, "Политика возврата", "House VPN", refundPolicyText())
+	refundURL, err := tg.createPage(ctx, "Политика возврата", "House VPN", legal.RefundPolicy())
 	if err != nil {
 		log.Printf("[tg-bot] telegraph publish refund policy failed: %v", err)
 		return

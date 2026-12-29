@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	kafkacontracts "vpn-platform/internal/contracts/kafka"
+
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -720,20 +722,72 @@ type UserTrafficRow struct {
 	Downlink int64
 }
 
+// UserNodeTraffic — показания узла по одному пользователю.
+type UserNodeTraffic struct {
+	Uplink, Downlink int64
+	// ReportedAt — когда узел снял показания.
+	ReportedAt time.Time
+	// LastConnectAt — последнее подключение к отдельному серверу Hysteria2;
+	// нулевое — не было или агент о них не сообщает.
+	LastConnectAt time.Time
+}
+
 // UpsertUserNodeTrafficTx сохраняет кумулятивный трафик пользователя НА ОДНОМ УЗЛЕ.
-func (r *Repository) UpsertUserNodeTrafficTx(ctx context.Context, tx pgx.Tx, telegramID int64, nodeID string, uplink, downlink int64) error {
+// GREATEST защищает от повторов и перестановок и у счётчиков, и у времени.
+// Время из будущего (часы узла спешат) обрезается: иначе старый отчёт долго
+// считался бы свежим.
+func (r *Repository) UpsertUserNodeTrafficTx(ctx context.Context, tx pgx.Tx, telegramID int64, nodeID string, t UserNodeTraffic) error {
 	_, err := tx.Exec(ctx, `
-		INSERT INTO vpn_user_traffic_node (telegram_id, node_id, uplink, downlink, updated_at)
-		VALUES ($1, $2, $3, $4, now())
+		INSERT INTO vpn_user_traffic_node (telegram_id, node_id, uplink, downlink, reported_at, last_connect_at, last_traffic_at, updated_at)
+		VALUES ($1, $2, $3, $4,
+		        -- LEAST пропускает NULL: без CASE «не подключался» стало бы «сейчас».
+		        CASE WHEN $5::timestamptz IS NOT NULL THEN LEAST($5::timestamptz, now()) END,
+		        CASE WHEN $6::timestamptz IS NOT NULL THEN LEAST($6::timestamptz, now()) END,
+		        CASE WHEN $3::bigint + $4::bigint > 0 THEN LEAST($5::timestamptz, now()) END, now())
 		ON CONFLICT (telegram_id, node_id) DO UPDATE SET
+			last_traffic_at = CASE
+				WHEN EXCLUDED.uplink > vpn_user_traffic_node.uplink OR EXCLUDED.downlink > vpn_user_traffic_node.downlink
+				THEN GREATEST(vpn_user_traffic_node.last_traffic_at, EXCLUDED.last_traffic_at)
+				ELSE vpn_user_traffic_node.last_traffic_at END,
 			uplink = GREATEST(vpn_user_traffic_node.uplink, EXCLUDED.uplink),
 			downlink = GREATEST(vpn_user_traffic_node.downlink, EXCLUDED.downlink),
+			reported_at = GREATEST(vpn_user_traffic_node.reported_at, EXCLUDED.reported_at),
+			last_connect_at = GREATEST(vpn_user_traffic_node.last_connect_at, EXCLUDED.last_connect_at),
 			updated_at = now()
-	`, telegramID, nodeID, uplink, downlink)
+	`, telegramID, nodeID, t.Uplink, t.Downlink, nullTime(t.ReportedAt), nullTime(t.LastConnectAt))
 	if err != nil {
 		return fmt.Errorf("upsert user node traffic tg=%d node=%s: %w", telegramID, nodeID, err)
 	}
 	return nil
+}
+
+// SaveNodeTelemetryTx запоминает, насколько полны отчёты узла. Отчёт, который
+// пришёл позже более нового, ничего не меняет.
+func (r *Repository) SaveNodeTelemetryTx(ctx context.Context, tx pgx.Tx, nodeID string, event *kafkacontracts.VPNNodeTrafficEvent) error {
+	if event.CreatedAt.IsZero() {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO vpn_node_telemetry (node_id, reported_at, xray_started_at, hysteria_accounting)
+		VALUES ($1, LEAST($2::timestamptz, now()), $3, $4)
+		ON CONFLICT (node_id) DO UPDATE SET
+			reported_at = EXCLUDED.reported_at,
+			xray_started_at = EXCLUDED.xray_started_at,
+			hysteria_accounting = EXCLUDED.hysteria_accounting,
+			updated_at = now()
+		WHERE vpn_node_telemetry.reported_at <= EXCLUDED.reported_at
+	`, nodeID, event.CreatedAt, event.XrayStartedAt, event.HysteriaAccounting)
+	if err != nil {
+		return fmt.Errorf("save node telemetry node=%s: %w", nodeID, err)
+	}
+	return nil
+}
+
+func nullTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
 }
 
 // GetUserTraffic возвращает суммарный трафик пользователя по всем узлам.

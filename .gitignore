@@ -43,3 +43,6 @@ crash.log
 .env.tmp.*
 .env.lock
 dump.sql
+
+# Тестовый сертификат сквозного стенда (make e2e-tls).
+test/e2e/tls/

@@ -20,6 +20,7 @@ jobs:
           - tg-bot-gateway
           - user-subscription-service
           - vpn-orchestrator-service
+          - web-gateway
     steps:
       - uses: actions/checkout@v4
 

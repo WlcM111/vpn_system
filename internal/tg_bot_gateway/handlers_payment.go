@@ -11,8 +11,8 @@ import (
 
 	commonkafka "vpn-platform/internal/common/kafka"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/plans"
 
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/google/uuid"
 )
 
@@ -44,45 +44,21 @@ const (
 	paymentReturnURL = "https://t.me/vpn_house_bot"
 )
 
-type planOption struct {
-	Code  kafkacontracts.PlanCode
-	Title string
-	Days  int
-	Price func() string
-	Label func() string
-}
-
-func planOptions() []planOption {
-	return []planOption{
-		{kafkacontracts.PlanCodeMonthly, "Подписка 30 дней", 30, priceMonthly, labelMonthly},
-		{kafkacontracts.PlanCodeQuarterly, "Подписка 90 дней", 90, priceQuarterly, labelQuarterly},
-		{kafkacontracts.PlanCodeSemiannual, "Подписка 180 дней", 180, priceSemiannual, labelSemiannual},
-		{kafkacontracts.PlanCodeAnnual, "Подписка 360 дней", 360, priceAnnual, labelAnnual},
-	}
-}
-
-func findPlan(code string) (planOption, bool) {
-	for _, p := range planOptions() {
-		if string(p.Code) == code {
-			return p, true
-		}
-	}
-	return planOption{}, false
-}
+func findPlan(code string) (plans.Plan, bool) { return plans.Find(code) }
 
 // planByButton — тариф по подписи кнопки (подпись содержит текущую цену:
 // кнопка со старой ценой из старой клавиатуры тариф не выберет).
-func planByButton(text string) (planOption, bool) {
-	for _, p := range planOptions() {
-		if text == p.Label() {
+func planByButton(text string) (plans.Plan, bool) {
+	for _, p := range plans.All() {
+		if text == planLabel(p.Code) {
 			return p, true
 		}
 	}
-	return planOption{}, false
+	return plans.Plan{}, false
 }
 
-func paymentMethodPrompt(p planOption) string {
-	return fmt.Sprintf("Тариф: %s — %s ₽.\n\nВыберите способ оплаты 👇", p.Title, p.Price())
+func paymentMethodPrompt(p plans.Plan) string {
+	return fmt.Sprintf("Тариф: %s — %s ₽.\n\nВыберите способ оплаты 👇", p.Title, p.PriceRUB)
 }
 
 // isPlategaConfigured проверяет, задан ли PLATEGA_MERCHANT_ID в формате
@@ -141,7 +117,7 @@ func methodUnavailableText(provider kafkacontracts.BillingPaymentProvider) strin
 
 // handlePlanSelected — пользователь выбрал тариф: запоминаем его и предлагаем
 // два способа оплаты. Счёт ещё не создаётся.
-func (a *App) handlePlanSelected(ctx context.Context, chatID int64, state *ChatState, p planOption) {
+func (a *App) handlePlanSelected(ctx context.Context, chatID int64, state *ChatState, p plans.Plan) {
 	now := time.Now().UTC()
 	state.Step = StepPaymentMethod
 	state.PendingPlan = string(p.Code)
@@ -173,12 +149,12 @@ func (a *App) handlePaymentMethodMenu(ctx context.Context, chatID int64, state *
 }
 
 // freshPendingPlan — выбранный тариф, если выбор ещё не устарел.
-func (a *App) freshPendingPlan(state *ChatState) (planOption, bool) {
+func (a *App) freshPendingPlan(state *ChatState) (plans.Plan, bool) {
 	if state.PendingPlan == "" || state.PendingPlanAt == nil {
-		return planOption{}, false
+		return plans.Plan{}, false
 	}
 	if time.Since(*state.PendingPlanAt) > pendingPlanTTL {
-		return planOption{}, false
+		return plans.Plan{}, false
 	}
 	return findPlan(state.PendingPlan)
 }
@@ -241,11 +217,16 @@ func (a *App) handlePaymentMethodChoice(ctx context.Context, chatID int64, state
 		return
 	}
 
+	accountID, ok := a.account(ctx, chatID)
+	if !ok {
+		return
+	}
 	cmd := &kafkacontracts.CreateSubscriptionCheckoutCommand{
 		Type:       kafkacontracts.BillingCommandCreateSubscriptionCheckout,
 		CommandID:  uuid.NewString(),
-		TelegramID: chatID,
+		TelegramID: accountID,
 		PlanCode:   p.Code,
+		Channel:    kafkacontracts.CheckoutChannelBot,
 		// Автосписаний нет: способ оплаты не сохраняется.
 		SavePaymentMethod: false,
 		ReturnURL:         paymentReturnURL,
@@ -253,7 +234,7 @@ func (a *App) handlePaymentMethodChoice(ctx context.Context, chatID int64, state
 	}
 	opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if err := a.publishBilling(opCtx, chatID, cmd); err != nil {
+	if err := a.publishBilling(opCtx, accountID, cmd); err != nil {
 		log.Printf("[tg-bot] publish create checkout command error: %v", err)
 		a.sendText(chatID, "Не удалось начать оплату. Попробуйте ещё раз или выберите другой способ 👇", paymentMethodKeyboard())
 		return
@@ -268,13 +249,17 @@ func (a *App) handlePaymentMethodChoice(ctx context.Context, chatID int64, state
 	a.sendText(chatID, "Готовлю ссылку на оплату — "+label+". Пришлю её отдельным сообщением 👌", paymentMethodKeyboard())
 }
 
-// publishBilling отправляет команду в billing.commands (ключ — Telegram ID,
+// publishBilling отправляет команду в billing.commands (ключ — номер аккаунта,
 // чтобы команды одного пользователя обрабатывались по порядку).
-func (a *App) publishBilling(ctx context.Context, telegramID int64, cmd any) error {
-	if a.billingPublisher != nil {
-		return a.billingPublisher.PublishJSON(ctx, commonkafka.TopicBillingCommands, fmt.Sprint(telegramID), cmd)
+func (a *App) publishBilling(ctx context.Context, accountID int64, cmd any) error {
+	return a.publisher().PublishJSON(ctx, commonkafka.TopicBillingCommands, fmt.Sprint(accountID), cmd)
+}
+
+func (a *App) publisher() jsonPublisher {
+	if a.commandPublisher != nil {
+		return a.commandPublisher
 	}
-	return a.kafkaProducer.PublishJSON(ctx, commonkafka.TopicBillingCommands, fmt.Sprint(telegramID), cmd)
+	return a.kafkaProducer
 }
 
 // handleRemovedButton — нажатие на кнопку, которой больше нет в меню
@@ -294,19 +279,4 @@ func (a *App) handleRemovedButton(ctx context.Context, chatID int64, state *Chat
 	_ = a.stateStore.Set(ctx, chatID, state)
 	a.sendText(chatID, reply, mainMenuKeyboard())
 	return true
-}
-
-// staleCallbackText — ответ на нажатие inline-кнопки со старого сообщения.
-// Бот не использует callback-кнопки (только reply-клавиатуры и URL-кнопки),
-// но такие кнопки могли остаться в старых сообщениях. Без ответа на
-// callback_query клиент Telegram показывает «загрузку» на кнопке.
-const staleCallbackText = "Эта кнопка устарела — воспользуйтесь меню внизу экрана."
-
-func (a *App) handleCallbackQuery(cq *tgbotapi.CallbackQuery) {
-	if cq == nil || cq.ID == "" {
-		return
-	}
-	if _, err := a.bot.Request(tgbotapi.NewCallback(cq.ID, staleCallbackText)); err != nil {
-		log.Printf("[tg-bot] answer callback query failed: %v", err)
-	}
 }

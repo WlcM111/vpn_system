@@ -2,7 +2,7 @@
 # context: ..), а Dockerfile'ы делают COPY . . в стадии сборки. Без этого файла
 # в контекст и в слой builder-стадии (кэш сборки на сервере) попадали .env
 # с ключами, его резервные копии и вся история .git. Для сборки нужны только
-# исходники Go, go.mod и go.sum.
+# исходники Go, go.mod, go.sum и каталог web/.
 
 # Секреты и их резервные/временные копии (scripts/setup_platega_env.sh).
 **/.env
@@ -29,3 +29,11 @@ dump.sql
 bin/
 dist/
 tmp/
+
+# Сайт: зависимости и сборка ставятся внутри образа.
+web/node_modules
+web/dist
+web/dist-ssr
+web/test-results
+web/playwright-report
+web/e2e

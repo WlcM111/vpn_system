@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-ssr/
+test-results/
+playwright-report/
+# Эталоны зависят от системы и шрифтов: каждый создаёт свои (docs/site.md).
+e2e/__screenshots__/
+# Кадры переходов: их смотрят после прогона.
+e2e/__frames__/

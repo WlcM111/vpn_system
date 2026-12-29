@@ -1,0 +1,270 @@
+{
+  "plans": [
+    {
+      "code": "monthly_30d",
+      "title": "Подписка 30 дней",
+      "days": 30,
+      "price_rub": "89",
+      "month_rub": "89"
+    },
+    {
+      "code": "quarterly_90d",
+      "title": "Подписка 90 дней",
+      "days": 90,
+      "price_rub": "249",
+      "month_rub": "83"
+    },
+    {
+      "code": "semiannual_180d",
+      "title": "Подписка 180 дней",
+      "days": 180,
+      "price_rub": "439",
+      "month_rub": "74"
+    },
+    {
+      "code": "annual_360d",
+      "title": "Подписка 360 дней",
+      "days": 360,
+      "price_rub": "799",
+      "month_rub": "67"
+    }
+  ],
+  "bot": "bot",
+  "support": {
+    "email": "email",
+    "telegram": "telegram"
+  },
+  "friend_rule": "Друг оформил платную подписку по вашей ссылке — вам месяц бесплатно.",
+  "platforms": [
+    {
+      "id": "ios",
+      "title": "iPhone или iPad"
+    },
+    {
+      "id": "android",
+      "title": "Android"
+    },
+    {
+      "id": "windows",
+      "title": "Windows"
+    },
+    {
+      "id": "macos",
+      "title": "Mac"
+    },
+    {
+      "id": "linux",
+      "title": "Linux"
+    }
+  ],
+  "offers": {
+    "android": [
+      {
+        "app": "incy",
+        "install_url": "https://play.google.com/store/apps/details?id=llc.itdev.incy",
+        "store": "Google Play",
+        "recommended": true,
+        "direct": true
+      },
+      {
+        "app": "v2raytun",
+        "install_url": "https://play.google.com/store/apps/details?id=com.v2raytun.android",
+        "store": "Google Play",
+        "direct": true
+      },
+      {
+        "app": "happ",
+        "install_url": "https://www.happ.su/main",
+        "store": "Сайт разработчика",
+        "note": "В Google Play приложения сейчас нет. На сайте разработчика выберите Android → APK.",
+        "direct": true
+      }
+    ],
+    "ios": [
+      {
+        "app": "v2rage",
+        "install_url": "https://apps.apple.com/ru/app/v2rage/id6761075402?l=en-GB",
+        "store": "App Store",
+        "recommended": true,
+        "note": "Есть в российском App Store. Нужна iOS 16.6 или новее.",
+        "direct": true
+      },
+      {
+        "app": "happ",
+        "install_url": "https://apps.apple.com/us/app/happ-proxy-utility/id6504287215",
+        "store": "App Store",
+        "foreign_store": true,
+        "note": "В российском App Store приложения нет. Есть в США и Казахстане, в остальных странах — проверьте по ссылке.",
+        "direct": true
+      },
+      {
+        "app": "incy",
+        "install_url": "https://apps.apple.com/us/app/incy/id6756943388",
+        "store": "App Store",
+        "foreign_store": true,
+        "note": "В российском App Store приложения нет. Есть в США и Казахстане, в остальных странах — проверьте по ссылке.",
+        "direct": true
+      },
+      {
+        "app": "streisand",
+        "install_url": "https://apps.apple.com/us/app/streisand/id6450534064",
+        "store": "App Store",
+        "foreign_store": true,
+        "note": "В российском App Store приложения нет. Есть в США и Казахстане, в остальных странах — проверьте по ссылке.",
+        "direct": false
+      }
+    ],
+    "linux": [
+      {
+        "app": "happ",
+        "install_url": "https://www.happ.su/main",
+        "store": "Сайт разработчика",
+        "recommended": true,
+        "direct": true
+      },
+      {
+        "app": "incy",
+        "install_url": "https://incy.cc/",
+        "store": "Сайт разработчика",
+        "direct": true
+      }
+    ],
+    "macos": [
+      {
+        "app": "happ",
+        "install_url": "https://www.happ.su/main",
+        "store": "Сайт разработчика",
+        "recommended": true,
+        "direct": true
+      },
+      {
+        "app": "incy",
+        "install_url": "https://incy.cc/",
+        "store": "Сайт разработчика",
+        "direct": true
+      },
+      {
+        "app": "v2raytun",
+        "install_url": "https://v2raytun.com/",
+        "store": "Сайт разработчика",
+        "direct": true
+      },
+      {
+        "app": "streisand",
+        "install_url": "https://streisandapp.com/",
+        "store": "Сайт разработчика",
+        "direct": false
+      }
+    ],
+    "windows": [
+      {
+        "app": "happ",
+        "install_url": "https://www.happ.su/main",
+        "store": "Сайт разработчика",
+        "recommended": true,
+        "direct": true
+      },
+      {
+        "app": "incy",
+        "install_url": "https://incy.cc/",
+        "store": "Сайт разработчика",
+        "direct": true
+      },
+      {
+        "app": "v2raytun",
+        "install_url": "https://v2raytun.com/",
+        "store": "Сайт разработчика",
+        "direct": true
+      }
+    ]
+  },
+  "apps": {
+    "happ": {
+      "key": "happ",
+      "name": "Happ",
+      "manual": [
+        "Откройте Happ и нажмите «+» в правом верхнем углу.",
+        "Выберите «Добавить из буфера обмена».",
+        "Выберите сервер и нажмите кнопку подключения."
+      ]
+    },
+    "incy": {
+      "key": "incy",
+      "name": "INCY",
+      "manual": [
+        "Откройте INCY и нажмите «+».",
+        "Выберите добавление подписки из буфера обмена и подтвердите.",
+        "Выберите сервер и нажмите кнопку подключения."
+      ]
+    },
+    "streisand": {
+      "key": "streisand",
+      "name": "Streisand",
+      "manual": [
+        "Откройте Streisand и нажмите «+».",
+        "Выберите импорт из буфера обмена (Import from Clipboard).",
+        "Выберите сервер и включите подключение."
+      ]
+    },
+    "v2rage": {
+      "key": "v2rage",
+      "name": "v2RAGE",
+      "manual": [
+        "Откройте v2RAGE и перейдите в «Настройки» → «Импорт подписки» (Settings → Import Subscription).",
+        "Нажмите «Вставить» (Paste), затем «Импорт» (Import).",
+        "Выберите сервер в списке и включите подключение."
+      ]
+    },
+    "v2raytun": {
+      "key": "v2raytun",
+      "name": "v2RayTun",
+      "manual": [
+        "Откройте v2RayTun и нажмите «+».",
+        "Выберите импорт из буфера обмена.",
+        "Выберите сервер и нажмите кнопку подключения."
+      ]
+    }
+  },
+  "region_guide": {
+    "source": "https://support.apple.com/ru-ru/118283",
+    "before": [
+      "Потратьте остаток на счёте Аккаунта Apple. Если он меньше цены любого товара, обратитесь в поддержку Apple.",
+      "Отмените подписки, которые мешают смене страны, и дождитесь окончания оплаченного срока.",
+      "Дождитесь завершения предзаказов, проката фильмов, сезонных абонементов и возвратов.",
+      "Если вы состоите в группе «Семейного доступа», Apple может не разрешить смену страны, пока вы из неё не выйдете.",
+      "Приготовьте способ оплаты и адрес для новой страны: Apple может их запросить. Указывайте только настоящие данные.",
+      "Скачайте заранее то, что понадобится: в другой стране часть приложений и покупок может быть недоступна."
+    ],
+    "steps": [
+      "Откройте «Настройки» и нажмите своё имя.",
+      "Выберите «Медиаматериалы и покупки» и войдите в Аккаунт Apple, если система попросит.",
+      "Нажмите «Страна/регион» и выберите новую страну, затем «Продолжить».",
+      "Прочитайте условия и нажмите «Принимаю».",
+      "Выберите способ оплаты, введите платёжные данные и адрес, затем нажмите «Готово»."
+    ],
+    "after": [
+      "Вернитесь сюда и откройте ссылку на приложение ещё раз: в App Store появится кнопка загрузки.",
+      "После установки нажмите «Подключить» — подписка добавится в приложение."
+    ],
+    "avoid": "Менять страну необязательно: v2RAGE есть в российском App Store и подходит для House VPN. Смена страны нужна, только если вы хотите именно Happ, INCY или Streisand."
+  },
+  "checked_at": "28.12.2026",
+  "legal": [
+    {
+      "key": "agreement",
+      "title": "Пользовательское соглашение"
+    },
+    {
+      "key": "offer",
+      "title": "Публичная оферта"
+    },
+    {
+      "key": "privacy",
+      "title": "Политика конфиденциальности"
+    },
+    {
+      "key": "refund",
+      "title": "Политика возврата"
+    }
+  ]
+}

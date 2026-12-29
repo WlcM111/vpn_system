@@ -14,7 +14,31 @@ const (
 	TgKeyboardPaymentMethod TgKeyboard = "payment_method"
 )
 
+// TgAction — действие inline-кнопки. Бот выполняет только известные действия.
+type TgAction string
+
+const (
+	// TgActionConnect — выбор устройства и подключение.
+	TgActionConnect TgAction = "connect"
+	// TgActionSupport — контакты поддержки.
+	TgActionSupport TgAction = "support"
+	// TgActionBuy — выбор тарифа.
+	TgActionBuy TgAction = "buy"
+	// TgActionFriends — реферальная программа.
+	TgActionFriends TgAction = "friends"
+	// TgActionTipsOff — больше не присылать подсказки.
+	TgActionTipsOff TgAction = "tips_off"
+)
+
+// TgInlineButton — кнопка под сообщением.
+type TgInlineButton struct {
+	Text   string   `json:"text"`
+	Action TgAction `json:"action"`
+}
+
 type TgNotification struct {
+	// TelegramID — номер аккаунта (accounts.account_id). Адрес чата бот
+	// определяет сам; если Telegram не привязан, сообщение не отправляется.
 	TelegramID int64      `json:"telegram_id"`
 	Message    string     `json:"message"`
 	ParseMode  string     `json:"parse_mode,omitempty"`
@@ -24,4 +48,10 @@ type TgNotification struct {
 	// с Keyboard в одном сообщении (Telegram-ограничение), поэтому при PayURL
 	// reply-клавиатура игнорируется.
 	PayURL string `json:"pay_url,omitempty"`
+	// Buttons — inline-кнопки, по одной в строке. С Keyboard не сочетаются по
+	// той же причине.
+	Buttons []TgInlineButton `json:"buttons,omitempty"`
+	// NudgeID — запись user_nudges. Такое сообщение бот перед отправкой
+	// перепроверяет и отправляет не больше одного раза (internal/nudges).
+	NudgeID int64 `json:"nudge_id,omitempty"`
 }

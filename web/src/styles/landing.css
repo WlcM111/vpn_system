@@ -1,0 +1,584 @@
+.hero {
+  position: relative;
+  isolation: isolate;
+  overflow: clip;
+  border-radius: 0 0 var(--r-l) var(--r-l);
+  background: linear-gradient(var(--night), #2f1b68);
+  color: var(--mist);
+}
+.skyline {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: clamp(15rem, 40vw, 36rem);
+  z-index: -1;
+}
+/* На телефоне луна стоит справа от второй и третьей строки заголовка и растёт
+   вместе с ним, поэтому не задевает текст ни на какой ширине. */
+.moon {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 1.25em;
+  z-index: -1;
+}
+.hero-inner {
+  display: grid;
+  gap: 2rem;
+  max-width: calc(var(--wide) + 2 * var(--pad));
+  margin-inline: auto;
+  padding: clamp(1.25rem, 4vw, 3rem) var(--pad) 0;
+}
+.hero-text {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  align-content: center;
+  justify-items: start;
+}
+/* По ширине предел заголовка — столбец: «Чужой Wi‑Fi,» помещается в строку. По
+   высоте — то, что остаётся от окна после шапки, абзаца и кнопки: главная
+   кнопка видна сразу и на ноутбуке с невысоким экраном. */
+.hero-title {
+  position: relative;
+  justify-self: stretch;
+  font-size: clamp(3.9rem, min(20.4vw, 39svh - 8.25rem), 11rem);
+}
+.hero h1 {
+  font-size: inherit;
+  font-weight: 850;
+  line-height: 0.84;
+  letter-spacing: -0.005em;
+}
+/* Каждая часть заголовка занимает одну строку; перенос — только при увеличенном тексте. */
+.hero h1 span {
+  display: block;
+}
+.hero-text > p {
+  max-width: 27em;
+  font-size: clamp(1.125rem, 1.05rem + 0.35vw, 1.3125rem);
+}
+.hero-text > .hero-note {
+  margin-top: -0.375rem;
+  color: var(--lilac);
+  font-size: 1.0625rem;
+}
+.hero-house {
+  justify-self: center;
+  align-self: end;
+  width: min(21rem, 84%);
+}
+@media (width >= 52rem) {
+  .moon {
+    inset: clamp(1.5rem, 5vw, 5rem) 7% auto auto;
+    width: clamp(8rem, 15vw, 17rem);
+  }
+  .hero-inner {
+    grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+    gap: clamp(1.5rem, 3vw, 4rem);
+    min-height: min(calc(100svh - 4.25rem), 58rem);
+    padding-top: 0;
+  }
+  .hero-text {
+    padding-block: clamp(1.5rem, 5svh, 5rem);
+  }
+  .hero-title {
+    position: static;
+    font-size: clamp(3rem, min(12.6vw, 35svh - 7.5rem), 11.25rem);
+  }
+  .hero-house {
+    width: auto;
+    max-width: 100%;
+    height: min(82svh - 4.25rem, 46rem);
+    min-height: 20rem;
+  }
+}
+
+/* Телефон боком: абзац и кнопка ближе друг к другу, чтобы кнопка была видна. */
+@media (width >= 52rem) and (height < 30rem) {
+  .hero-text {
+    gap: 0.75rem;
+    padding-block: 0.75rem;
+  }
+}
+
+/* На тёмном главное действие уже горит. */
+:is(.hero, .finale) .button-main {
+  min-height: 3.75rem;
+  padding-inline: 2rem;
+  background: var(--light);
+  color: var(--ink);
+  box-shadow: 0 1rem 2.5rem -0.75rem rgb(255 214 107 / 0.45);
+}
+:is(.hero, .finale) .button-plain {
+  border-color: transparent;
+  background: rgb(255 255 255 / 0.14);
+  color: var(--paper);
+}
+@media (hover: hover) {
+  :is(.hero, .finale) .button-main:hover {
+    background: var(--paper);
+  }
+  :is(.hero, .finale) .button-plain:hover {
+    background: var(--mist);
+    color: var(--ink);
+  }
+}
+
+.floor {
+  display: grid;
+  gap: clamp(1.75rem, 3vw, 3rem);
+  width: 100%;
+  max-width: calc(var(--wide) + 2 * var(--pad));
+  margin-inline: auto;
+  padding: clamp(4rem, 9vw, 8.5rem) var(--pad) 0;
+}
+.floor > * {
+  min-width: 0;
+}
+.floor > h2,
+.finale h2 {
+  font-size: clamp(3.25rem, 2.2rem + 5.4vw, 7rem);
+}
+.landing > .floor:last-of-type,
+.floor-faq {
+  padding-bottom: clamp(4rem, 9vw, 8.5rem);
+}
+
+/* Окна-сцены: открытое шире. На телефоне стоят друг под другом. */
+.places {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.places li {
+  position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto auto;
+  min-height: 10.5rem;
+  overflow: clip;
+  border-radius: var(--r-l);
+  background: var(--night);
+  color: var(--mist);
+  --focus: var(--light);
+}
+.places li[data-open] {
+  min-height: 29rem;
+}
+.scene {
+  position: relative;
+  grid-area: 1 / 1;
+}
+/* Рисунок заходит за край рамы: ширина рам дробная, и по кромке иначе
+   просвечивал бы тёмный фон. */
+.scene svg {
+  position: absolute;
+  inset: -1px -1px 0;
+  width: calc(100% + 2px);
+  height: calc(100% + 1px);
+}
+.places button {
+  grid-area: 2 / 1;
+  padding: 0.875rem 1.5rem 1.125rem;
+  border: 0;
+  background: none;
+  font-family: var(--display);
+  font-size: 2rem;
+  font-weight: 800;
+  line-height: 1;
+  text-align: left;
+}
+/* Нажимается всё окно, а не только подпись. */
+.places button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.places button:focus-visible {
+  outline: none;
+}
+.places button:focus-visible::after {
+  outline: 4px solid var(--light);
+  outline-offset: -6px;
+}
+.places p {
+  grid-area: 3 / 1;
+  max-width: 30em;
+  padding: 0 1.5rem 1.5rem;
+}
+.places li[data-open] button {
+  padding-bottom: 0.625rem;
+}
+@media (width >= 44rem) {
+  .places {
+    flex-direction: row;
+    height: clamp(30rem, 68vh, 42rem);
+  }
+  .places li {
+    flex: 1 1 0;
+    min-width: 7rem;
+    min-height: 0;
+  }
+  .places li[data-open] {
+    flex-grow: 3.4;
+    min-height: 0;
+  }
+  .places button {
+    padding-inline: 1.125rem;
+    font-size: 1.5rem;
+  }
+  .places p {
+    padding-inline: 1.125rem;
+  }
+  .places li[data-open] button {
+    font-size: 2.5rem;
+  }
+}
+@media (width >= 60rem) {
+  .places li {
+    min-width: 8.75rem;
+  }
+  .places button {
+    padding-inline: 1.5rem;
+    font-size: 2rem;
+  }
+  .places p {
+    padding-inline: 1.5rem;
+  }
+  .places li[data-open] button {
+    font-size: 3.25rem;
+  }
+}
+
+.steps {
+  display: grid;
+  gap: 0.75rem;
+  counter-reset: step;
+}
+.steps > li {
+  counter-increment: step;
+  display: grid;
+  align-content: start;
+  gap: 0.75rem;
+  padding: clamp(1.5rem, 1.2rem + 1.2vw, 2.25rem);
+  border-radius: var(--r-l);
+  background: var(--paper);
+  box-shadow: var(--soft);
+}
+.steps > li::before {
+  content: counter(step);
+  display: grid;
+  place-items: center;
+  width: 4rem;
+  height: 4rem;
+  margin-bottom: 0.25rem;
+  border-radius: 50%;
+  background: var(--violet);
+  font-family: var(--display);
+  font-size: 2.5rem;
+  font-weight: 800;
+  line-height: 1;
+  color: var(--paper);
+}
+.steps h3 {
+  font-size: 2.125rem;
+}
+.steps .devices legend {
+  position: absolute;
+  clip-path: inset(50%);
+}
+.steps-app {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.875rem;
+  min-height: 6.5rem;
+}
+.steps-app p {
+  flex: 1 1 15rem;
+}
+.floor-steps > .button {
+  justify-self: start;
+}
+/* Рисунки шагов стоят только там, где карточки выравниваются по высоте. */
+.steps-art {
+  display: none;
+}
+@media (width >= 64rem) {
+  .steps > li:has(.steps-art) {
+    grid-template-rows: auto auto 1fr auto;
+  }
+  .steps-art {
+    display: block;
+    width: min(100%, 14.625rem);
+    height: auto;
+  }
+  .steps {
+    grid-template-columns: 1fr minmax(0, 2.1fr) 1fr;
+  }
+}
+
+.plans {
+  display: grid;
+  gap: 0.75rem;
+}
+.plan {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 0.375rem 1rem;
+  padding: 1.25rem clamp(1.25rem, 0.8rem + 1.6vw, 2.25rem);
+  border-radius: var(--r-m);
+  background: var(--paper);
+  box-shadow: var(--soft);
+}
+.plan :is(h2, h3),
+.plan-price {
+  font-family: var(--display);
+  /* Срок и цена стоят в одной строке и на экране 320 px. */
+  font-size: min(0.55rem + 7.75vw, clamp(2.5rem, 2rem + 2vw, 3.5rem));
+  font-weight: 800;
+  line-height: 0.95;
+  white-space: nowrap;
+}
+.plan-price {
+  justify-self: end;
+}
+.plan-month {
+  color: var(--ink-soft);
+}
+.plan-action {
+  justify-self: end;
+}
+.plan-action .button {
+  min-width: 9.5rem;
+}
+.plan-trial {
+  background: var(--light);
+}
+.plan-trial .plan-month {
+  color: var(--ink);
+}
+.plan-trial .button-main {
+  background: var(--ink);
+  box-shadow: none;
+}
+@media (hover: hover) {
+  .plan-trial .button-main:hover {
+    background: var(--violet);
+    color: var(--paper);
+  }
+}
+/* Узкий телефон: рядом со сроком стоит только цена, кнопка — на всю ширину. */
+@media (width < 23rem) {
+  .plan-month,
+  .plan-action {
+    grid-column: 1 / -1;
+  }
+  .plan-action {
+    justify-self: stretch;
+    margin-top: 0.5rem;
+  }
+  .plan-action .button {
+    width: 100%;
+  }
+}
+/* Меньше 20rem — это телефон с увеличенным текстом: всё в один столбец. */
+@media (width < 20rem) {
+  .plan {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .plan-price {
+    justify-self: start;
+  }
+}
+@media (width >= 46rem) {
+  .plan {
+    grid-template-columns: 10.75rem 7.25rem minmax(0, 1fr) auto;
+    column-gap: 1.5rem;
+  }
+  .plan-price {
+    justify-self: start;
+  }
+}
+@media (width >= 64rem) {
+  .floor-prices .plan {
+    grid-template-columns: minmax(10.75rem, 1fr) minmax(7.25rem, 0.8fr) minmax(0, 1.5fr) auto;
+  }
+  /* Ширина самой длинной подписи: столбцы всех строк стоят друг под другом. */
+  .floor-prices .plan-action .button {
+    min-width: 10.5rem;
+  }
+}
+
+/* Дом в разрезе: крыша, под ней этажи; промежутки между комнатами — стены.
+   Обводка крыши не растягивается вместе с рисунком, и углы остаются круглыми. */
+.roof {
+  display: block;
+  width: 100%;
+  height: clamp(4rem, 11vw, 9.5rem);
+  overflow: visible;
+  /* Скруглённый низ крыши прячется за карнизом. */
+  clip-path: inset(-3rem -3rem 0);
+}
+.roof path {
+  fill: var(--violet);
+  stroke: var(--violet);
+  stroke-width: clamp(1.25rem, 3vw, 2.5rem);
+  stroke-linejoin: round;
+}
+.cutaway::before {
+  content: "";
+  display: block;
+  height: 1rem;
+  border-radius: var(--pill);
+  background: #3a1f96;
+}
+.cutaway {
+  display: flex;
+  flex-direction: column;
+}
+.cutaway > .roof {
+  order: -1;
+  margin-bottom: -0.5rem;
+}
+.rooms {
+  --wall: 0.75rem;
+  --room: 1.75rem;
+  display: grid;
+  gap: var(--wall);
+  margin-inline: clamp(0.625rem, 2vw, 2rem);
+  padding: var(--wall);
+  border-radius: 0 0 calc(var(--room) + var(--wall)) calc(var(--room) + var(--wall));
+  background: var(--night);
+}
+.rooms li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  min-width: 0;
+  padding: 1.375rem 1.375rem 0;
+  overflow: clip;
+  border-radius: var(--room);
+  background: var(--mist);
+}
+.rooms h3 {
+  font-size: clamp(2rem, 1.7rem + 1vw, 2.625rem);
+}
+.rooms p {
+  max-width: 30em;
+}
+.room-art {
+  width: 100%;
+  height: clamp(8.5rem, 14vw, 11.5rem);
+  margin-top: auto;
+}
+.room-days {
+  font-family: var(--display);
+  font-size: 38px;
+  font-weight: 800;
+  text-anchor: middle;
+}
+.rooms li:nth-child(2) {
+  background: var(--violet);
+  color: var(--paper);
+  --focus: var(--light);
+}
+.rooms li:nth-child(3),
+.rooms li:nth-child(4) {
+  background: var(--lilac-2);
+}
+.rooms li:nth-child(4) {
+  background: var(--violet-deep);
+  color: var(--paper);
+}
+.rooms li:nth-child(5) {
+  background: var(--lilac);
+}
+@media (width >= 44rem) {
+  .rooms {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rooms li {
+    min-height: 21rem;
+    padding: 1.625rem 1.75rem 0;
+  }
+}
+@media (width >= 68rem) {
+  .rooms {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+  }
+  .rooms h3 {
+    font-size: clamp(2rem, 0.75rem + 1.9vw, 2.625rem);
+  }
+  .rooms li:nth-child(n) {
+    grid-column: span 4;
+  }
+  .rooms li:nth-child(1),
+  .rooms li:nth-child(5) {
+    grid-column: span 5;
+  }
+  .rooms li:nth-child(3),
+  .rooms li:nth-child(4) {
+    grid-column: span 3;
+  }
+}
+@media (width >= 64rem) {
+  .floor-faq {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.9fr);
+  }
+}
+
+.finale {
+  position: relative;
+  isolation: isolate;
+  overflow: clip;
+  border-radius: var(--r-l) var(--r-l) 0 0;
+  background: linear-gradient(#2f1b68, var(--night));
+  color: var(--mist);
+  --focus: var(--light);
+}
+.porch {
+  position: absolute;
+  right: max(1rem, (100% - var(--wide)) / 2);
+  bottom: 0;
+  width: clamp(9rem, 34vw, 27rem);
+  z-index: -1;
+}
+@media (width < 40rem) {
+  .porch {
+    right: 50%;
+    width: 13rem;
+    translate: 50% 0;
+  }
+}
+.finale-inner {
+  display: grid;
+  gap: 1.25rem;
+  justify-items: start;
+  max-width: calc(var(--wide) + 2 * var(--pad));
+  margin-inline: auto;
+  padding: clamp(4rem, 9vw, 8rem) var(--pad) clamp(16.5rem, 22vw, 18rem);
+}
+/* Планшет: дверь помещается под кнопками и не заходит на них. */
+@media (40rem <= width < 64rem) {
+  .porch {
+    width: min(34vw, 15rem);
+  }
+  .finale-inner {
+    padding-bottom: 18rem;
+  }
+}
+.finale h2 {
+  font-size: clamp(4.5rem, 3rem + 9vw, 11rem);
+}
+.finale-inner > p {
+  max-width: 30em;
+  font-size: 1.25rem;
+}
+.finale-help {
+  margin-top: 1rem;
+}

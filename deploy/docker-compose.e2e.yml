@@ -4,10 +4,13 @@
 #   docker compose --env-file deploy/.env.e2e \
 #     -f deploy/docker-compose.dev.yml -f deploy/docker-compose.e2e.yml up -d
 #
-# Делает две вещи:
-#   1. billing ходит в стаб вместо боевых YooKassa и Platega;
+# Делает три вещи:
+#   1. YooKassa, Platega, Telegram и smtp.bz заменены одним стабом: наружу
+#      стенд не ходит, денег не списывает и никому не пишет;
 #   2. порты сдвинуты, чтобы окружение не конфликтовало с другими проектами
-#      на машине разработчика.
+#      на машине разработчика;
+#   3. сайт отдаёт nginx с тем же шаблоном, что и на сервере, и тестовым
+#      сертификатом (make e2e-tls).
 #
 # Всё остальное — Kafka, БД, сервисы и логика — настоящее.
 
@@ -25,6 +28,13 @@ services:
     restart: unless-stopped
     environment:
       STUB_ADDR: ":8099"
+      # Не localhost: сайт стенда включает для него HSTS, и WebKit открывал бы
+      # страницу оплаты только по https.
+      STUB_PUBLIC_URL: "http://127.0.0.1:58099"
+      STUB_YOOKASSA_WEBHOOK_URL: "http://billing-service:8082/webhooks/yookassa/${YOOKASSA_WEBHOOK_TOKEN:-}"
+      STUB_PLATEGA_CALLBACK_URL: "http://billing-service:8082/webhooks/platega"
+      STUB_BOT_USERNAME: ${WEB_BOT_USERNAME:-}
+      STUB_MAIL_API_KEY: ${MAIL_API_KEY:-}
       STUB_PLATEGA_MERCHANT_ID: ${PLATEGA_MERCHANT_ID:-}
       STUB_PLATEGA_SECRET: ${PLATEGA_SECRET:-}
     ports: !override
@@ -69,3 +79,51 @@ services:
   vpn-orchestrator-service:
     ports: !override
       - "127.0.0.1:58084:8084"
+
+  user-subscription-service:
+    ports: !override
+      - "127.0.0.1:58083:8083"
+
+  tg-bot-gateway:
+    environment:
+      TELEGRAM_API_BASE: "http://yookassa-stub:8099"
+      NO_PROXY: yookassa-stub,kafka,postgres,redis,localhost,127.0.0.1
+    # При запуске бот публикует документы на telegra.ph. Стенду туда нельзя:
+    # каждая проверка оставляла бы в интернете новые страницы.
+    extra_hosts:
+      - "api.telegra.ph:127.0.0.1"
+    ports: !override
+      - "127.0.0.1:58085:8085"
+    depends_on:
+      yookassa-stub:
+        condition: service_healthy
+
+  web-gateway:
+    environment:
+      MAIL_API_BASE: "http://yookassa-stub:8099/v1"
+    ports: !override
+      - "127.0.0.1:58088:8080"
+    depends_on:
+      yookassa-stub:
+        condition: service_healthy
+
+  # Вместо nginx хоста: тот же шаблон, что ставит scripts/setup_web_nginx.sh.
+  # X-Test-IP подменяет адрес клиента — иначе все тесты делили бы один лимит.
+  web-nginx:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    volumes:
+      - ./nginx/house-web.conf.template:/house-web.conf.template:ro
+      - ../test/e2e/tls:/etc/letsencrypt/live/localhost:ro
+    command:
+      - sh
+      - -c
+      - |
+        sed 's/__DOMAIN__/localhost/g; s/__UPSTREAM__/web-gateway:8080/g' /house-web.conf.template > /etc/nginx/conf.d/default.conf
+        echo 'set_real_ip_from 0.0.0.0/0; real_ip_header X-Test-IP;' > /etc/nginx/conf.d/test-ip.conf
+        exec nginx -g 'daemon off;'
+    ports:
+      - "127.0.0.1:58443:443"
+    depends_on:
+      web-gateway:
+        condition: service_healthy

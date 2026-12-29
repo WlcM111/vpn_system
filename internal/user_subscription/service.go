@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"vpn-platform/internal/accounts"
+	"vpn-platform/internal/clients"
 	commonkafka "vpn-platform/internal/common/kafka"
 	commonmetrics "vpn-platform/internal/common/metrics"
 	"vpn-platform/internal/common/outbox"
@@ -43,9 +45,9 @@ func NewService(repo *Repository, publicBaseURL, defaultCountry string) *Service
 		publicBaseURL = "http://localhost:8084/sub/"
 	}
 
-	// Длительность триала из env, по умолчанию 1 день. Короткий триал снижает
-	// ценность фарма через новые Telegram-аккаунты (главный фрод-вектор сервиса).
-	trialDays := 1
+	// Пробный период — 7 дней; TRIAL_DAYS меняет его только явно. От этой
+	// длины зависят подсказки 3-го и 5-го дня (internal/nudges).
+	trialDays := 7
 	if raw := strings.TrimSpace(os.Getenv("TRIAL_DAYS")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			trialDays = n
@@ -112,6 +114,9 @@ func (s *Service) HandleReferralRedeem(ctx context.Context, cmd *kafkacontracts.
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if cmd.TelegramID, err = accounts.EnsureTx(ctx, tx, cmd.TelegramID); err != nil {
+		return err
+	}
 
 	granted, newExpiresAt, err := s.repo.RedeemReferralMonthsTx(
 		ctx, tx, cmd.TelegramID, s.defaultCountry, s.referralUsersPerMonth, s.referralDaysPerMonth,
@@ -192,6 +197,9 @@ func (s *Service) HandleStartTrial(ctx context.Context, cmd *kafkacontracts.Star
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if cmd.TelegramID, err = accounts.EnsureTx(ctx, tx, cmd.TelegramID); err != nil {
+		return err
+	}
 
 	// Единственный подтверждённый результат доменной операции. Все ветки ниже
 	// строятся из него, а не из повторного чтения БД: между начислением и
@@ -225,7 +233,7 @@ func (s *Service) HandleStartTrial(ctx context.Context, cmd *kafkacontracts.Star
 	if state.ExpiresAt != nil {
 		if err := s.publishSubscriptionEventTx(ctx, tx, &kafkacontracts.SubscriptionTrialStartedEvent{
 			Type:       kafkacontracts.SubscriptionEventTrialStarted,
-			TelegramID: cmd.TelegramID,
+			TelegramID: state.TelegramID,
 			TrialUntil: *state.ExpiresAt,
 			DaysLeft:   state.DaysLeft,
 			Country:    state.CountryCode,
@@ -361,6 +369,9 @@ func (s *Service) HandleGetStatus(ctx context.Context, cmd *kafkacontracts.GetSt
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if cmd.TelegramID, err = accounts.EnsureTx(ctx, tx, cmd.TelegramID); err != nil {
+		return err
+	}
 
 	state, err := s.repo.GetStatusTx(ctx, tx, cmd.TelegramID, s.defaultCountry)
 	if err != nil {
@@ -381,6 +392,9 @@ func (s *Service) HandleGetLinks(ctx context.Context, cmd *kafkacontracts.GetLin
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if cmd.TelegramID, err = accounts.EnsureTx(ctx, tx, cmd.TelegramID); err != nil {
+		return err
+	}
 
 	state, err := s.repo.GetStatusTx(ctx, tx, cmd.TelegramID, s.defaultCountry)
 	if err != nil {
@@ -402,6 +416,9 @@ func (s *Service) HandleCancel(ctx context.Context, cmd *kafkacontracts.CancelSu
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if cmd.TelegramID, err = accounts.EnsureTx(ctx, tx, cmd.TelegramID); err != nil {
+		return err
+	}
 
 	state, changed, err := s.repo.CancelTx(ctx, tx, cmd.TelegramID, s.defaultCountry)
 	if err != nil {
@@ -476,6 +493,9 @@ func (s *Service) HandleBillingPaymentSucceeded(ctx context.Context, event *kafk
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if event.TelegramID, err = accounts.EnsureTx(ctx, tx, event.TelegramID); err != nil {
+		return err
+	}
 
 	state, applied, err := s.repo.ActivatePaidTx(ctx, tx,
 		event.TelegramID, s.defaultCountry, string(event.PlanCode),
@@ -501,7 +521,7 @@ func (s *Service) HandleBillingPaymentSucceeded(ctx context.Context, event *kafk
 	// активация (applied=true), засчитываем конверсию рефереру в той же транзакции —
 	// атомарно и ровно один раз. Триал сюда не попадает (для него ActivatePaidTx не
 	// вызывается). Ошибка реферальной логики не должна ломать активацию: логируем.
-	if referrerID, converted, refErr := s.repo.MarkReferralConvertedTx(ctx, tx, event.TelegramID); refErr != nil {
+	if referrerID, converted, refErr := s.repo.MarkReferralConvertedTx(ctx, tx, state.TelegramID); refErr != nil {
 		slog.Error("referral conversion failed", "err", refErr, "referee", event.TelegramID)
 	} else if converted {
 		slog.Info("referral converted", "referrer", referrerID, "referee", event.TelegramID)
@@ -518,7 +538,7 @@ func (s *Service) HandleBillingPaymentSucceeded(ctx context.Context, event *kafk
 	if state.ExpiresAt != nil {
 		if err := s.publishSubscriptionEventTx(ctx, tx, &kafkacontracts.SubscriptionActivatedEvent{
 			Type:             kafkacontracts.SubscriptionEventActivated,
-			TelegramID:       event.TelegramID,
+			TelegramID:       state.TelegramID,
 			PlanCode:         string(event.PlanCode),
 			ActivatedAt:      time.Now().UTC(),
 			ActiveUntil:      *state.ExpiresAt,
@@ -567,6 +587,9 @@ func (s *Service) HandleBillingPaymentMethodUnbound(ctx context.Context, event *
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if event.TelegramID, err = accounts.EnsureTx(ctx, tx, event.TelegramID); err != nil {
+		return err
+	}
 
 	state, err := s.repo.MarkAutoRenewDisabledTx(ctx, tx, event.TelegramID, s.defaultCountry)
 	if err != nil {
@@ -587,6 +610,9 @@ func (s *Service) HandleBillingAutoRenewDisabled(ctx context.Context, event *kaf
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if event.TelegramID, err = accounts.EnsureTx(ctx, tx, event.TelegramID); err != nil {
+		return err
+	}
 
 	state, err := s.repo.MarkAutoRenewDisabledTx(ctx, tx, event.TelegramID, s.defaultCountry)
 	if err != nil {
@@ -607,6 +633,9 @@ func (s *Service) HandleBillingGraceStarted(ctx context.Context, event *kafkacon
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if event.TelegramID, err = accounts.EnsureTx(ctx, tx, event.TelegramID); err != nil {
+		return err
+	}
 
 	state, err := s.repo.MarkGraceStartedTx(ctx, tx, event.TelegramID, s.defaultCountry, event.GraceUntil, event.Reason)
 	if err != nil {
@@ -646,6 +675,9 @@ func (s *Service) HandleBillingAccessExpired(ctx context.Context, event *kafkaco
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if event.TelegramID, err = accounts.EnsureTx(ctx, tx, event.TelegramID); err != nil {
+		return err
+	}
 
 	state, err := s.repo.MarkSuspendedTx(ctx, tx, event.TelegramID, s.defaultCountry, event.Reason)
 	if err != nil {
@@ -771,9 +803,10 @@ func (s *Service) sendLinksNotificationTx(ctx context.Context, tx pgx.Tx, state 
 	return s.sendLinksNotificationForClientTx(ctx, tx, state, "")
 }
 
-// sendLinksNotificationForClientTx отправляет ссылку доступа с инструкцией под
-// выбранное пользователем приложение. group: "happ" (Happ/Incy) или "xray"
-// (v2RayTun/Streisand); пустое значение трактуется как рекомендуемый Happ.
+// sendLinksNotificationForClientTx отправляет ссылку доступа. group — ключ
+// приложения из каталога internal/clients: тогда в сообщении шаги импорта
+// именно для него. Пустое значение (после активации) — ссылка без привязки к
+// приложению и кнопка выбора устройства.
 func (s *Service) sendLinksNotificationForClientTx(ctx context.Context, tx pgx.Tx, state *SubscriptionState, group string) error {
 	if state == nil {
 		return nil
@@ -813,33 +846,27 @@ func (s *Service) sendLinksNotificationForClientTx(ctx context.Context, tx pgx.T
 		expireStr = link.ExpiresAt.Format("02.01.2006")
 	}
 
-	// Подсказка формата роутинга в самой ссылке: для явного выбора клиента из
-	// меню бота передаём ?c=happ или ?c=xray, а при автоматической рассылке
-	// отдаём чистый URL без ?c=, чтобы клиент определился по заголовкам.
+	app, chosen := clients.Lookup(strings.ToLower(strings.TrimSpace(group)))
 	url := formatSubscriptionURLForClient(link.URL, group)
-	isHapp := strings.ToLower(strings.TrimSpace(group)) != "xray"
 
 	var sb strings.Builder
-	if isHapp {
-		sb.WriteString("🎉 Ваш ключ доступа для *Happ / Incy*:\n\n")
+	if chosen {
+		sb.WriteString("🔗 Ваша ссылка доступа для *" + app.Name + "*:\n\n")
 	} else {
-		sb.WriteString("🎉 Ваш ключ доступа для *v2RayTun / Streisand*:\n\n")
+		sb.WriteString("🔗 Ваша ссылка доступа:\n\n")
 	}
 	sb.WriteString("`" + url + "`\n")
 	sb.WriteString("Срок действия: *" + expireStr + "*\n\n")
 
-	if isHapp {
-		sb.WriteString("Ключ уже настроен: при заходе на любые сайты ничего выключать не нужно — всё работает как обычно.\n\n")
-		sb.WriteString("1️⃣ Нажмите на ссылку выше — она скопируется.\n")
-		sb.WriteString("2️⃣ Откройте *Happ* или *Incy*.\n")
-		sb.WriteString("3️⃣ Нажмите ➕ → *Добавить из буфера обмена*.\n")
-		sb.WriteString("4️⃣ Выберите сервер и подключайтесь 🚀\n\n")
+	if chosen {
+		sb.WriteString("*Как добавить вручную*\n")
+		sb.WriteString("1. Нажмите на ссылку выше — она скопируется.\n")
+		for i, step := range app.Manual {
+			fmt.Fprintf(&sb, "%d. %s\n", i+2, step)
+		}
+		sb.WriteString("\n")
 	} else {
-		sb.WriteString("1️⃣ Нажмите на ссылку выше — она скопируется.\n")
-		sb.WriteString("2️⃣ Откройте *v2RayTun* → вкладка *Connect* (или *Streisand*).\n")
-		sb.WriteString("3️⃣ Нажмите ➕ → *Enter link* / *Import from clipboard*.\n")
-		sb.WriteString("4️⃣ Вставьте ссылку и подтвердите.\n\n")
-		sb.WriteString("💡 Рекомендуем *Happ* или *Incy* — с ними ключ настраивается сам, ничего включать и выключать не потребуется.\n\n")
+		sb.WriteString("Нажмите «📲 Подключиться»: выберите устройство, и мы подскажем приложение, а подписка добавится в него сама.\n\n")
 	}
 	sb.WriteString("⚠️ Не делитесь ссылкой: она привязана к вашей подписке.")
 
@@ -847,19 +874,26 @@ func (s *Service) sendLinksNotificationForClientTx(ctx context.Context, tx pgx.T
 		TelegramID: state.TelegramID,
 		ParseMode:  "Markdown",
 		Message:    sb.String(),
-		Keyboard:   kafkacontracts.TgKeyboardMySubscriptionConfig,
+		Buttons: []kafkacontracts.TgInlineButton{
+			{Text: "📲 Подключиться", Action: kafkacontracts.TgActionConnect},
+			{Text: "💬 Поддержка", Action: kafkacontracts.TgActionSupport},
+		},
 	})
 }
 
+// formatSubscriptionURLForClient добавляет к ссылке подсказку о приложении.
+// При автоматической рассылке (group пуст) отдаётся чистый адрес, и клиент
+// определяется по заголовкам. "xray" — группа v2RayTun и Streisand из прежнего
+// меню бота: такие команды могли остаться в очереди.
 func formatSubscriptionURLForClient(baseURL, group string) string {
-	switch strings.ToLower(strings.TrimSpace(group)) {
-	case "happ":
-		return baseURL + "?c=happ"
-	case "xray":
-		return baseURL + "?c=xray"
-	default:
-		return baseURL
+	group = strings.ToLower(strings.TrimSpace(group))
+	if app, ok := clients.Lookup(group); ok {
+		return app.SubscriptionURL(baseURL)
 	}
+	if group == "xray" {
+		return baseURL + "?c=xray"
+	}
+	return baseURL
 }
 
 func (s *Service) buildSubscriptionLinkTx(ctx context.Context, tx pgx.Tx, state *SubscriptionState) (*SubscriptionLink, error) {

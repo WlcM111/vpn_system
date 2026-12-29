@@ -1,8 +1,8 @@
 package tg_bot_gateway
 
 import (
-	"os"
-	"strings"
+	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/plans"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
@@ -14,7 +14,11 @@ const (
 	// btnCancelSub убрана из меню: автосписаний нет, отменять нечего. Текст
 	// оставлен, чтобы нажатие на кнопку из старой клавиатуры получило
 	// пояснение, а не случайное действие (см. handleRemovedButton).
-	btnCancelSub   = "⛔ Отменить подписку"
+	btnCancelSub = "⛔ Отменить подписку"
+	// btnConnect — подключение по шагам: устройство → приложение → импорт.
+	btnConnect = "📲 Подключиться"
+	// btnDownloadVPN — прежняя кнопка на этом месте; остаётся на старых
+	// клавиатурах и открывает то же самое.
 	btnDownloadVPN = "⬇️ Скачать приложение"
 	btnSupport     = "🆘 Поддержка"
 	btnMainMenu    = "🏠 Главное меню"
@@ -32,14 +36,6 @@ const (
 	btnPlanMonthlyCrypto   = "🪙 Крипта 30 дней"
 	btnPlanQuarterlyCrypto = "🪙 Крипта 90 дней"
 
-	// Кнопки тарифов (оплата картой). Цена подставляется динамически — см.
-	// planButtonLabel ниже. Базовые подписи без цены оставлены как fallback и
-	// для обратной совместимости, но в меню используются версии с ценой.
-	btnPlanMonthly    = "💳 Подписка 30 дней"
-	btnPlanQuarterly  = "💳 Подписка 90 дней"
-	btnPlanSemiannual = "💳 Подписка 180 дней"
-	btnPlanAnnual     = "💳 Подписка 360 дней"
-
 	// Привязка/отвязка карты не используются: оплата разовая, карта не
 	// сохраняется. Тексты нужны только для пояснения при нажатии на кнопку из
 	// старой клавиатуры (см. handleRemovedButton).
@@ -55,10 +51,10 @@ const (
 
 	btnGetConfig = "🔗 Получить ссылку доступа"
 
-	// Выбор клиента при выдаче ключа. Happ/Incy первыми — они дают
-	// авто-настройку маршрутизации (российские сайты идут мимо VPN).
 	btnRotateToken = "🔑 Перевыпустить ссылку"
 
+	// Выбор приложения при выдаче ссылки — только на старых клавиатурах;
+	// теперь приложение выбирается в «Подключиться».
 	btnClientHapp = "⭐ Happ / Incy — рекомендуем"
 	btnClientXray = "v2RayTun / Streisand"
 
@@ -68,26 +64,6 @@ const (
 	btnReferralRedeem = "🎁 Получить бесплатные месяцы"
 )
 
-// ---------------------------------------------------------------------------
-// Цены тарифов (в рублях). Берутся из .env, чтобы менять без пересборки.
-// Значения по умолчанию соответствуют согласованным ценам.
-// ---------------------------------------------------------------------------
-
-// planPriceRUB возвращает цену тарифа в рублях (строкой) по env-переменной.
-func planPriceRUB(envKey, fallback string) string {
-	v := strings.TrimSpace(os.Getenv(envKey))
-	if v == "" {
-		return fallback
-	}
-	return v
-}
-
-// Цены по тарифам (читаются при каждом построении клавиатуры — это дёшево).
-func priceMonthly() string    { return planPriceRUB("PLAN_MONTHLY_PRICE_RUB", "89") }
-func priceQuarterly() string  { return planPriceRUB("PLAN_QUARTERLY_PRICE_RUB", "249") }
-func priceSemiannual() string { return planPriceRUB("PLAN_SEMIANNUAL_PRICE_RUB", "439") }
-func priceAnnual() string     { return planPriceRUB("PLAN_ANNUAL_PRICE_RUB", "799") }
-
 // planButtonLabel формирует подпись кнопки тарифа с ценой:
 //
 //	«💳 Подписка 30 дней — 89 ₽»
@@ -96,10 +72,16 @@ func planButtonLabel(base, priceRUB string) string {
 }
 
 // Готовые подписи кнопок тарифов с ценой (используются в меню и для роутинга).
-func labelMonthly() string    { return planButtonLabel(btnPlanMonthly, priceMonthly()) }
-func labelQuarterly() string  { return planButtonLabel(btnPlanQuarterly, priceQuarterly()) }
-func labelSemiannual() string { return planButtonLabel(btnPlanSemiannual, priceSemiannual()) }
-func labelAnnual() string     { return planButtonLabel(btnPlanAnnual, priceAnnual()) }
+// Цена читается при каждом построении клавиатуры — это дёшево.
+func labelMonthly() string    { return planLabel(kafkacontracts.PlanCodeMonthly) }
+func labelQuarterly() string  { return planLabel(kafkacontracts.PlanCodeQuarterly) }
+func labelSemiannual() string { return planLabel(kafkacontracts.PlanCodeSemiannual) }
+func labelAnnual() string     { return planLabel(kafkacontracts.PlanCodeAnnual) }
+
+func planLabel(code kafkacontracts.PlanCode) string {
+	p, _ := plans.Find(string(code))
+	return planButtonLabel("💳 "+p.Title, p.PriceRUB)
+}
 
 // ---------------------------------------------------------------------------
 // Клавиатуры.
@@ -115,7 +97,7 @@ func mainMenuKeyboard() tgbotapi.ReplyKeyboardMarkup {
 			tgbotapi.NewKeyboardButton(btnTrial),
 		),
 		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton(btnDownloadVPN),
+			tgbotapi.NewKeyboardButton(btnConnect),
 			tgbotapi.NewKeyboardButton(btnSupport),
 		),
 		tgbotapi.NewKeyboardButtonRow(
@@ -211,26 +193,11 @@ func trialOrBuyKeyboard() tgbotapi.ReplyKeyboardMarkup {
 	)
 }
 
-// clientChoiceKeyboard — меню выбора приложения при выдаче ключа.
-// Happ/Incy стоит первым и помечен как рекомендуемый: только эта группа
-// получает авто-активацию правил маршрутизации из подписки.
-func clientChoiceKeyboard() tgbotapi.ReplyKeyboardMarkup {
-	return tgbotapi.NewReplyKeyboard(
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton(btnClientHapp),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton(btnClientXray),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton(btnBack),
-			tgbotapi.NewKeyboardButton(btnMainMenu),
-		),
-	)
-}
-
 func mySubKeyboardWithConfig() tgbotapi.ReplyKeyboardMarkup {
 	return tgbotapi.NewReplyKeyboard(
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton(btnConnect),
+		),
 		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton(btnGetConfig),
 		),
@@ -249,4 +216,12 @@ func mainMenuWithBackKeyboard() tgbotapi.ReplyKeyboardMarkup {
 			tgbotapi.NewKeyboardButton(btnMainMenu),
 		),
 	)
+}
+
+// allKeyboards — все reply-клавиатуры бота.
+func allKeyboards() []tgbotapi.ReplyKeyboardMarkup {
+	return []tgbotapi.ReplyKeyboardMarkup{
+		mainMenuKeyboard(), referralMenuKeyboard(), buyMenuKeyboard(), paymentMethodKeyboard(),
+		servicesMenuKeyboard(), trialOrBuyKeyboard(), mySubKeyboardWithConfig(),
+	}
 }

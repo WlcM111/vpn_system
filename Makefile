@@ -1,9 +1,9 @@
 .PHONY: help build test test-race test-integration lint vet fmt cover clean \
-        e2e e2e-up e2e-down e2e-test e2e-logs
+        e2e e2e-tls e2e-up e2e-down e2e-test e2e-web e2e-logs web-check
 
 GO ?= go
 SERVICES := billing-service crypto-billing-service tg-bot-gateway \
-            user-subscription-service vpn-orchestrator-service
+            user-subscription-service vpn-orchestrator-service web-gateway
 
 help: ## показать доступные цели
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -30,9 +30,20 @@ E2E_COMPOSE := docker compose --env-file deploy/.env.e2e \
 # Только то, что участвует в сквозном сценарии: Grafana и Prometheus
 # для теста бесполезны и лишь замедляют старт.
 E2E_SERVICES := postgres kafka redis migrate kafka-init yookassa-stub \
-	billing-service user-subscription-service vpn-orchestrator-service
+	billing-service user-subscription-service vpn-orchestrator-service \
+	tg-bot-gateway web-gateway web-nginx
 
-e2e-up: ## поднять окружение для E2E
+E2E_TLS := test/e2e/tls
+
+$(E2E_TLS)/fullchain.pem:
+	@mkdir -p $(E2E_TLS)
+	openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=localhost" \
+		-addext "subjectAltName=DNS:localhost" \
+		-keyout $(E2E_TLS)/privkey.pem -out $(E2E_TLS)/fullchain.pem
+
+e2e-tls: $(E2E_TLS)/fullchain.pem ## тестовый сертификат для nginx стенда
+
+e2e-up: e2e-tls ## поднять окружение для E2E
 	$(E2E_COMPOSE) up -d --build $(E2E_SERVICES)
 	@echo "ждём готовности сервисов..."
 	@sleep 25
@@ -46,7 +57,13 @@ e2e-logs: ## логи окружения E2E
 e2e-test: ## прогнать E2E на уже поднятом окружении
 	$(GO) test -tags=e2e ./test/e2e/... -count=1 -v -timeout=5m
 
+e2e-web: ## тесты сайта в браузерах на уже поднятом окружении
+	cd web && npm run e2e
+
 e2e: e2e-up e2e-test e2e-down ## полный цикл E2E
+
+web-check: ## сайт: типы, линтер, тесты и сборка
+	cd web && npm ci && npm run check
 
 cover: ## покрытие с отчётом
 	$(GO) test ./... -coverprofile=coverage.out -covermode=atomic -count=1

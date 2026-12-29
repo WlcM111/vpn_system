@@ -57,8 +57,8 @@ func TestE2EPlategaPaymentGrantsAccess(t *testing.T) {
 	var links int
 	if err := pool.QueryRow(ctx, `
 		SELECT count(*) FROM event_outbox
-		WHERE topic = 'tg.notifications' AND payload->>'telegram_id' = $1 AND payload->>'pay_url' LIKE 'https://stub.local/platega/%'`,
-		fmt.Sprint(telegramID)).Scan(&links); err != nil || links != 1 {
+		WHERE topic = 'tg.notifications' AND payload->>'telegram_id' = $1 AND payload->>'pay_url' LIKE $2`,
+		fmt.Sprint(telegramID), stubURL+"/pay/platega/%").Scan(&links); err != nil || links != 1 {
 		t.Fatalf("ссылка на оплату: %d %v", links, err)
 	}
 
@@ -78,7 +78,7 @@ func TestE2EPlategaPaymentGrantsAccess(t *testing.T) {
 	}
 
 	// Провайдер подтвердил оплату — колбэк (с дублем) выдаёт подписку один раз.
-	setStubStatus(t, paymentID, "CONFIRMED")
+	setStubStatus(t, "platega", paymentID, "CONFIRMED")
 	for i := 0; i < 2; i++ {
 		if code := sendPlategaCallback(t, paymentID, commandID, plategaSecret); code != http.StatusOK {
 			t.Fatalf("колбэк: %d", code)
@@ -144,9 +144,9 @@ func sendPlategaCallback(t *testing.T, paymentID, payload, secret string) int {
 	return resp.StatusCode
 }
 
-func setStubStatus(t *testing.T, paymentID, status string) {
+func setStubStatus(t *testing.T, provider, paymentID, status string) {
 	t.Helper()
-	resp, err := http.Post(stubURL+"/stub/platega/status/"+paymentID+"?status="+status, "text/plain", nil)
+	resp, err := http.Post(stubURL+"/stub/"+provider+"/status/"+paymentID+"?status="+status, "text/plain", nil)
 	if err != nil {
 		t.Fatalf("стаб: %v", err)
 	}

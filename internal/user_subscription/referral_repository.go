@@ -8,6 +8,9 @@ import (
 	"math/big"
 	"time"
 
+	"vpn-platform/internal/accounts"
+	"vpn-platform/internal/nudges"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -64,8 +67,14 @@ func (r *Repository) AttributeReferral(ctx context.Context, refereeTelegramID in
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
+	tx, err := r.pool.Begin(queryCtx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback(queryCtx) }()
+
 	var referrerID int64
-	err := r.pool.QueryRow(queryCtx,
+	err = tx.QueryRow(queryCtx,
 		`SELECT telegram_id FROM referral_codes WHERE code = $1`, referrerCode).Scan(&referrerID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil // невалидный код — молча игнорируем
@@ -73,19 +82,28 @@ func (r *Repository) AttributeReferral(ctx context.Context, refereeTelegramID in
 	if err != nil {
 		return 0, false, fmt.Errorf("lookup referrer by code: %w", err)
 	}
-	if referrerID == refereeTelegramID {
+	// Обе стороны — действующие аккаунты: код мог принадлежать записи, которую
+	// владелец позже связал с аккаунтом сайта.
+	if referrerID, err = accounts.EnsureTx(queryCtx, tx, referrerID); err != nil {
+		return 0, false, err
+	}
+	refereeID, err := accounts.EnsureTx(queryCtx, tx, refereeTelegramID)
+	if err != nil {
+		return 0, false, err
+	}
+	if referrerID == refereeID {
 		return 0, false, nil // самоприглашение
 	}
 
-	tag, err := r.pool.Exec(queryCtx, `
+	tag, err := tx.Exec(queryCtx, `
 		INSERT INTO referrals (referee_telegram_id, referrer_telegram_id, status)
 		VALUES ($1, $2, 'pending')
 		ON CONFLICT (referee_telegram_id) DO NOTHING
-	`, refereeTelegramID, referrerID)
+	`, refereeID, referrerID)
 	if err != nil {
 		return 0, false, fmt.Errorf("insert referral: %w", err)
 	}
-	return referrerID, tag.RowsAffected() > 0, nil
+	return referrerID, tag.RowsAffected() > 0, tx.Commit(queryCtx)
 }
 
 // MarkReferralConvertedTx помечает приглашённого converted внутри переданной
@@ -143,6 +161,11 @@ func (r *Repository) RedeemReferralMonthsTx(ctx context.Context, tx pgx.Tx, tele
 		daysPerMonth = 30
 	}
 
+	telegramID, err := r.ensureUserAndStateTx(ctx, tx, telegramID, country)
+	if err != nil {
+		return 0, nil, err
+	}
+
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, referralRedeemLockKey(telegramID)); err != nil {
 		return 0, nil, fmt.Errorf("advisory lock: %w", err)
 	}
@@ -168,10 +191,6 @@ func (r *Repository) RedeemReferralMonthsTx(ctx context.Context, tx pgx.Tx, tele
 		return 0, nil, nil
 	}
 
-	if err := r.ensureUserAndStateTx(ctx, tx, telegramID, country); err != nil {
-		return 0, nil, err
-	}
-
 	if err := r.closeLapsedPeriodTx(ctx, tx, telegramID); err != nil {
 		return 0, nil, err
 	}
@@ -195,6 +214,9 @@ func (r *Repository) RedeemReferralMonthsTx(ctx context.Context, tx pgx.Tx, tele
 		VALUES ($1, $2)
 	`, telegramID, available); err != nil {
 		return 0, nil, fmt.Errorf("insert reward grant: %w", err)
+	}
+	if err := nudges.ScheduleFirstAccessTx(ctx, tx, telegramID, "referral", time.Now().UTC()); err != nil {
+		return 0, nil, err
 	}
 
 	return available, &newExpiresAt, nil

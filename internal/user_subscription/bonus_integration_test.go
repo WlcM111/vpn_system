@@ -34,7 +34,7 @@ func seedSubscription(t *testing.T, pool *pgxpool.Pool, svc *Service, telegramID
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := svc.repo.ensureUserAndStateTx(ctx, tx, telegramID, "LT"); err != nil {
+	if _, err := svc.repo.ensureUserAndStateTx(ctx, tx, telegramID, "LT"); err != nil {
 		t.Fatal(err)
 	}
 	expires := time.Now().UTC().Add(expiresIn)

@@ -18,6 +18,16 @@ const (
 	BillingCommandDisableAutoRenew           BillingCommandType = "billing.disable_auto_renew"
 )
 
+// CheckoutChannel — откуда начата оплата. Значение ставит сервис-отправитель
+// команды, из данных пользователя оно не берётся. Пустое значение — бот:
+// так выглядят команды, отправленные до появления сайта.
+type CheckoutChannel string
+
+const (
+	CheckoutChannelBot CheckoutChannel = "bot"
+	CheckoutChannelWeb CheckoutChannel = "web"
+)
+
 type CreateSubscriptionCheckoutCommand struct {
 	Type              BillingCommandType `json:"type"`
 	CommandID         string             `json:"command_id"`
@@ -31,6 +41,10 @@ type CreateSubscriptionCheckoutCommand struct {
 	// Пустое значение — команда старого бота, где был только YooKassa;
 	// billing трактует её как "yookassa". Другие значения отклоняются.
 	PaymentProvider BillingPaymentProvider `json:"payment_provider,omitempty"`
+	// Channel — канал заказа. Для "web" billing принимает только Platega,
+	// возвращает покупателя на ReturnURL сайта и отвечает строкой
+	// billing_checkout_requests вместо сообщения в Telegram.
+	Channel CheckoutChannel `json:"channel,omitempty"`
 }
 
 type BindCardCommand struct {

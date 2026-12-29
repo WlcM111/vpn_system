@@ -15,5 +15,6 @@ choice stays readable.
 | [0004](0004-aws-not-in-production.md) | AWS as infrastructure-as-code demonstration, not production hosting | Accepted |
 | [0005](0005-platega-second-payment-provider.md) | Platega as a second payment provider inside billing | Accepted |
 | [0006](0006-state-based-node-reconcile.md) | Reconcile compares state instead of replaying it | Accepted |
+| [0007](0007-website-shares-one-account.md) | The website is a second front end to one account | Accepted |
 
 Format: [Michael Nygard's template](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions).

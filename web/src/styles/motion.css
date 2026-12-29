@@ -1,0 +1,200 @@
+/* Движение отвечает на действие: открыли страницу, зажгли окно, раскрыли
+   сцену. Содержимое при этом не сдвигается и нажатия не блокируются. */
+@media (prefers-reduced-motion: no-preference) {
+  /* Свет проступает поверх тёмного стекла; стекло уходит, когда окно горит.
+     Уходит через visibility: прозрачность под нагрузкой Chromium иногда не
+     дорисовывал, и вокруг окна оставалась тёмная кромка. */
+  .house-light {
+    transition: opacity 0.35s var(--ease);
+  }
+  [data-lit] > .house-dark {
+    transition: visibility 0s 0.35s;
+  }
+  /* На заставке окна загораются по очереди — семь дней один за другим. */
+  :is(.hero-house, .login-art) [data-lit] > .house-light {
+    animation: light-on 0.4s var(--wait, 0s) var(--ease) both;
+  }
+  :is(.hero-house, .login-art) [data-lit] > .house-dark {
+    animation: glass-off 0.4s var(--wait, 0s) both;
+  }
+  .hero-house .house-window:nth-of-type(2) {
+    --wait: 0.25s;
+  }
+  .hero-house .house-window:nth-of-type(3) {
+    --wait: 0.4s;
+  }
+  .hero-house .house-window:nth-of-type(4) {
+    --wait: 0.55s;
+  }
+  .hero-house .house-window:nth-of-type(5) {
+    --wait: 0.7s;
+  }
+  .hero-house .house-window:nth-of-type(6) {
+    --wait: 0.85s;
+  }
+  .hero-house .house-window:nth-of-type(7) {
+    --wait: 1s;
+  }
+  .hero-house .house-window:nth-of-type(1) {
+    --wait: 1.15s;
+  }
+  @keyframes light-on {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes glass-off {
+    from {
+      visibility: visible;
+    }
+  }
+
+  .places li {
+    transition:
+      flex-grow 0.45s var(--ease),
+      min-height 0.45s var(--ease);
+  }
+  .places li[data-open] p {
+    animation: arrive 0.35s 0.12s var(--ease) both;
+  }
+  .notice {
+    animation: arrive 0.25s var(--ease) both;
+  }
+  .button-wait {
+    animation: windows 1.1s ease-in-out infinite;
+  }
+  .skeleton-row {
+    animation: breathe 1.4s ease-in-out infinite alternate;
+  }
+  @keyframes arrive {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes breathe {
+    to {
+      opacity: 0.45;
+    }
+  }
+  @keyframes windows {
+    0%,
+    100% {
+      background-size:
+        0.625rem 100%,
+        0.375rem 100%,
+        0.375rem 100%;
+    }
+    33% {
+      background-size:
+        0.375rem 100%,
+        0.625rem 100%,
+        0.375rem 100%;
+    }
+    66% {
+      background-size:
+        0.375rem 100%,
+        0.375rem 100%,
+        0.625rem 100%;
+    }
+  }
+
+  /* Диалог и меню мягко появляются и так же уходят. */
+  :is(.dialog, .menu),
+  :is(.dialog, .menu)::backdrop {
+    opacity: 0;
+    transition:
+      opacity 0.28s var(--ease),
+      translate 0.36s var(--ease),
+      overlay 0.36s allow-discrete,
+      display 0.36s allow-discrete;
+  }
+  .dialog {
+    translate: 0 2rem;
+  }
+  :is(.dialog, .menu)[open],
+  :is(.dialog, .menu)[open]::backdrop {
+    opacity: 1;
+    translate: none;
+  }
+  @starting-style {
+    :is(.dialog, .menu)[open],
+    :is(.dialog, .menu)[open]::backdrop {
+      opacity: 0;
+    }
+    .dialog[open] {
+      translate: 0 2rem;
+    }
+  }
+
+  /* Раскрывающиеся блоки растут, а не выскакивают; где браузер этого не умеет,
+     открываются сразу. */
+  @supports (interpolate-size: allow-keywords) {
+    :is(.more, .faq details) {
+      interpolate-size: allow-keywords;
+    }
+    :is(.more, .faq details)::details-content {
+      height: 0;
+      overflow: clip;
+      overflow-clip-margin: 3rem;
+      transition:
+        height 0.34s var(--ease),
+        content-visibility 0.34s allow-discrete;
+    }
+    :is(.more, .faq details)[open]::details-content {
+      height: auto;
+    }
+  }
+
+  /* Новая страница открывается проёмом из точки нажатия. Проём растёт за края
+     экрана: углы остаются круглыми, пока он их не достигнет. */
+  ::view-transition {
+    pointer-events: none;
+  }
+  ::view-transition-old(root) {
+    animation: none;
+  }
+  ::view-transition-new(root) {
+    animation: open-door 0.42s cubic-bezier(0.3, 0.7, 0.1, 1);
+    mix-blend-mode: normal;
+  }
+  @keyframes open-door {
+    from {
+      clip-path: inset(
+        calc(var(--open-y) - 24px) calc(100% - var(--open-x) - 24px) calc(100% - var(--open-y) - 24px)
+          calc(var(--open-x) - 24px) round 24px
+      );
+    }
+    to {
+      clip-path: inset(-4rem -4rem -4rem -4rem round 4rem);
+    }
+  }
+
+  /* Город отстаёт от страницы при прокрутке, фон главной светлеет к утру. */
+  @supports (animation-timeline: scroll()) {
+    .hero .skyline {
+      animation: drift linear both;
+      animation-timeline: scroll();
+      animation-range: 0 100vh;
+    }
+    @keyframes drift {
+      to {
+        translate: 0 9%;
+      }
+    }
+    .landing {
+      animation: dawn linear both;
+      animation-timeline: scroll();
+    }
+    @keyframes dawn {
+      0% {
+        background: #ddd0ff;
+      }
+      45% {
+        background: #ebe2ff;
+      }
+      100% {
+        background: #faf7ff;
+      }
+    }
+  }
+}

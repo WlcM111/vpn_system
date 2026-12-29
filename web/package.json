@@ -1,0 +1,37 @@
+{
+  "name": "house-vpn-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Сайт House VPN: страницы и личный кабинет. Сервер — cmd/web-gateway.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome ci .",
+    "format": "biome check --write .",
+    "test": "node --test \"src/**/*.test.ts\"",
+    "build": "vite build && vite build --ssr src/entry-server.tsx --outDir dist-ssr && node scripts/prerender.mjs",
+    "check": "npm run typecheck && npm run lint && npm run test && npm run build",
+    "e2e": "playwright test --project=scenarios-* --project=screens-*",
+    "e2e:vitals": "playwright test --project=vitals"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@biomejs/biome": "2.6.12",
+    "@playwright/test": "1.66.1",
+    "@types/node": "26.6.12",
+    "@types/pg": "8.23.1",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "pg": "8.23.1",
+    "typescript": "7.1.2",
+    "vite": "8.4.6"
+  }
+}

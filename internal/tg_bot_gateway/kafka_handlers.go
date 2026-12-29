@@ -31,7 +31,7 @@ func (a *App) consumeNotifications(ctx context.Context) {
 				log.Printf("[tg-bot] invalid tg notification message: %v", err)
 				return commonkafka.ErrSkip
 			}
-			return a.sendKafkaNotificationToUser(&notif)
+			return a.sendKafkaNotificationToUser(ctx, &notif)
 		},
 		a.kafkaProducer,
 		commonkafka.TopicTgNotificationsDLT,
@@ -41,12 +41,29 @@ func (a *App) consumeNotifications(ctx context.Context) {
 	}
 }
 
-func (a *App) sendKafkaNotificationToUser(n *kafkacontracts.TgNotification) error {
+func (a *App) sendKafkaNotificationToUser(ctx context.Context, n *kafkacontracts.TgNotification) error {
 	if n == nil {
 		return nil
 	}
+	if n.NudgeID != 0 {
+		return a.deliverNudge(ctx, n)
+	}
 
-	msg := tgbotapi.NewMessage(n.TelegramID, n.Message)
+	// n.TelegramID — номер аккаунта. Без привязанного Telegram писать некуда:
+	// человек видит результат на сайте.
+	chatID := n.TelegramID
+	if a.accounts != nil {
+		id, ok, err := a.accounts.ChatID(ctx, n.TelegramID)
+		if err != nil {
+			return fmt.Errorf("resolve notification chat: %w", err)
+		}
+		if !ok {
+			return nil
+		}
+		chatID = id
+	}
+
+	msg := tgbotapi.NewMessage(chatID, n.Message)
 	if n.ParseMode != "" {
 		msg.ParseMode = n.ParseMode
 	}
@@ -59,6 +76,8 @@ func (a *App) sendKafkaNotificationToUser(n *kafkacontracts.TgNotification) erro
 				tgbotapi.NewInlineKeyboardButtonURL("💳 Оплатить", n.PayURL),
 			),
 		)
+	} else if len(n.Buttons) > 0 {
+		msg.ReplyMarkup = notificationButtons(n.Buttons)
 	} else {
 		switch n.Keyboard {
 		case kafkacontracts.TgKeyboardMainMenu:
@@ -83,10 +102,11 @@ func (a *App) sendKafkaNotificationToUser(n *kafkacontracts.TgNotification) erro
 			// он уйдёт в бесконечный ретрай, не закоммитит offset и навсегда
 			// оставит лаг на партиции, а в DLT сообщение при этом не попадёт.
 			// Считаем обработанным и идём дальше.
-			log.Printf("[tg-bot] notification to user %d dropped as undeliverable: %v", n.TelegramID, err)
+			log.Printf("[tg-bot] notification to user %d dropped as undeliverable: %v", chatID, err)
+			a.noteUndeliverable(ctx, chatID, err)
 			return nil
 		}
-		log.Printf("[tg-bot] failed to send kafka notification to user %d: %v", n.TelegramID, err)
+		log.Printf("[tg-bot] failed to send kafka notification to user %d: %v", chatID, err)
 		return fmt.Errorf("send telegram notification: %w", err)
 	}
 	return nil

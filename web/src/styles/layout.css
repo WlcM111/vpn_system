@@ -1,0 +1,502 @@
+.site {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+}
+#content {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+}
+.skip {
+  position: absolute;
+  left: 1rem;
+  top: 0;
+  z-index: 30;
+  padding: 0.75rem 1.25rem;
+  border-radius: var(--pill);
+  background: var(--light);
+  color: var(--ink);
+  transform: translateY(-110%);
+}
+.skip:focus {
+  border-radius: var(--pill);
+  transform: translateY(0.5rem);
+}
+
+.top {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: clamp(0.75rem, 2vw, 2rem);
+  min-height: 4.25rem;
+  padding: 0.5rem max(var(--edge), env(safe-area-inset-right)) 0.5rem max(var(--edge), env(safe-area-inset-left));
+  /* Страница уходит под шапку через мягкий край. Размытие здесь не подходит: с
+     ним шапка стала бы контейнером для нижней панели телефона (position: fixed). */
+  background: linear-gradient(var(--mist) 86%, transparent);
+}
+/* Низкое окно — телефон боком, сильное увеличение: шапка уезжает вместе со
+   страницей и не отнимает место у содержимого. */
+@media (height < 30rem) {
+  .top {
+    position: static;
+  }
+  html {
+    scroll-padding-top: 1rem;
+  }
+}
+.top .button {
+  min-height: 2.75rem;
+  padding: 0.375rem 1.125rem;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-height: 2.75rem;
+  font-family: var(--display);
+  font-size: 1.75rem;
+  font-weight: 800;
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.mark {
+  width: 1.875rem;
+  height: 1.875rem;
+}
+/* Самые узкие телефоны: логотип меньше, чтобы кнопка рядом читалась целиком. */
+@media (width < 22.5rem) {
+  .top .brand {
+    gap: 0.5rem;
+    font-size: 1.5rem;
+  }
+  .top .button {
+    padding-inline: 1rem;
+  }
+}
+/* Разделы — «таблетки» на общей подложке. */
+.top nav {
+  display: flex;
+  margin-inline: auto;
+  padding: 0.25rem;
+  border-radius: var(--pill);
+  background: var(--rail, color-mix(in srgb, var(--lilac-2) 62%, transparent));
+}
+.top nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.625rem;
+  padding-inline: clamp(0.75rem, 1.15vw, 1.125rem);
+  border-radius: var(--pill);
+  font-weight: 600;
+  text-decoration: none;
+  transition:
+    background-color 0.24s var(--ease),
+    color 0.24s var(--ease);
+}
+@media (hover: hover) {
+  .top nav a:hover {
+    background: var(--rail-hover, var(--paper));
+  }
+}
+.top nav a[aria-current] {
+  background: var(--violet);
+  color: var(--paper);
+}
+.menu-button {
+  display: none;
+}
+/* Широкое окно: разделы стоят ровно посередине на каждой странице, что бы ни
+   было справа — кнопка входа, срок доступа или ничего. */
+@media (width >= 60rem) {
+  .top {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+  }
+  .top > * {
+    justify-self: end;
+  }
+  .top > .brand {
+    justify-self: start;
+  }
+}
+
+/* Главная и вход начинаются ночью: шапка тёмная, свет — главное действие. */
+[data-dark] {
+  --focus: var(--light);
+  --rail: rgb(255 255 255 / 0.09);
+  --rail-hover: rgb(255 255 255 / 0.16);
+}
+[data-dark] .top {
+  background: var(--night);
+  color: var(--mist);
+}
+[data-dark] .top .button-plain {
+  border-color: transparent;
+  background: rgb(255 255 255 / 0.14);
+  color: var(--paper);
+}
+@media (hover: hover) {
+  [data-dark] .top .button-plain:hover {
+    background: var(--mist);
+    color: var(--ink);
+  }
+}
+
+@media (width < 60rem) {
+  .site:not(.cabinet-site) .top nav {
+    display: none;
+  }
+  .site:not(.cabinet-site) .top .brand {
+    margin-right: auto;
+  }
+  .menu-button {
+    display: inline-grid;
+    margin-right: -0.5rem;
+  }
+}
+.menu {
+  width: calc(100% - 1rem);
+  max-width: none;
+  height: calc(100dvh - 1rem);
+  max-height: none;
+  margin: 0.5rem;
+  padding: max(0.75rem, env(safe-area-inset-top)) clamp(1rem, 4vw, 2rem) 2rem;
+  border: 0;
+  border-radius: var(--r-m);
+  background: linear-gradient(var(--night), var(--night-2));
+  color: var(--mist);
+}
+.menu::backdrop {
+  background: var(--night);
+}
+.menu[open] {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+.menu .icon-button {
+  align-self: end;
+  margin-right: -0.25rem;
+}
+.menu nav {
+  display: grid;
+  justify-items: start;
+  gap: 0.25rem;
+  margin-block: auto;
+}
+.menu nav a {
+  margin-inline-start: -0.75rem;
+  padding: 0.375rem 1.25rem 0.5rem 0.75rem;
+  border-radius: var(--pill);
+  font-family: var(--display);
+  font-size: clamp(2.25rem, 11vw, 4rem);
+  font-weight: 800;
+  line-height: 1;
+  text-decoration: none;
+  transition: background-color 0.24s var(--ease);
+}
+
+/* В невысоком окне отступы меньше: главное действие должно быть видно сразу. */
+.page {
+  display: grid;
+  align-content: start;
+  gap: clamp(1.5rem, min(1rem + 2vw, 10svh - 3rem), 2.25rem);
+  width: 100%;
+  max-width: calc(var(--wide) + 2 * var(--pad));
+  margin-inline: auto;
+  padding: clamp(1.5rem, min(4vw, 14svh - 4rem), 4rem) var(--pad) clamp(3rem, 8vw, 6rem);
+}
+.page > *,
+.block > *,
+.aside > * {
+  min-width: 0;
+}
+.page > .button {
+  justify-self: start;
+}
+.narrow {
+  max-width: calc(44rem + 2 * var(--pad));
+}
+/* Раздел экрана — карточка; дополнительный раздел — на сиреневом. */
+.block,
+.aside {
+  display: grid;
+  gap: 1rem;
+  justify-items: start;
+  padding: clamp(1.25rem, 1rem + 1.4vw, 2rem);
+  border-radius: var(--r-m);
+  background: var(--paper);
+  box-shadow: var(--soft);
+}
+.aside {
+  background: color-mix(in srgb, var(--lilac-2) 62%, transparent);
+  box-shadow: none;
+}
+.block > *,
+.aside > .notice {
+  width: 100%;
+}
+.block > .button,
+.block > p {
+  width: auto;
+}
+.aside h2 {
+  font-size: 2rem;
+}
+.steps-list,
+.bullets {
+  display: grid;
+  gap: 0.875rem;
+  max-width: 40em;
+}
+.steps-list,
+.manual-body ol {
+  counter-reset: step;
+}
+.steps-list li,
+.manual-body li {
+  counter-increment: step;
+  position: relative;
+  padding-left: 3rem;
+}
+.steps-list li::before,
+.manual-body li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: -0.1875rem;
+  display: grid;
+  place-items: center;
+  width: 2.125rem;
+  height: 2.125rem;
+  border-radius: 50%;
+  background: var(--lilac-2);
+  font-weight: 700;
+  line-height: 1;
+  color: var(--violet-deep);
+}
+.bullets li {
+  position: relative;
+  padding-left: 2.25rem;
+}
+.bullets li::before {
+  content: "";
+  position: absolute;
+  left: 0.25rem;
+  top: 0.4em;
+  width: 0.875rem;
+  height: 0.875rem;
+  border-radius: 0.4375rem 0.4375rem 0.25rem 0.25rem;
+  background: var(--violet);
+}
+
+/* Список переходов: строка целиком — цель нажатия. */
+.block > .links {
+  width: calc(100% + 1.5rem);
+  margin-inline: -0.75rem;
+}
+.links > li > a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  min-height: 3rem;
+  padding-inline: 0.75rem;
+  border-radius: var(--r-s);
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 0.24s var(--ease);
+}
+.links .icon {
+  width: 1.25rem;
+  height: 1.25rem;
+  color: var(--violet);
+}
+@media (hover: hover) {
+  .links > li > a:hover {
+    background: var(--mist);
+  }
+}
+
+.faq {
+  display: grid;
+  gap: 0.625rem;
+  align-content: start;
+}
+.faq details {
+  border-radius: calc(var(--r-m) - 0.25rem);
+  background: var(--paper);
+  box-shadow: var(--soft);
+}
+.faq summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1rem 1rem 1rem 1.5rem;
+  border-radius: inherit;
+  font-size: 1.25rem;
+  font-weight: 650;
+  line-height: 1.3;
+}
+.faq summary > .icon {
+  width: 2.375rem;
+  height: 2.375rem;
+  padding: 0.5625rem;
+  border-radius: 50%;
+  background: var(--lilac-2);
+  stroke-width: 2.75;
+  color: var(--violet-deep);
+  transition:
+    rotate 0.32s var(--ease),
+    background-color 0.24s var(--ease);
+}
+@media (hover: hover) {
+  .faq summary:hover > .icon {
+    background: var(--light);
+  }
+}
+.faq details[open] > summary > .icon {
+  rotate: 45deg;
+}
+.faq p {
+  max-width: 38em;
+  padding: 0.125rem 1.5rem 1.5rem;
+}
+/* В карточке вопросы лежат на фоне страницы, а не белым на белом. */
+.block .faq details {
+  background: var(--mist);
+  box-shadow: none;
+}
+
+.legal > div {
+  padding: clamp(1.25rem, 0.8rem + 2vw, 2.5rem);
+  border-radius: var(--r-m);
+  background: var(--paper);
+  box-shadow: var(--soft);
+}
+.legal > div > :first-child {
+  margin-top: 0;
+}
+/* «конфиденциальности» помещается целиком и на экране 320 px. */
+.legal h1 {
+  font-size: min(12.4vw, clamp(3.25rem, 2rem + 6vw, 6rem));
+}
+.legal h2 {
+  margin: 2.25rem 0 0.75rem;
+  font-size: 1.875rem;
+}
+.legal p,
+.legal li {
+  max-width: 42em;
+  overflow-wrap: break-word;
+}
+.legal p {
+  margin-top: 0.875rem;
+}
+.legal ul {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0.875rem 0 0;
+  padding-left: 1.25rem;
+  list-style: disc;
+}
+
+.bottom {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr));
+  gap: 2rem;
+  padding: 2.5rem var(--edge) max(2.5rem, env(safe-area-inset-bottom));
+  background: var(--night);
+  color: var(--mist);
+  font-size: 1.0625rem;
+  --focus: var(--light);
+}
+/* На тёмных страницах подвал продолжает последний экран без шва. */
+.site:not([data-dark]) .bottom {
+  border-radius: var(--r-l) var(--r-l) 0 0;
+}
+.bottom p {
+  margin-top: 0.75rem;
+  max-width: 24em;
+}
+.bottom nav {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+}
+.bottom nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.5rem;
+  overflow-wrap: anywhere;
+}
+
+/* Вход: дом и форма. */
+.login {
+  display: grid;
+  flex: 1;
+  background: var(--night);
+}
+.login-art {
+  display: none;
+}
+.login-form {
+  display: grid;
+  align-content: center;
+  gap: 1.5rem;
+  width: 100%;
+  max-width: 34rem;
+  margin-inline: auto;
+  padding: clamp(1.5rem, min(5vw, 5svh), 3.5rem) var(--pad);
+  background: var(--mist);
+  --focus: var(--violet);
+}
+@media (width < 60rem) {
+  .login-form {
+    align-self: start;
+    width: calc(100% - 1rem);
+    margin-block: 0.5rem;
+    border-radius: var(--r-m);
+    align-content: start;
+    padding-inline: clamp(1.25rem, 4vw, 2.25rem);
+  }
+}
+@media (width >= 60rem) {
+  .login {
+    grid-template-columns: 1fr minmax(30rem, 42%);
+    min-height: calc(100dvh - 4.25rem);
+  }
+  /* Дом стоит у нижнего края окна, даже когда форма выше окна. */
+  .login-art {
+    display: grid;
+    position: sticky;
+    top: 4.25rem;
+    align-self: start;
+    align-items: end;
+    justify-items: center;
+    height: calc(100dvh - 4.25rem);
+    overflow: hidden;
+    padding: 2rem 2rem 0;
+  }
+  .login-art .house {
+    width: auto;
+    height: min(38rem, calc(100dvh - 8rem));
+    max-width: 100%;
+  }
+  .login-form {
+    width: auto;
+    max-width: none;
+    margin: 0 1rem 1rem 0;
+    border-radius: var(--r-l);
+    padding-inline: clamp(2rem, 4vw, 4.5rem);
+  }
+}
+
+.menu nav a:active {
+  background: rgb(255 255 255 / 0.14);
+}

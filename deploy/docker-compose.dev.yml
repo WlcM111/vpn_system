@@ -129,7 +129,7 @@ services:
     command: >
       sh -c '
       psql -h postgres -U "$$PGUSER" -d "$$PGDATABASE" -v ON_ERROR_STOP=1 -c "CREATE TABLE IF NOT EXISTS schema_migrations (filename TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now());" || exit 1;
-      for sd in platform billing-service tg-bot-gateway user-subscription-service vpn-orchestrator-service crypto-billing-service; do
+      for sd in platform billing-service tg-bot-gateway user-subscription-service vpn-orchestrator-service crypto-billing-service web-gateway; do
         if [ ! -d "/migrations/$$sd" ]; then continue; fi;
         for f in $$(find /migrations/$$sd -maxdepth 1 -type f -name "*.sql" | sort); do
           key="$$sd/$$(basename $$f)";
@@ -175,12 +175,11 @@ services:
       YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-http://localhost:8082/checkout/success}
       YOOKASSA_WEBHOOK_TOKEN: ${YOOKASSA_WEBHOOK_TOKEN:-dev-webhook-token}
       YOOKASSA_ENFORCE_IP_CHECK: ${YOOKASSA_ENFORCE_IP_CHECK:-false}
-      # «Способ 2» (YooKassa) временно выключен: новые счета не создаются,
-      # пользователь получает сообщение, что платежи этим способом пока
-      # недоступны. Вебхуки и возвраты по уже созданным платежам работают.
-      # Включить — YOOKASSA_CHECKOUT_ENABLED=true в .env и пересоздать
-      # billing-service и tg-bot-gateway.
-      YOOKASSA_CHECKOUT_ENABLED: ${YOOKASSA_CHECKOUT_ENABLED:-false}
+      # «Способ 2» (YooKassa) в боте. false останавливает только новые счета:
+      # пользователь видит, что способ пока недоступен, а вебхуки, сверка и
+      # возвраты по уже созданным платежам работают. После изменения в .env
+      # пересоздать billing-service и tg-bot-gateway.
+      YOOKASSA_CHECKOUT_ENABLED: ${YOOKASSA_CHECKOUT_ENABLED:-true}
       # Platega («Способ 1 - рекомендуемый»). Пустые ключи — способ 1 сообщает
       # о недоступности, YooKassa работает как раньше.
       PLATEGA_ENABLED: ${PLATEGA_ENABLED:-}
@@ -231,7 +230,7 @@ services:
       migrate:
         condition: service_completed_successfully
     environment:
-      TRIAL_DAYS: ${TRIAL_DAYS:-1}
+      TRIAL_DAYS: ${TRIAL_DAYS:-7}
       REFERRAL_USERS_PER_MONTH: ${REFERRAL_USERS_PER_MONTH:-1}
       REFERRAL_DAYS_PER_MONTH: ${REFERRAL_DAYS_PER_MONTH:-30}
       EXPIRY_SWEEP_INTERVAL: ${EXPIRY_SWEEP_INTERVAL:-5m}
@@ -417,6 +416,10 @@ services:
       TG_HTTPS_PROXY: ${TG_HTTPS_PROXY:-}
       NO_PROXY: kafka,postgres,redis,localhost,127.0.0.1,billing-service,user-subscription-service,vpn-orchestrator-service,crypto-billing-service
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      # Сайт: кнопка «Подключить», вход и привязка через бота. Секрет тот же,
+      # что у web-gateway; без них бот работает как раньше, без сайта.
+      WEB_PUBLIC_URL: ${WEB_PUBLIC_URL:-}
+      HOUSE_WEB_SECRET: ${HOUSE_WEB_SECRET:-}
       TG_ALLOW_MOCK_BACKEND: ${TG_ALLOW_MOCK_BACKEND:-false}
       REFERRAL_USERS_PER_MONTH: ${REFERRAL_USERS_PER_MONTH:-1}
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
@@ -436,7 +439,7 @@ services:
       PLATEGA_MERCHANT_ID: ${PLATEGA_MERCHANT_ID:-}
       # «Способ 2» (YooKassa): тот же рубильник, что у billing-service, —
       # при false бот сразу отвечает, что платежи этим способом пока недоступны.
-      YOOKASSA_CHECKOUT_ENABLED: ${YOOKASSA_CHECKOUT_ENABLED:-false}
+      YOOKASSA_CHECKOUT_ENABLED: ${YOOKASSA_CHECKOUT_ENABLED:-true}
       PLAN_MONTHLY_PRICE_RUB: ${PLAN_MONTHLY_PRICE_RUB:-89.00}
       PLAN_QUARTERLY_PRICE_RUB: ${PLAN_QUARTERLY_PRICE_RUB:-249.00}
       PLAN_SEMIANNUAL_PRICE_RUB: ${PLAN_SEMIANNUAL_PRICE_RUB:-439.00}
@@ -450,6 +453,62 @@ services:
       - "127.0.0.1:8085:8085"
       - "127.0.0.1:19085:9090"
       - "127.0.0.1:8087:8087"
+
+  # Сайт https://house.race-src.com: страницы и API. Наружу его отдаёт nginx
+  # хоста (deploy/nginx/house-web.conf.template), порт слушает только localhost.
+  web-gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web-gateway
+    container_name: vpn-platform-web-gateway
+    logging: *default-logging
+    restart: unless-stopped
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      KAFKA_BROKERS: kafka:9092
+      WEB_HTTP_ADDR: :8080
+      METRICS_ADDR: :9090
+      WEB_PUBLIC_URL: ${WEB_PUBLIC_URL:-}
+      WEB_BOT_USERNAME: ${WEB_BOT_USERNAME:-vpn_house_bot}
+      WEB_TRIAL_NETWORK_LIMIT: ${WEB_TRIAL_NETWORK_LIMIT:-30}
+      HOUSE_WEB_SECRET: ${HOUSE_WEB_SECRET:-}
+      MAIL_API_BASE: ${MAIL_API_BASE:-}
+      MAIL_API_KEY: ${MAIL_API_KEY:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      MAIL_FROM_NAME: ${MAIL_FROM_NAME:-House VPN}
+      SUBSCRIPTION_PUBLIC_BASE_URL: ${SUBSCRIPTION_PUBLIC_BASE_URL:-http://localhost:8084/sub/}
+      SUPPORT_EMAIL: ${SUPPORT_EMAIL:-}
+      SUPPORT_TELEGRAM: ${SUPPORT_TELEGRAM:-}
+      TRIAL_DAYS: ${TRIAL_DAYS:-7}
+      REFERRAL_USERS_PER_MONTH: ${REFERRAL_USERS_PER_MONTH:-1}
+      PLAN_MONTHLY_PRICE_RUB: ${PLAN_MONTHLY_PRICE_RUB:-89.00}
+      PLAN_QUARTERLY_PRICE_RUB: ${PLAN_QUARTERLY_PRICE_RUB:-249.00}
+      PLAN_SEMIANNUAL_PRICE_RUB: ${PLAN_SEMIANNUAL_PRICE_RUB:-439.00}
+      PLAN_ANNUAL_PRICE_RUB: ${PLAN_ANNUAL_PRICE_RUB:-799.00}
+      APP_LINK_V2RAYTUN: ${APP_LINK_V2RAYTUN:-}
+      APP_LINK_HAPP: ${APP_LINK_HAPP:-}
+      APP_LINK_STREISAND: ${APP_LINK_STREISAND:-}
+      APP_LINK_INCY: ${APP_LINK_INCY:-}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "127.0.0.1:8088:8080"
+      - "127.0.0.1:19088:9090"
 
   prometheus:
     image: prom/prometheus:v2.55.1

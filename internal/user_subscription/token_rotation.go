@@ -51,6 +51,7 @@ func (r *Repository) RotateSubscriptionTokenTx(ctx context.Context, tx pgx.Tx, t
 		SET token = $2,
 		    revoked_at = NULL,
 		    rotate_reason = $3,
+		    rotated_at = now(),
 		    last_issued_at = now(),
 		    updated_at = now(),
 		    expires_at = $4
@@ -95,6 +96,11 @@ func (s *Service) HandleRotateToken(ctx context.Context, cmd *kafkacontracts.Rot
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Строки подписки у пользователя может ещё не быть: тогда это обычный
+	// отказ «нет активной подписки», а не ошибка обработки.
+	if cmd.TelegramID, err = s.repo.ensureUserAndStateTx(ctx, tx, cmd.TelegramID, s.defaultCountry); err != nil {
+		return err
+	}
 
 	reason := cmd.Reason
 	if reason == "" {
@@ -135,6 +141,9 @@ func (s *Service) HandleRotateToken(ctx context.Context, cmd *kafkacontracts.Rot
 		TelegramID: cmd.TelegramID,
 		ParseMode:  "Markdown",
 		Message:    msg,
+		Buttons: []kafkacontracts.TgInlineButton{
+			{Text: "📲 Подключиться заново", Action: kafkacontracts.TgActionConnect},
+		},
 	}); nErr != nil {
 		return nErr
 	}

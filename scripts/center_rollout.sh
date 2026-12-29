@@ -12,10 +12,12 @@
 #      выдаётся на пробном периоде.
 #   2. Если на сервере есть каталог копий базы, а PG_BACKUP_DIR в .env не
 #      задан, — прописывает его: по нему работает алерт BackupMissing.
-#   3. Собирает образы сервисов. Всё это время работает прежняя версия.
+#   3. Собирает образы сервисов и проверяет настройки сайта. Всё это время
+#      работает прежняя версия.
 #   4. Сохраняет копию базы без служебных журналов — перед миграциями.
 #   5. docker compose up: применяет новые миграции и пересоздаёт только
-#      контейнеры, у которых изменились образ или настройки.
+#      контейнеры, у которых изменились образ или настройки. Prometheus
+#      перезапускается, если изменился список сервисов, которые он опрашивает.
 #   6. Проверяет результат: контейнеры, версия Go, миграции, правила алертов,
 #      связь с узлами, подписка настоящих пользователей. Состав серверов и
 #      TRIAL_SERVER обязаны остаться прежними.
@@ -24,8 +26,12 @@
 # Чего НЕ делает: не включает и не выключает серверы, не меняет TRIAL_SERVER,
 # ключи, тарифы и настройки протоколов.
 #
-# Бот и ссылки подписки не отвечают минуту-две, пока пересоздаются контейнеры;
-# VPN у людей при этом работает: узлы от Центра не зависят.
+# Сайт (web-gateway) обновляется вместе с ботом: у них общие команды и ключ.
+# До первого обновления с сайтом запустите scripts/setup_web_env.sh (настройки)
+# и scripts/setup_web_nginx.sh (домен и сертификат).
+#
+# Бот, сайт и ссылки подписки не отвечают минуту-две, пока пересоздаются
+# контейнеры; VPN у людей при этом работает: узлы от Центра не зависят.
 
 set +x
 set -Eeuo pipefail
@@ -42,7 +48,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 COMPOSE_YML="$REPO_ROOT/deploy/docker-compose.dev.yml"
 ENV_FILE="$REPO_ROOT/.env"
 NEED_GO="go1.26.12"
-SERVICES=(billing-service user-subscription-service vpn-orchestrator-service crypto-billing-service tg-bot-gateway)
+SERVICES=(billing-service user-subscription-service vpn-orchestrator-service crypto-billing-service tg-bot-gateway web-gateway)
 INFRA=(postgres redis kafka prometheus alertmanager grafana)
 PG_CONTAINER="vpn-platform-postgres"
 ORCH_CONTAINER="vpn-platform-vpn-orchestrator-service"
@@ -170,19 +176,34 @@ ROLLBACK_HINT="Вернуть прежние сервисы: bash $SCRIPT_DIR/$S
 
 if [ "$PREVIOUS" = 1 ]; then
 	step "Возврат сервисов, работавших до обновления"
+	back=()
+	stop=()
 	for s in "${SERVICES[@]}"; do
 		image="$(image_of "vpn-platform-$s")"
-		docker image inspect "${image:-нет}:previous" >/dev/null 2>&1 || die "нет образа ${image:-$s}:previous — возвращать нечего"
+		if docker image inspect "${image:-нет}:previous" >/dev/null 2>&1; then
+			back+=("$s")
+		elif [ "$s" = web-gateway ]; then
+			# До обновления сайта не было: прежний бот его команд не знает.
+			stop+=("$s")
+		else
+			die "нет образа ${image:-$s}:previous — возвращать нечего"
+		fi
 	done
-	for s in "${SERVICES[@]}"; do
+	for s in "${stop[@]}"; do
+		if docker inspect "vpn-platform-$s" >/dev/null 2>&1; then
+			docker stop "vpn-platform-$s" >/dev/null
+			say "  сайт остановлен: до обновления его не было. Посетители видят страницу «House VPN обновляется»"
+		fi
+	done
+	for s in "${back[@]}"; do
 		image="$(image_of "vpn-platform-$s")"
 		docker tag "$image:previous" "$image:latest"
 	done
 	# Миграции только добавляют столбцы и таблицы: прежние сервисы с ними
 	# работают, откатывать базу не нужно.
-	compose up -d --no-deps --no-build "${SERVICES[@]}"
+	compose up -d --no-deps --no-build "${back[@]}"
 	ROLLBACK_HINT=""
-	wait_up "${SERVICES[@]}"
+	wait_up "${back[@]}"
 	say ""
 	say "Готово: работают сервисы, собранные до последнего обновления."
 	exit 0
@@ -193,6 +214,11 @@ step "1/7 Проверка окружения"
 # ---------------------------------------------------------------------------
 say "  код: $(git -C "$REPO_ROOT" log --oneline -1 2>/dev/null || echo 'нет git')"
 compose config -q || die "Docker Compose не разобрал $COMPOSE_YML с $ENV_FILE"
+compose config --format json | python3 -I -c '
+import json, sys
+env = json.load(sys.stdin)["services"]["web-gateway"]["environment"]
+sys.exit(not all(env.get(k) for k in ("WEB_PUBLIC_URL", "HOUSE_WEB_SECRET", "MAIL_API_KEY", "MAIL_FROM")))' ||
+	die "в $ENV_FILE нет настроек сайта. Сначала: bash $SCRIPT_DIR/setup_web_env.sh"
 [ "$(docker inspect -f '{{.State.Running}}' "$PG_CONTAINER" 2>/dev/null || true)" = true ] ||
 	die "контейнер $PG_CONTAINER не запущен"
 free_gb="$(df -PBG "$REPO_ROOT" | awk 'NR == 2 { sub(/G$/, "", $4); print $4 }')"
@@ -260,6 +286,11 @@ for s in "${SERVICES[@]}"; do
 	v="$(docker run --rm --network none --entrypoint sh "$image:latest" -c "$(go_version_cmd "$s")" </dev/null 2>/dev/null || true)"
 	go_at_least "$v" || die "$s собрался на ${v:-неизвестной версии Go}, нужна $NEED_GO или новее. Работает прежняя версия, ничего не изменено."
 done
+# Настройки сайта проверяет сам сервис: с неполными он не запустится, и об этом
+# лучше узнать до миграций и пересоздания контейнеров.
+compose run --rm --no-deps -T web-gateway -check-config ||
+	die "настройки сайта не подходят (см. выше). Работает прежняя версия, ничего не изменено."
+say "  ✓ настройки сайта подходят"
 # Для --previous запоминается весь набор, работавший до обновления. Если сборка
 # ничего не изменила, прошлый набор остаётся: иначе повторный запуск затёр бы его
 # текущей версией. Сервис, у которого ничего не изменилось, остаётся на своём
@@ -302,6 +333,13 @@ step "5/7 Обновление"
 # Настройки из репозитория контейнеры читают не от root.
 chmod -R a+rX -- "$REPO_ROOT/deploy/kafka" "$REPO_ROOT/deploy/prometheus" "$REPO_ROOT/deploy/grafana" "$REPO_ROOT/deploy/routing"
 compose up -d --timeout 60 || die "docker compose up завершился с ошибкой (см. выше). $ROLLBACK_HINT"
+# Файл настроек подключён к Prometheus сам по себе, без каталога: git pull кладёт
+# на его место новый, а работающий контейнер видит прежний до перезапуска.
+if ! docker exec vpn-platform-prometheus cat /etc/prometheus/prometheus.yml </dev/null 2>/dev/null |
+	cmp -s - "$REPO_ROOT/deploy/prometheus/prometheus.yml"; then
+	docker restart vpn-platform-prometheus >/dev/null || die "Prometheus не перезапустился. Журнал: docker logs --tail 40 vpn-platform-prometheus"
+	say "  Prometheus перезапущен: изменился список сервисов, которые он опрашивает"
+fi
 wait_up "${INFRA[@]}" "${SERVICES[@]}"
 
 # ---------------------------------------------------------------------------
@@ -323,7 +361,7 @@ say "  ✓ журналы всех контейнеров с ротацией"
 
 applied="$(printf 'SELECT filename FROM schema_migrations;\n' | psql_c)" || die "не удалось прочитать список миграций"
 missing=""
-for d in platform billing-service tg-bot-gateway user-subscription-service vpn-orchestrator-service crypto-billing-service; do
+for d in platform billing-service tg-bot-gateway user-subscription-service vpn-orchestrator-service crypto-billing-service web-gateway; do
 	for f in "$REPO_ROOT/migrations/$d"/*.sql; do
 		[ -e "$f" ] || continue
 		grep -qxF "$d/$(basename -- "$f")" <<<"$applied" || missing="$missing $d/$(basename -- "$f")"
@@ -349,6 +387,13 @@ case "$rules" in
 *'"SubscriptionsNotClosed"'*) say "  ✓ Prometheus загрузил правила алертов" ;;
 *) die "Prometheus не загрузил правила алертов. Журнал: docker logs --tail 40 vpn-platform-prometheus" ;;
 esac
+targets="$(curl -s --noproxy '*' -m 5 "$PROM_URL/api/v1/targets?state=active" || true)"
+unwatched=""
+for s in "${SERVICES[@]}"; do
+	case "$targets" in *"vpn-platform-$s:9090"*) ;; *) unwatched="$unwatched $s" ;; esac
+done
+[ -z "$unwatched" ] || die "Prometheus не опрашивает:$unwatched. Журнал: docker logs --tail 40 vpn-platform-prometheus"
+say "  ✓ Prometheus опрашивает все сервисы и сайт"
 
 silent=""
 for _ in $(seq 1 60); do

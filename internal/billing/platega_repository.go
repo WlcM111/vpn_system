@@ -42,11 +42,12 @@ type plategaOrder struct {
 	CheckAttempts   int
 	Metadata        map[string]string
 	CreatedAt       time.Time
+	Channel         string
 }
 
 const plategaOrderColumns = `order_id, telegram_id, checkout_type, plan_code, duration_days,
 	payment_id, status, provider_status, provider_payload, amount_value::text, currency,
-	description, confirmation_url, expires_at, paid_at, check_attempts, metadata, created_at`
+	description, confirmation_url, expires_at, paid_at, check_attempts, metadata, created_at, channel`
 
 func scanPlategaOrder(row pgx.Row) (*plategaOrder, error) {
 	var (
@@ -58,7 +59,7 @@ func scanPlategaOrder(row pgx.Row) (*plategaOrder, error) {
 	if err := row.Scan(
 		&o.OrderID, &o.TelegramID, &o.CheckoutType, &o.PlanCode, &o.DurationDays,
 		&o.PaymentID, &status, &provider, &o.ProviderPayload, &o.AmountValue, &o.Currency,
-		&o.Description, &o.ConfirmationURL, &o.ExpiresAt, &o.PaidAt, &o.CheckAttempts, &meta, &o.CreatedAt,
+		&o.Description, &o.ConfirmationURL, &o.ExpiresAt, &o.PaidAt, &o.CheckAttempts, &meta, &o.CreatedAt, &o.Channel,
 	); err != nil {
 		return nil, err
 	}
@@ -166,11 +167,13 @@ func (r *Repository) ReservePlategaCheckout(ctx context.Context, rec *PaymentRec
 		         AND confirmation_url <> ''
 		         AND plan_code = $3
 		         AND amount_value = $4::numeric
-		         AND expires_at > now() + $5::interval)
+		         AND expires_at > now() + $5::interval
+		         -- Счёт из бота возвращает в бота, счёт с сайта — на сайт.
+		         AND channel = $6)
 		  )
 		ORDER BY (status IN ('local_creating', 'provider_creating')) DESC, created_at DESC
 		LIMIT 1
-	`, rec.TelegramID, rec.CheckoutType, rec.PlanCode, rec.AmountValue, pgInterval(reuseMinRemaining)))
+	`, rec.TelegramID, rec.CheckoutType, rec.PlanCode, rec.AmountValue, pgInterval(reuseMinRemaining), rec.Channel))
 	switch {
 	case err == nil:
 		if err := tx.Commit(ctx); err != nil {
@@ -193,15 +196,15 @@ func (r *Repository) ReservePlategaCheckout(ctx context.Context, rec *PaymentRec
 			order_id, command_id, telegram_id, checkout_type, plan_code, duration_days,
 			payment_id, status, amount_value, currency, description,
 			confirmation_url, idempotence_key, save_payment_method, metadata,
-			provider, provider_payload
+			provider, provider_payload, channel
 		) VALUES (
 			$1, $2, $3, $4, $5, $6,
 			'', 'local_creating', $7::numeric, $8, $9,
 			'', $10, false, $11::jsonb,
-			'platega', $1
+			'platega', $1, $12
 		)
 	`, rec.OrderID, rec.CommandID, rec.TelegramID, rec.CheckoutType, rec.PlanCode, rec.DurationDays,
-		rec.AmountValue, rec.Currency, rec.Description, rec.IdempotenceKey, string(meta)); err != nil {
+		rec.AmountValue, rec.Currency, rec.Description, rec.IdempotenceKey, string(meta), rec.Channel); err != nil {
 		return nil, fmt.Errorf("insert platega order: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -306,6 +309,7 @@ type staleOrder struct {
 	OrderID         string
 	TelegramID      int64
 	ConfirmationURL string
+	Channel         string
 }
 
 // SweepStalePlategaCreatingTx переводит заказы, зависшие в статусе from
@@ -328,7 +332,7 @@ func (r *Repository) SweepStalePlategaCreatingTx(ctx context.Context, tx pgx.Tx,
 		SET status = $3, last_error = $4, updated_at = now()
 		FROM stale
 		WHERE p.order_id = stale.order_id
-		RETURNING p.order_id, p.telegram_id, p.confirmation_url
+		RETURNING p.order_id, p.telegram_id, p.confirmation_url, p.channel
 	`, string(from), pgInterval(olderThan), string(to), reason)
 	if err != nil {
 		return nil, fmt.Errorf("sweep stale platega %s: %w", from, err)
@@ -337,7 +341,7 @@ func (r *Repository) SweepStalePlategaCreatingTx(ctx context.Context, tx pgx.Tx,
 	var out []staleOrder
 	for rows.Next() {
 		var s staleOrder
-		if err := rows.Scan(&s.OrderID, &s.TelegramID, &s.ConfirmationURL); err != nil {
+		if err := rows.Scan(&s.OrderID, &s.TelegramID, &s.ConfirmationURL, &s.Channel); err != nil {
 			return nil, err
 		}
 		out = append(out, s)
@@ -443,17 +447,17 @@ func (r *Repository) InsertPlategaDuplicateTx(ctx context.Context, tx pgx.Tx, or
 			order_id, command_id, telegram_id, checkout_type, plan_code, duration_days,
 			payment_id, status, amount_value, currency, description,
 			confirmation_url, idempotence_key, save_payment_method, metadata,
-			provider, provider_payload, next_check_at
+			provider, provider_payload, next_check_at, channel
 		) VALUES (
 			$1, '', $2, $3, $4, $5,
 			$6, 'pending', $7::numeric, $8, $9,
 			'', $10, false, $11::jsonb,
-			'platega', $12, now()
+			'platega', $12, now(), $13
 		)
 		ON CONFLICT (order_id) DO NOTHING
 	`, orderID, orig.TelegramID, orig.CheckoutType, orig.PlanCode, orig.DurationDays,
 		paymentID, orig.AmountValue, orig.Currency, orig.Description,
-		"platega-dup:"+paymentID, string(metaRaw), payload)
+		"platega-dup:"+paymentID, string(metaRaw), payload, orig.Channel)
 	if err != nil {
 		return "", fmt.Errorf("insert platega duplicate: %w", err)
 	}

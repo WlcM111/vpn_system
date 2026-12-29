@@ -705,9 +705,17 @@ func (s *Service) ApplyNodeTraffic(ctx context.Context, tx pgx.Tx, event *kafkac
 	// через GREATEST вместо того, чтобы сложиться. Сумма монотонных счётчиков
 	// монотонна, поэтому GREATEST в апсерте продолжает защищать от повторов.
 	for telegramID, tr := range perUser {
-		if err := s.repo.UpsertUserNodeTrafficTx(ctx, tx, telegramID, nodeID, tr[0], tr[1]); err != nil {
+		if err := s.repo.UpsertUserNodeTrafficTx(ctx, tx, telegramID, nodeID, UserNodeTraffic{
+			Uplink:        tr[0],
+			Downlink:      tr[1],
+			ReportedAt:    event.CreatedAt,
+			LastConnectAt: agg.LastConnect[telegramID],
+		}); err != nil {
 			return err
 		}
+	}
+	if err := s.repo.SaveNodeTelemetryTx(ctx, tx, nodeID, event); err != nil {
+		return err
 	}
 
 	if err := s.applyCDNQuota(ctx, tx, nodeID, event.ServerKey, cdnPerUser, event.CreatedAt); err != nil {

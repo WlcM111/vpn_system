@@ -43,7 +43,7 @@ jobs:
           chmod +x scripts/check_sql.sh
           ./scripts/check_sql.sh
   scripts:
-    name: Скрипт настройки Platega
+    name: Скрипты настройки
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,6 +51,33 @@ jobs:
       # настоящим парсером Compose выполняются, а не пропускаются.
       - name: Тесты scripts/setup_platega_env.sh
         run: bash scripts/tests/setup_platega_env_test.sh
+      - name: Тесты scripts/setup_web_env.sh
+        run: bash scripts/tests/setup_web_env_test.sh
+      - name: Тесты scripts/check_web.sh
+        run: bash scripts/tests/check_web_test.sh
+      - name: Тесты scripts/setup_web_nginx.sh
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nginx-light
+          sudo bash scripts/tests/setup_web_nginx_test.sh
+
+  web:
+    name: Сайт
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      # Типы, линтер, тесты и сборка. Проверки в браузерах требуют поднятого
+      # стенда (make e2e-up, make e2e-web) и запускаются перед выпуском.
+      - run: npm run check
 
   lint:
     name: Lint
@@ -108,7 +135,7 @@ jobs:
       - name: Build all services
         run: |
           for svc in billing-service crypto-billing-service tg-bot-gateway \
-                     user-subscription-service vpn-orchestrator-service; do
+                     user-subscription-service vpn-orchestrator-service web-gateway; do
             echo "::group::$svc"
             go build -trimpath -o /dev/null ./cmd/$svc
             echo "::endgroup::"

@@ -78,7 +78,17 @@ func TestE2EPaymentGrantsAccess(t *testing.T) {
 	paymentID := waitForPayment(t, pool, telegramID)
 	t.Logf("платёж создан: %s", paymentID)
 
-	// Шаг 4. Имитируем вебхук об успешной оплате.
+	// Шаг 4. Уведомление об оплате, которой у провайдера нет, подписку не даёт.
+	sendWebhook(t, paymentID)
+	time.Sleep(3 * time.Second)
+	var status string
+	_ = pool.QueryRow(ctx, `SELECT status FROM payments WHERE payment_id = $1`, paymentID).Scan(&status)
+	if status != "pending" {
+		t.Fatalf("статус до подтверждения провайдером: %s", status)
+	}
+
+	// Провайдер подтвердил оплату — то же уведомление включает доступ.
+	setStubStatus(t, "yookassa", paymentID, "succeeded")
 	sendWebhook(t, paymentID)
 
 	// Шаг 5. Подписка должна активироваться (billing → Kafka → user-subscription).

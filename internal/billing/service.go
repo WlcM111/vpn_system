@@ -179,33 +179,43 @@ func NewService(repo *Repository, producer *commonkafka.Producer) *Service {
 			kafkacontracts.PlanCodeMonthly: {
 				Code:         kafkacontracts.PlanCodeMonthly,
 				Title:        "Подписка на сервис защищённого соединения (30 дней)",
-				AmountValue:  monthlyPrice,
+				AmountValue:  fixedAmount(monthlyPrice),
 				Currency:     "RUB",
 				DurationDays: 30,
 			},
 			kafkacontracts.PlanCodeQuarterly: {
 				Code:         kafkacontracts.PlanCodeQuarterly,
 				Title:        "Подписка на сервис защищённого соединения (90 дней)",
-				AmountValue:  quarterlyPrice,
+				AmountValue:  fixedAmount(quarterlyPrice),
 				Currency:     "RUB",
 				DurationDays: 90,
 			},
 			kafkacontracts.PlanCodeSemiannual: {
 				Code:         kafkacontracts.PlanCodeSemiannual,
 				Title:        "Подписка на сервис защищённого соединения (180 дней)",
-				AmountValue:  semiannualPrice,
+				AmountValue:  fixedAmount(semiannualPrice),
 				Currency:     "RUB",
 				DurationDays: 180,
 			},
 			kafkacontracts.PlanCodeAnnual: {
 				Code:         kafkacontracts.PlanCodeAnnual,
 				Title:        "Подписка на сервис защищённого соединения (360 дней)",
-				AmountValue:  annualPrice,
+				AmountValue:  fixedAmount(annualPrice),
 				Currency:     "RUB",
 				DurationDays: 360,
 			},
 		},
 	}
+}
+
+// fixedAmount приводит цену к виду «89.00»: YooKassa требует дробное значение,
+// а в PLAN_*_PRICE_RUB обычно указаны целые рубли.
+func fixedAmount(price string) string {
+	minor, err := platega.ParseDecimalMinor(price)
+	if err != nil {
+		return price // о неверной цене уже сообщено выше
+	}
+	return platega.FormatMinor(minor)
 }
 
 func (s *Service) HandleCreateSubscriptionCheckout(
@@ -226,13 +236,22 @@ func (s *Service) HandleCreateSubscriptionCheckout(
 		commandID = uuid.NewString()
 	}
 
+	channel, ok := normalizeChannel(cmd.Channel)
+	if !ok {
+		slog.Error("billing: unsupported checkout channel", "telegram_id", cmd.TelegramID, "channel", truncateText(string(cmd.Channel), 32))
+		return fmt.Errorf("%w: unsupported checkout channel", commonkafka.ErrSkip)
+	}
+
 	// Способ оплаты выбирает пользователь; провайдер не подменяется молча.
 	provider, ok := normalizeProvider(cmd.PaymentProvider)
+	if channel == channelWeb && provider != kafkacontracts.BillingPaymentProviderPlatega {
+		return s.rejectWebProvider(ctx, cmd, commandID)
+	}
 	if !ok {
 		return s.rejectUnknownProvider(ctx, cmd)
 	}
 	if provider == kafkacontracts.BillingPaymentProviderPlatega {
-		return s.handleCreatePlategaCheckout(ctx, cmd, plan, commandID)
+		return s.handleCreatePlategaCheckout(ctx, cmd, plan, commandID, channel)
 	}
 	return s.handleCreateYooKassaCheckout(ctx, cmd, plan, commandID)
 }
@@ -341,16 +360,7 @@ func (s *Service) handleCreateYooKassaCheckout(
 	if resp.Status == "succeeded" || resp.Paid {
 		record.PaymentID = resp.ID
 		record.Status = resp.Status
-		return s.handlePaymentSucceeded(ctx, record, &yooKassaWebhookNotification{
-			Type:  "notification",
-			Event: "payment.succeeded",
-			Object: yooKassaWebhookObject{
-				ID:            resp.ID,
-				Status:        resp.Status,
-				Paid:          resp.Paid,
-				PaymentMethod: resp.PaymentMethod,
-			},
-		})
+		return s.syncYooKassaPayment(ctx, record)
 	}
 
 	return s.publishNotification(ctx, &kafkacontracts.TgNotification{
@@ -586,10 +596,10 @@ func (s *Service) ProcessWebhook(ctx context.Context, n *yooKassaWebhookNotifica
 	}
 
 	// Обработку выносим в отдельный метод: если она упадёт транзиентно (таймаут
-	// assertYooKassaPaymentPaid, блип БД), удаляем отпечаток, иначе повторный вебхук
+	// запроса к YooKassa, блип БД), удаляем отпечаток, иначе повторный вебхук
 	// YooKassa придёт с тем же fingerprint, попадёт в ErrDuplicateWebhook и событие
 	// будет потеряно навсегда (деньги списаны, подписка не активирована).
-	if err := s.processWebhookPayload(ctx, n, raw); err != nil {
+	if err := s.processWebhookPayload(ctx, n); err != nil {
 		if delErr := s.repo.DeleteWebhookFingerprint(ctx, n.Object.ID, n.Event, fingerprint); delErr != nil {
 			slog.Error("failed to delete webhook fingerprint after processing error",
 				"payment_id", n.Object.ID, "event", n.Event, "delete_err", delErr, "orig_err", err)
@@ -599,116 +609,49 @@ func (s *Service) ProcessWebhook(ctx context.Context, n *yooKassaWebhookNotifica
 	return nil
 }
 
-// processWebhookPayload выполняет фактическую обработку вебхука. Вызывается из
+// processWebhookPayload находит заказ и сверяет его с YooKassa. Содержимое
+// уведомления, кроме ID платежа, на заказ не влияет. Вызывается из
 // ProcessWebhook уже после дедупликации; при ошибке вызывающий удаляет отпечаток,
 // чтобы повторная доставка вебхука была обработана заново.
-func (s *Service) processWebhookPayload(ctx context.Context, n *yooKassaWebhookNotification, raw json.RawMessage) error {
-	record, err := s.repo.GetPaymentByPaymentID(ctx, n.Object.ID)
-	if err != nil {
-		return err
-	}
-
-	if err := s.repo.UpdatePaymentWebhookState(
-		ctx,
-		n.Object.ID,
-		n.Object.Status,
-		n.Object.PaymentMethod.ID,
-		n.Object.CancellationDetails.Reason,
-		raw,
-	); err != nil {
-		return err
-	}
-
+func (s *Service) processWebhookPayload(ctx context.Context, n *yooKassaWebhookNotification) error {
 	switch n.Event {
-	case "payment.succeeded":
-		return s.handlePaymentSucceeded(ctx, record, n)
-
-	case "payment.canceled":
-		return s.handlePaymentCanceled(ctx, record, n)
-
+	case "payment.succeeded", "payment.canceled", "payment.waiting_for_capture":
 	default:
 		log.Printf("[billing] webhook ignored event=%s payment_id=%s", n.Event, n.Object.ID)
 		return nil
 	}
+	record, err := s.repo.GetPaymentByPaymentID(ctx, n.Object.ID)
+	if err != nil {
+		return err
+	}
+	return s.syncYooKassaPayment(ctx, record)
 }
 
-func (s *Service) handlePaymentSucceeded(
-	ctx context.Context,
-	record *PaymentRecord,
-	n *yooKassaWebhookNotification,
-) error {
-	if record == nil || n == nil {
-		return fmt.Errorf("nil payment success data")
-	}
-	commonmetrics.BillingPaymentsTotal.WithLabelValues("succeeded").Inc()
-
+// handlePaymentSucceeded применяет оплату, подтверждённую YooKassa (p — ответ
+// GET /payments/{id}, уже сверенный с заказом).
+func (s *Service) handlePaymentSucceeded(ctx context.Context, record *PaymentRecord, p *yooKassaPaymentResponse, raw json.RawMessage) error {
 	switch record.CheckoutType {
 	case string(kafkacontracts.BillingCheckoutTypeSubscription):
-		return s.handleSubscriptionPaymentSucceeded(ctx, record, n)
+		return s.handleSubscriptionPaymentSucceeded(ctx, record, p, raw)
 
 	case string(kafkacontracts.BillingCheckoutTypeBindCard):
-		return s.handleBindCardPaymentSucceeded(ctx, record, n)
+		return s.handleBindCardPaymentSucceeded(ctx, record, p, raw)
 
 	default:
 		return fmt.Errorf("unknown checkout type: %s", record.CheckoutType)
 	}
 }
 
-// assertYooKassaPaymentPaid запрашивает платёж у YooKassa и проверяет, что он реально
-// оплачен. Возвращает ошибку, если статус не succeeded/paid — тогда обработка вебхука
-// прерывается, и поддельная активация невозможна.
-func (s *Service) assertYooKassaPaymentPaid(ctx context.Context, paymentID string) error {
-	if strings.TrimSpace(paymentID) == "" {
-		return fmt.Errorf("empty payment id for verification")
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.YooKassaAPIBase+"/payments/"+paymentID, nil)
-	if err != nil {
-		return err
-	}
-	req.SetBasicAuth(s.cfg.ShopID, s.cfg.SecretKey)
-
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("verify yookassa payment http: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("verify yookassa payment status http=%d body=%s", resp.StatusCode, string(raw))
-	}
-
-	var parsed yooKassaPaymentResponse
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return fmt.Errorf("decode verify payment: %w", err)
-	}
-	if parsed.Status != "succeeded" && !parsed.Paid {
-		return fmt.Errorf("payment %s not actually paid: status=%s paid=%v", paymentID, parsed.Status, parsed.Paid)
-	}
-	return nil
-}
-
-func (s *Service) handleSubscriptionPaymentSucceeded(ctx context.Context, record *PaymentRecord, n *yooKassaWebhookNotification) error {
-	// Authoritative-проверка: перепрашиваем статус платежа напрямую у YooKassa по нашему
-	// secret key. Это защита от поддельного вебхука при утечке webhook-токена — YooKassa
-	// тело вебхука не подписывает, поэтому доверять полю status из вебхука нельзя.
-	if err := s.assertYooKassaPaymentPaid(ctx, record.PaymentID); err != nil {
-		return err
-	}
-
+func (s *Service) handleSubscriptionPaymentSucceeded(ctx context.Context, record *PaymentRecord, p *yooKassaPaymentResponse, raw json.RawMessage) error {
 	paidAt := time.Now().UTC()
 	chargeSource := billingChargeSourceFromMetadata(record.Metadata)
 	attemptNo := intFromMetadata(record.Metadata, "attempt_no")
-	paymentMethodID := firstNotEmpty(n.Object.PaymentMethod.ID, record.PaymentMethodID)
+	paymentMethodID := firstNotEmpty(p.PaymentMethod.ID, record.PaymentMethodID)
 	// Автопродление включаем ТОЛЬКО если метод реально сохранён (saved=true).
 	// YooKassa всегда присылает payment_method.id, но при save_payment_method=false
 	// метод не сохранён и повторное списание по нему невозможно — иначе получим
 	// recurring-профиль, который гарантированно упадёт при следующем списании.
-	autoRenewEnabled := paymentMethodID != "" && n.Object.PaymentMethod.Saved
+	autoRenewEnabled := paymentMethodID != "" && p.PaymentMethod.Saved
 	fallbackNextChargeAt := paidAt.Add(time.Duration(record.DurationDays) * 24 * time.Hour)
 
 	tx, err := s.repo.BeginTx(ctx)
@@ -717,12 +660,21 @@ func (s *Service) handleSubscriptionPaymentSucceeded(ctx context.Context, record
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	first, err := s.repo.ClaimYooKassaPaidTx(ctx, tx, record.PaymentID, paymentMethodID, raw)
+	if err != nil {
+		return err
+	}
+	if !first {
+		slog.Info("yookassa: payment already applied", "order_id", record.OrderID, "payment_id", record.PaymentID)
+		return nil
+	}
+
 	if autoRenewEnabled {
 		if err := s.repo.SaveCustomerBindingTx(ctx, tx, record.TelegramID, paymentMethodID,
-			n.Object.PaymentMethod.Type,
-			n.Object.PaymentMethod.Card.Last4,
-			n.Object.PaymentMethod.Card.ExpiryMonth,
-			n.Object.PaymentMethod.Card.ExpiryYear,
+			p.PaymentMethod.Type,
+			p.PaymentMethod.Card.Last4,
+			p.PaymentMethod.Card.ExpiryMonth,
+			p.PaymentMethod.Card.ExpiryYear,
 		); err != nil {
 			return err
 		}
@@ -772,10 +724,14 @@ func (s *Service) handleSubscriptionPaymentSucceeded(ctx context.Context, record
 	}); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	countYooKassaPayment("succeeded")
+	return nil
 }
 
-func (s *Service) handleBindCardPaymentSucceeded(ctx context.Context, record *PaymentRecord, n *yooKassaWebhookNotification) error {
+func (s *Service) handleBindCardPaymentSucceeded(ctx context.Context, record *PaymentRecord, p *yooKassaPaymentResponse, raw json.RawMessage) error {
 	// Refund мы делаем вне транзакции с БД и outbox — у YooKassa собственная идемпотентность,
 	// а если refund упал, мы кладём запись в billing_pending_refunds (тоже в основной tx).
 	var refundErr error
@@ -789,14 +745,19 @@ func (s *Service) handleBindCardPaymentSucceeded(ctx context.Context, record *Pa
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if n.Object.PaymentMethod.ID != "" {
+	first, err := s.repo.ClaimYooKassaPaidTx(ctx, tx, record.PaymentID, p.PaymentMethod.ID, raw)
+	if err != nil || !first {
+		return err
+	}
+
+	if p.PaymentMethod.ID != "" {
 		if err := s.repo.SaveCustomerBindingTx(ctx, tx,
 			record.TelegramID,
-			n.Object.PaymentMethod.ID,
-			n.Object.PaymentMethod.Type,
-			n.Object.PaymentMethod.Card.Last4,
-			n.Object.PaymentMethod.Card.ExpiryMonth,
-			n.Object.PaymentMethod.Card.ExpiryYear,
+			p.PaymentMethod.ID,
+			p.PaymentMethod.Type,
+			p.PaymentMethod.Card.Last4,
+			p.PaymentMethod.Card.ExpiryMonth,
+			p.PaymentMethod.Card.ExpiryYear,
 		); err != nil {
 			return err
 		}
@@ -813,8 +774,8 @@ func (s *Service) handleBindCardPaymentSucceeded(ctx context.Context, record *Pa
 		TelegramID:      record.TelegramID,
 		OrderID:         record.OrderID,
 		PaymentID:       record.PaymentID,
-		PaymentMethodID: n.Object.PaymentMethod.ID,
-		Last4:           n.Object.PaymentMethod.Card.Last4,
+		PaymentMethodID: p.PaymentMethod.ID,
+		Last4:           p.PaymentMethod.Card.Last4,
 		BoundAt:         time.Now().UTC(),
 	}); err != nil {
 		return err
@@ -826,28 +787,42 @@ func (s *Service) handleBindCardPaymentSucceeded(ctx context.Context, record *Pa
 	}); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	countYooKassaPayment("succeeded")
+	return nil
 }
 
-func (s *Service) handlePaymentCanceled(ctx context.Context, record *PaymentRecord, n *yooKassaWebhookNotification) error {
-	commonmetrics.BillingPaymentsTotal.WithLabelValues("canceled").Inc()
+// handlePaymentCanceled применяет отмену, подтверждённую YooKassa. Событие,
+// повтор автосписания и сообщение пишутся в одной транзакции с отметкой заказа:
+// сбой посередине не оставит отмену без последствий.
+func (s *Service) handlePaymentCanceled(ctx context.Context, record *PaymentRecord, p *yooKassaPaymentResponse, raw json.RawMessage) error {
 	chargeSource := billingChargeSourceFromMetadata(record.Metadata)
 	attemptNo := intFromMetadata(record.Metadata, "attempt_no")
-	reason := firstNotEmpty(n.Object.CancellationDetails.Reason, "payment_canceled")
+	reason := firstNotEmpty(p.CancellationDetails.Reason, "payment_canceled")
+
+	tx, err := s.repo.BeginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	first, err := s.repo.ClaimYooKassaCanceledTx(ctx, tx, record.PaymentID, p.CancellationDetails.Reason, raw)
+	if err != nil || !first {
+		return err
+	}
 
 	var nextRetryAt *time.Time
 	var graceUntil *time.Time
-
 	if record.CheckoutType == string(kafkacontracts.BillingCheckoutTypeSubscription) && chargeSource == kafkacontracts.BillingChargeSourceRecurring {
-		retryAt, graceAt, err := s.handleRecurringPaymentFailed(ctx, record.TelegramID, kafkacontracts.PlanCode(record.PlanCode), record.PaymentID, attemptNo, reason)
+		nextRetryAt, graceUntil, err = s.recurringPaymentFailedTx(ctx, tx, record.TelegramID, kafkacontracts.PlanCode(record.PlanCode), record.PaymentID, attemptNo, reason)
 		if err != nil {
 			return err
 		}
-		nextRetryAt = retryAt
-		graceUntil = graceAt
 	}
 
-	if err := s.publishBillingEvent(ctx, &kafkacontracts.BillingPaymentCanceledEvent{
+	if err := s.publishBillingEventTx(ctx, tx, &kafkacontracts.BillingPaymentCanceledEvent{
 		Type:            kafkacontracts.BillingEventPaymentCanceled,
 		CheckoutType:    kafkacontracts.BillingCheckoutType(record.CheckoutType),
 		ChargeSource:    chargeSource,
@@ -864,15 +839,20 @@ func (s *Service) handlePaymentCanceled(ctx context.Context, record *PaymentReco
 		return err
 	}
 
-	if chargeSource == kafkacontracts.BillingChargeSourceRecurring {
-		return nil
+	if chargeSource != kafkacontracts.BillingChargeSourceRecurring {
+		if err := s.publishNotificationTx(ctx, tx, &kafkacontracts.TgNotification{
+			TelegramID: record.TelegramID,
+			Message:    "Платеж был отменен или не завершен. Вернись в бота и попробуй еще раз.",
+			Keyboard:   kafkacontracts.TgKeyboardBuyMenu,
+		}); err != nil {
+			return err
+		}
 	}
-
-	return s.publishNotification(ctx, &kafkacontracts.TgNotification{
-		TelegramID: record.TelegramID,
-		Message:    "Платеж был отменен или не завершен. Вернись в бота и попробуй еще раз.",
-		Keyboard:   kafkacontracts.TgKeyboardBuyMenu,
-	})
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	countYooKassaPayment("canceled")
+	return nil
 }
 
 func (s *Service) ProcessDueRenewals(ctx context.Context, limit int) error {
@@ -1016,16 +996,7 @@ func (s *Service) chargeRecurringProfile(ctx context.Context, p *RecurringProfil
 	record.PaymentID = resp.ID
 	record.Status = resp.Status
 	if resp.Status == "succeeded" || resp.Paid {
-		return s.handlePaymentSucceeded(ctx, record, &yooKassaWebhookNotification{
-			Type:  "notification",
-			Event: "payment.succeeded",
-			Object: yooKassaWebhookObject{
-				ID:            resp.ID,
-				Status:        resp.Status,
-				Paid:          resp.Paid,
-				PaymentMethod: firstPaymentMethod(resp.PaymentMethod, yooKassaPaymentMethodRef{ID: p.PaymentMethodID}),
-			},
-		})
+		return s.syncYooKassaPayment(ctx, record)
 	}
 
 	if resp.Status == "canceled" {
@@ -1037,13 +1008,29 @@ func (s *Service) chargeRecurringProfile(ctx context.Context, p *RecurringProfil
 }
 
 func (s *Service) handleRecurringPaymentFailed(ctx context.Context, telegramID int64, planCode kafkacontracts.PlanCode, paymentID string, attemptNo int, reason string) (*time.Time, *time.Time, error) {
-	now := time.Now().UTC()
-
 	tx, err := s.repo.BeginTx(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	nextRetryAt, graceUntil, err := s.recurringPaymentFailedTx(ctx, tx, telegramID, planCode, paymentID, attemptNo, reason)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, err
+	}
+	return nextRetryAt, graceUntil, nil
+}
+
+// recurringPaymentFailedTx планирует повтор автосписания, а после последней
+// попытки открывает льготный период.
+func (s *Service) recurringPaymentFailedTx(ctx context.Context, tx pgx.Tx, telegramID int64, planCode kafkacontracts.PlanCode, paymentID string, attemptNo int, reason string) (*time.Time, *time.Time, error) {
+	now := time.Now().UTC()
+	if attemptNo < 1 {
+		attemptNo = 1
+	}
 
 	if attemptNo <= len(s.retrySchedule) {
 		nextRetryAt := now.Add(s.retrySchedule[attemptNo-1])
@@ -1062,9 +1049,6 @@ func (s *Service) handleRecurringPaymentFailed(ctx context.Context, telegramID i
 		}); err != nil {
 			return nil, nil, err
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return nil, nil, err
-		}
 		return &nextRetryAt, nil, nil
 	}
 
@@ -1081,9 +1065,6 @@ func (s *Service) handleRecurringPaymentFailed(ctx context.Context, telegramID i
 		GraceUntil: graceUntil,
 		StartedAt:  now,
 	}); err != nil {
-		return nil, nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return nil, nil, err
 	}
 	return nil, &graceUntil, nil
@@ -1239,13 +1220,6 @@ func intFromMetadata(meta map[string]string, key string) int {
 	return v
 }
 
-func firstPaymentMethod(primary, fallback yooKassaPaymentMethodRef) yooKassaPaymentMethodRef {
-	if primary.ID != "" {
-		return primary
-	}
-	return fallback
-}
-
 func firstNotEmpty(values ...string) string {
 	for _, v := range values {
 		if strings.TrimSpace(v) != "" {
@@ -1310,11 +1284,14 @@ type yooKassaConfirmation struct {
 }
 
 type yooKassaPaymentResponse struct {
-	ID            string                   `json:"id"`
-	Status        string                   `json:"status"`
-	Paid          bool                     `json:"paid"`
-	Confirmation  yooKassaConfirmationResp `json:"confirmation"`
-	PaymentMethod yooKassaPaymentMethodRef `json:"payment_method"`
+	ID                  string                      `json:"id"`
+	Status              string                      `json:"status"`
+	Paid                bool                        `json:"paid"`
+	Amount              yooKassaAmount              `json:"amount"`
+	Metadata            map[string]string           `json:"metadata"`
+	Confirmation        yooKassaConfirmationResp    `json:"confirmation"`
+	PaymentMethod       yooKassaPaymentMethodRef    `json:"payment_method"`
+	CancellationDetails yooKassaCancellationDetails `json:"cancellation_details"`
 }
 
 type yooKassaConfirmationResp struct {
