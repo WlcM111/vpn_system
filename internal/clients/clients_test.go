@@ -14,18 +14,25 @@ func TestImportURL(t *testing.T) {
 		"incy":      "incy://add/" + link + "?c=incy",
 		"happ":      "happ://add/" + link + "?c=happ",
 		"v2raytun":  "v2raytun://import/" + link + "?c=v2raytun",
-		"streisand": "",
+		"streisand": "streisand://import/" + link + "?c=streisand",
 	}
 	for key, w := range want {
 		a, ok := Lookup(key)
 		if !ok {
 			t.Fatalf("no app %s", key)
 		}
-		if got := a.ImportURL(link); got != w {
-			t.Errorf("%s: %s, want %s", key, got, w)
-		}
-		if a.DirectImport() != (w != "") {
-			t.Errorf("%s: DirectImport = %v", key, a.DirectImport())
+		for _, p := range Platforms {
+			// Пакет Happ для Linux свою схему в системе не регистрирует.
+			want := w
+			if key == "happ" && p.ID == Linux {
+				want = ""
+			}
+			if got := a.ImportURL(p.ID, link); got != want {
+				t.Errorf("%s/%s: %s, want %s", p.ID, key, got, want)
+			}
+			if a.DirectImport(p.ID) != (want != "") {
+				t.Errorf("%s/%s: DirectImport = %v", p.ID, key, a.DirectImport(p.ID))
+			}
 		}
 		if len(a.Manual) == 0 {
 			t.Errorf("%s: manual steps are required", key)
@@ -36,7 +43,7 @@ func TestImportURL(t *testing.T) {
 	}
 }
 
-// Мёртвые ссылки не должны вернуться: 28.12.2026 этих карточек нет ни в
+// Мёртвые ссылки не должны вернуться: 29.12.2026 этих карточек нет ни в
 // российском магазине, ни в США, ни в Казахстане.
 func TestCatalog(t *testing.T) {
 	dead := []string{"id6783623643", "id6476628951", "id=com.happproxy", "id6799917773"}
@@ -52,9 +59,16 @@ func TestCatalog(t *testing.T) {
 			if i > 0 && o.Recommended {
 				t.Errorf("%s: more than one recommended app", p.ID)
 			}
-			u, err := url.Parse(o.InstallURL)
-			if err != nil || u.Scheme != "https" {
+			if u, err := url.Parse(o.InstallURL); o.InstallURL != "" && (err != nil || u.Scheme != "https") {
 				t.Errorf("%s/%s: bad url %s", p.ID, o.App, o.InstallURL)
+			}
+			// Приложение, которое негде скачать, не рекомендуют и объясняют почему.
+			if o.InstallURL == "" && (o.Recommended || o.ForeignStore || o.Note == "" || o.Store != storeNone) {
+				t.Errorf("%s/%s: no explanation why there is no download link", p.ID, o.App)
+			}
+			// Кнопка «Подключить» рекомендованного приложения открывает его сама.
+			if app, _ := Lookup(o.App); o.Recommended && !app.DirectImport(p.ID) {
+				t.Errorf("%s: the recommended app %s cannot be opened by a link", p.ID, o.App)
 			}
 			for _, d := range dead {
 				if strings.Contains(o.InstallURL, d) {

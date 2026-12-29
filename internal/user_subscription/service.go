@@ -517,6 +517,14 @@ func (s *Service) HandleBillingPaymentSucceeded(ctx context.Context, event *kafk
 	}
 	commonmetrics.SubscriptionActivationsTotal.WithLabelValues(activationSource, "applied").Inc()
 
+	bonus, err := s.repo.GrantPurchaseBonusTx(ctx, tx, event)
+	if err != nil {
+		return err
+	}
+	if bonus != nil {
+		state = bonus.State
+	}
+
 	// Реферальная атрибуция: если пользователь был приглашён и это его ПЕРВАЯ платная
 	// активация (applied=true), засчитываем конверсию рефереру в той же транзакции —
 	// атомарно и ровно один раз. Триал сюда не попадает (для него ActivatePaidTx не
@@ -556,6 +564,9 @@ func (s *Service) HandleBillingPaymentSucceeded(ctx context.Context, event *kafk
 	messagePrefix := "✅ Оплата прошла успешно."
 	if event.ChargeSource == kafkacontracts.BillingChargeSourceRecurring {
 		messagePrefix = "✅ Автопродление прошло успешно."
+	}
+	if bonus != nil {
+		messagePrefix += fmt.Sprintf("\n🎁 %s: +%s.", bonus.Title, pluralDays(bonus.Days))
 	}
 
 	if err := s.notifyTx(ctx, tx, kafkacontracts.TgNotification{

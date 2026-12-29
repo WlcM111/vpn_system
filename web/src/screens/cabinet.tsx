@@ -8,6 +8,7 @@ import { commandDone, useAction } from "../lib/hooks.ts";
 import type { Access } from "../lib/types.ts";
 import { Button, ButtonLink, Notice } from "../ui/controls.tsx";
 import { LinkIdentity } from "../ui/link-identity.tsx";
+import { PromoBanner } from "../ui/promo.tsx";
 
 /** Сколько окон горит: по одному на оставшийся день, весь дом — неделя и больше. */
 export const litWindows = (a: Access): number =>
@@ -99,6 +100,12 @@ export function Cabinet() {
             {access.seen ? `Последнее подключение: ${moment(access.seen)}` : "Подключений ещё не было"}
           </p>
         )}
+
+        <PromoBanner>
+          <ButtonLink to="/app/plans" tone="plain">
+            К тарифам
+          </ButtonLink>
+        </PromoBanner>
 
         {!account.telegram && !needsTelegram && (
           <section className="aside">

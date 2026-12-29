@@ -4,14 +4,19 @@ import { Link } from "../app/router.tsx";
 import { type ApiError, api, asApiError } from "../lib/api.ts";
 import { currentPlatform, isPhone } from "../lib/device.ts";
 import { moment } from "../lib/format.ts";
-import { usePolling } from "../lib/hooks.ts";
+import { stash, usePolling } from "../lib/hooks.ts";
 import type { ConnectLink, Offer, PlatformId, SiteConfig, VpnApp } from "../lib/types.ts";
 import { Button, ButtonOut, CopyButton, More, Notice, Qr, Skeleton } from "./controls.tsx";
 import { Icon } from "./icons.tsx";
 
 /**
  * Подключение: устройство → приложение → «Подключить». Всё на одном экране:
- * у кого приложение уже стоит, сразу нажимает третью кнопку.
+ * у кого приложение уже стоит, сразу нажимает последнюю кнопку.
+ *
+ * Кнопка открывает ровно то приложение, которое выбрано, поэтому список виден
+ * сразу: у прежних пользователей стоит не обязательно рекомендованное. Выбор
+ * запоминается. Если приложение не открылось, страница замечает это сама и
+ * предлагает установить его, открыть другое или добавить подписку вручную.
  *
  * Личная ссылка приходит POST-запросом и живёт только в памяти страницы.
  */
@@ -20,6 +25,8 @@ interface Props {
   ticket?: string;
   /** Устройство и приложение, выбранные в боте. */
   start?: Choice | undefined;
+  /** «Подключить» уже нажали в боте: открыть приложение сразу. */
+  auto?: boolean;
   onError?: (error: ApiError) => void;
 }
 
@@ -30,35 +37,80 @@ export interface Choice {
 
 const offersOf = (config: SiteConfig, platform: PlatformId): Offer[] => config.offers[platform] ?? [];
 
-/** Без выбора из бота — текущее устройство и первое, рекомендованное, приложение для него. */
+/** Приложение для устройства: прошлый выбор, а без него — рекомендованное. */
+const usualApp = (config: SiteConfig, platform: PlatformId): string => {
+  const offers = offersOf(config, platform);
+  const last = stash.recall<string>(`app:${platform}`);
+  return (offers.find((o) => o.app === last) ?? offers[0])?.app ?? "";
+};
+
+/** Выбор из бота, а без него — текущее устройство. */
 const firstChoice = (config: SiteConfig, here: PlatformId, start: Choice | undefined): Choice =>
   start && offersOf(config, start.platform).some((o) => o.app === start.app)
     ? start
-    : { platform: here, app: offersOf(config, here)[0]?.app ?? "" };
+    : { platform: here, app: usualApp(config, here) };
 
-export function ConnectFlow({ ticket, start, onError }: Props) {
+/** Попытка открыть приложение; auto — без нажатия, сразу после перехода из бота. */
+interface Launch {
+  n: number;
+  auto?: boolean;
+}
+
+type Outcome = "wait" | "left" | "stuck";
+
+/**
+ * Открылось ли приложение. Браузер об этом не сообщает и не говорит, установлено
+ * ли оно: если нет, он просто ничего не делает. Но видно, что страница ушла на
+ * задний план: приложение открылось. Если она всё ещё перед глазами — нет.
+ *
+ * На компьютере окно браузера остаётся на виду и под открытым приложением, там
+ * признак — потеря фокуса. На телефоне фокус забирает и системное сообщение
+ * «адрес недействителен», поэтому он не в счёт.
+ */
+function useOutcome(launch: Launch | null, byFocus: boolean) {
+  const [outcome, setOutcome] = useState<Outcome>("wait");
+  useEffect(() => {
+    setOutcome("wait");
+    if (!launch) return;
+    const timer = setTimeout(() => setOutcome("stuck"), 2500);
+    const left = () => {
+      clearTimeout(timer);
+      setOutcome("left");
+    };
+    const hidden = () => {
+      if (document.visibilityState === "hidden") left();
+    };
+    hidden();
+    document.addEventListener("visibilitychange", hidden);
+    if (byFocus) window.addEventListener("blur", left);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", hidden);
+      window.removeEventListener("blur", left);
+    };
+  }, [launch, byFocus]);
+  return [outcome, setOutcome] as const;
+}
+
+export function ConnectFlow({ ticket, start, auto = false, onError }: Props) {
   const config = useConfig();
-  const [here, setHere] = useState<PlatformId>();
-  const [choice, setChoice] = useState<Choice>();
+  // Заранее, на сервере, этот блок не собирается: он появляется после входа или
+  // проверки билета. Поэтому устройство известно сразу, и страница не прыгает.
+  const [here] = useState(currentPlatform);
+  const [choice, setChoice] = useState(() => firstChoice(config, here, start));
   const [link, setLink] = useState<ConnectLink>();
   const [error, setError] = useState<ApiError | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [pressed, setPressed] = useState(0);
+  const [launch, setLaunch] = useState<Launch | null>(null);
+  const [outcome, setOutcome] = useOutcome(launch, !isPhone(here));
   const [manual, setManual] = useState(false);
   const manualRef = useRef<HTMLDetailsElement>(null);
 
-  useEffect(() => {
-    const now = currentPlatform();
-    setHere(now);
-    setChoice(firstChoice(config, now, start));
-  }, [config, start]);
-
-  const { platform, app: appKey } = choice ?? {};
+  const { platform, app: appKey } = choice;
   const report = useRef(onError);
   report.current = onError;
   // biome-ignore lint/correctness/useExhaustiveDependencies: attempt повторяет загрузку
   useEffect(() => {
-    if (!platform || !appKey) return;
     const stop = new AbortController();
     setLink(undefined);
     setError(null);
@@ -74,97 +126,133 @@ export function ConnectFlow({ ticket, start, onError }: Props) {
     return () => stop.abort();
   }, [platform, appKey, ticket, attempt]);
 
-  if (!choice || !here) return <Skeleton rows={5} />;
-  const offer = offersOf(config, choice.platform).find((o) => o.app === choice.app);
-  const app = config.apps[choice.app];
+  // Приложение для телефона, а страница открыта на компьютере, — и наоборот.
+  const otherDevice = platform !== here && (isPhone(platform) || isPhone(here));
+
+  // Из бота человек пришёл, уже нажав «Подключить»: второе нажатие не нужно. Если
+  // браузер не разрешит открыть приложение без него, останется обычная кнопка.
+  const autoStarted = useRef(false);
+  const importUrl = link?.import_url;
+  useEffect(() => {
+    if (!auto || autoStarted.current || !importUrl || otherDevice) return;
+    autoStarted.current = true;
+    setLaunch({ n: 1, auto: true });
+    window.location.assign(importUrl);
+  }, [auto, importUrl, otherDevice]);
+
+  const offer = offersOf(config, platform).find((o) => o.app === appKey);
+  const app = config.apps[appKey];
   if (!offer || !app) return null;
 
   const pick = (next: Choice) => {
     setChoice(next);
-    setPressed(0);
+    setLaunch(null);
     setManual(false);
+  };
+  const pickApp = (key: string) => {
+    stash.remember(`app:${platform}`, key);
+    pick({ platform, app: key });
+  };
+  const press = () => setLaunch((now) => ({ n: (now?.n ?? 0) + 1 }));
+  /** Другое приложение уже открывается по своей ссылке: остаётся показать его. */
+  const switchTo = (key: string) => {
+    pickApp(key);
+    press();
   };
   const openManual = () => {
     setManual(true);
     requestAnimationFrame(() => manualRef.current?.scrollIntoView({ block: "nearest" }));
   };
-  // Приложение для телефона, а страница открыта на компьютере.
-  const otherDevice = choice.platform !== here && (isPhone(choice.platform) || isPhone(here));
+  // Неудача попытки без нажатия ничего не значит: браузер мог её не разрешить.
+  const state = launch === null || (launch.auto && outcome === "stuck") ? "ready" : outcome;
 
   return (
     <div className="connect">
-      <Devices
-        compact
-        value={choice.platform}
-        onChange={(next) => pick({ platform: next, app: offersOf(config, next)[0]?.app ?? "" })}
-      />
+      <Devices compact value={platform} onChange={(next) => pick({ platform: next, app: usualApp(config, next) })} />
 
-      <section className="connect-app" aria-labelledby="connect-app-name">
-        <h2 id="connect-app-name">{app.name}</h2>
-        <ButtonOut
-          href={offer.install_url}
-          target="_blank"
-          tone="plain"
-          icon="download"
-          aria-label={`Установить ${app.name}: ${offer.store}`}
-        >
-          Установить
-        </ButtonOut>
-        <p className="muted">{offer.note ?? offer.store}</p>
-        <OtherApps choice={choice} onPick={(key) => pick({ ...choice, app: key })} />
+      <section className="connect-app" aria-label="Приложение и подключение">
+        <Apps choice={choice} onPick={pickApp} />
+        <div className="connect-about">
+          <p className="muted">
+            {offer.recommended && "Рекомендуем. "}
+            {offer.note ?? sources[offer.store]}
+            {offer.foreign_store && (
+              <>
+                {" "}
+                <Link to="/help/apple-region">Как сменить страну</Link>
+              </>
+            )}
+          </p>
+          {offer.install_url && <Install offer={offer} name={app.name} tone="plain" />}
+        </div>
+
+        <div className="connect-go">
+          {error ? (
+            <Notice
+              tone="error"
+              title="Не удалось получить вашу ссылку"
+              action={
+                <Button tone="plain" icon="refresh" onClick={() => setAttempt((n) => n + 1)}>
+                  Попробовать ещё раз
+                </Button>
+              }
+            >
+              {error.message}
+            </Notice>
+          ) : otherDevice ? (
+            link ? (
+              <Handoff link={link} to={platform} here={here} />
+            ) : (
+              <Skeleton rows={5} />
+            )
+          ) : (
+            <>
+              {!link ? (
+                <Button icon="plug" wide busy>
+                  Подключить
+                </Button>
+              ) : link.import_url ? (
+                <ButtonOut href={link.import_url} icon="plug" wide onClick={press}>
+                  Подключить
+                </ButtonOut>
+              ) : (
+                <Button
+                  icon="plug"
+                  wide
+                  onClick={() => {
+                    openManual();
+                    press();
+                  }}
+                >
+                  Подключить
+                </Button>
+              )}
+              {!offer.direct ? (
+                <p className="hint">Покажем, как добавить подписку в {app.name}. Приложение должно быть установлено.</p>
+              ) : state === "wait" ? (
+                <p className="hint">Открываем {app.name}…</p>
+              ) : state === "left" ? (
+                <p className="hint">
+                  {app.name} не открылся?{" "}
+                  <button type="button" className="text-button" onClick={() => setOutcome("stuck")}>
+                    Что можно сделать
+                  </button>
+                </p>
+              ) : state === "stuck" && link && !manual ? (
+                <NotOpened link={link} offer={offer} app={app} onOther={switchTo} onManual={openManual} />
+              ) : (
+                <p className="hint">
+                  Откроется {app.name}, если он уже установлен. Стоит другое приложение? Выберите его выше.
+                </p>
+              )}
+            </>
+          )}
+          {/* О подключении имеет смысл спрашивать, когда приложение уже могло открыться. */}
+          {link && launch && (manual || state === "left") && <Verify key={launch.n} {...(ticket ? { ticket } : {})} />}
+        </div>
       </section>
 
-      <section className="connect-go" aria-label="Подключение">
-        {error ? (
-          <Notice
-            tone="error"
-            title="Не удалось получить вашу ссылку"
-            action={
-              <Button tone="plain" icon="refresh" onClick={() => setAttempt((n) => n + 1)}>
-                Попробовать ещё раз
-              </Button>
-            }
-          >
-            {error.message}
-          </Notice>
-        ) : !link ? (
-          <Skeleton rows={2} />
-        ) : otherDevice ? (
-          <Handoff link={link} to={choice.platform} here={here} />
-        ) : (
-          <>
-            {link.import_url ? (
-              <ButtonOut href={link.import_url} icon="plug" wide onClick={() => setPressed((n) => n + 1)}>
-                Подключить
-              </ButtonOut>
-            ) : (
-              <Button
-                icon="plug"
-                wide
-                onClick={() => {
-                  openManual();
-                  setPressed((n) => n + 1);
-                }}
-              >
-                Подключить
-              </Button>
-            )}
-            {pressed > 0 && link.import_url && !manual ? (
-              <p className="hint">
-                Приложение не открылось? Так бывает во встроенных браузерах.{" "}
-                <button type="button" className="text-button" onClick={openManual}>
-                  Добавить вручную
-                </button>
-              </p>
-            ) : (
-              <p className="hint">Подписка добавится в {app.name}. Приложение должно быть уже установлено.</p>
-            )}
-          </>
-        )}
-        {link && pressed > 0 && <Verify key={pressed} {...(ticket ? { ticket } : {})} />}
-      </section>
-
-      {link && (
+      {!error && (
         <More
           label="Добавить вручную"
           className="manual"
@@ -172,7 +260,7 @@ export function ConnectFlow({ ticket, start, onError }: Props) {
           open={manual}
           onToggle={(event) => setManual(event.currentTarget.open)}
         >
-          <Manual app={app} link={link} />
+          {link ? <Manual app={app} link={link} /> : <Skeleton rows={5} />}
         </More>
       )}
     </div>
@@ -224,30 +312,99 @@ export function Devices({ value, onChange, compact = false }: DevicesProps) {
   );
 }
 
-function OtherApps({ choice, onPick }: { choice: Choice; onPick: (app: string) => void }) {
+/** Откуда скачивается приложение, если у него нет своего пояснения. */
+const sources: Record<string, string> = {
+  "App Store": "Есть в App Store.",
+  "Google Play": "Есть в Google Play.",
+  "Сайт разработчика": "Скачивается с сайта разработчика.",
+};
+
+function Install({ offer, name, tone }: { offer: Offer; name: string; tone: "main" | "plain" }) {
+  return (
+    <ButtonOut
+      href={offer.install_url ?? ""}
+      target="_blank"
+      tone={tone}
+      icon="download"
+      aria-label={`Установить ${name}: ${offer.store}`}
+    >
+      Установить {name}
+    </ButtonOut>
+  );
+}
+
+function Apps({ choice, onPick }: { choice: Choice; onPick: (app: string) => void }) {
   const config = useConfig();
-  const offers = offersOf(config, choice.platform);
   const name = useId();
   return (
-    <More label="Другие приложения">
-      <fieldset className="apps">
-        <legend className="sr-only">Приложение</legend>
-        {offers.map((o) => (
-          <label key={o.app}>
-            <input type="radio" name={name} checked={o.app === choice.app} onChange={() => onPick(o.app)} />
-            <span className="app">
-              <b>{config.apps[o.app]?.name}</b>
-              <small>{o.recommended ? "Рекомендуем" : o.foreign_store ? "Нет в российском App Store" : o.store}</small>
-            </span>
-          </label>
-        ))}
-      </fieldset>
-      {offers.some((o) => o.foreign_store) && (
-        <p className="hint">
-          {config.region_guide.avoid} <Link to="/help/apple-region">Как сменить страну</Link>
-        </p>
+    <fieldset className="apps">
+      <legend>Приложение</legend>
+      {offersOf(config, choice.platform).map((o) => (
+        <label key={o.app}>
+          <input type="radio" name={name} checked={o.app === choice.app} onChange={() => onPick(o.app)} />
+          <span className="app">{config.apps[o.app]?.name}</span>
+        </label>
+      ))}
+    </fieldset>
+  );
+}
+
+/** Приложение не открылось: что с этим сделать — по порядку, от частой причины к редкой. */
+function NotOpened({
+  link,
+  offer,
+  app,
+  onOther,
+  onManual,
+}: {
+  link: ConnectLink;
+  offer: Offer;
+  app: VpnApp;
+  onOther: (app: string) => void;
+  onManual: () => void;
+}) {
+  const { apps } = useConfig();
+  const browser = { ios: "Safari", android: "Chrome", windows: "Chrome или Edge", macos: "Safari", linux: "Chrome" };
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    box.current?.scrollIntoView({ block: "nearest" });
+  }, []);
+  return (
+    <div className="connect-stuck" ref={box}>
+      <Notice
+        tone="error"
+        title="Приложение не открылось"
+        action={offer.install_url && <Install offer={offer} name={app.name} tone="main" />}
+      >
+        Скорее всего, {app.name} на этом устройстве не установлен.
+      </Notice>
+      {link.others && link.others.length > 0 && (
+        <div className="connect-others">
+          <p>
+            <b>Стоит другое приложение?</b> Откройте подписку в нём:
+          </p>
+          <ul className="apps">
+            {link.others.map((o) => (
+              <li key={o.app}>
+                {/* Экран меняется после перехода по ссылке: до него она должна остаться на месте. */}
+                <a className="app" href={o.import_url} onClick={() => setTimeout(() => onOther(o.app))}>
+                  {apps[o.app]?.name}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
-    </More>
+      <p>
+        <b>Приложение есть, но не открывается?</b> Скопируйте адрес этой страницы и откройте его в{" "}
+        {browser[link.platform]}&nbsp;— или{" "}
+        <button type="button" className="text-button" onClick={onManual}>
+          добавьте подписку вручную
+        </button>
+        .
+      </p>
+      <CopyButton text={link.handoff_url}>Скопировать адрес</CopyButton>
+    </div>
   );
 }
 

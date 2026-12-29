@@ -721,6 +721,7 @@ func (s *Service) handleSubscriptionPaymentSucceeded(ctx context.Context, record
 		AutoRenewEnabled: autoRenewEnabled,
 		PaidAt:           paidAt,
 		PaymentProvider:  string(kafkacontracts.BillingPaymentProviderYooKassa),
+		OrderedAt:        record.CreatedAt,
 	}); err != nil {
 		return err
 	}

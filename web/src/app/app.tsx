@@ -25,9 +25,9 @@ interface Route {
 
 const publicRoutes: Record<string, Route> = {
   "/": {
-    title: "House VPN — чужой Wi‑Fi, а вы как дома",
+    title: "House VPN — интернет под защитой",
     description:
-      "VPN для телефона и компьютера. 7 дней бесплатно без карты, разовая оплата без автосписаний, вход по почте или через Telegram.",
+      "VPN для телефона и компьютера: шифрует и защищает трафик. Безлимитный трафик и высокая скорость. 7 дней бесплатно без карты, разовая оплата без автосписаний.",
     screen: Landing,
   },
   "/login": { title: "Вход — House VPN", description: "Вход в House VPN по одноразовому коду.", screen: Login },

@@ -111,7 +111,7 @@ func (m *smtpBZ) Send(ctx context.Context, l letter) error {
 // входа и код привязки ведут к разным последствиям. Самого кода в теме нет —
 // темы показывают уведомления и журналы почтовых служб.
 func codeLetter(to accounts.Email, purpose webauth.Purpose, code, clientLabel, siteURL string) (letter, error) {
-	v := codeLetterView{Code: code, Client: clientLabel, Site: siteURL, Host: strings.TrimPrefix(siteURL, "https://")}
+	v := codeLetterView{Code: code, Client: clientLabel, Site: siteURL, Host: strings.TrimPrefix(siteURL, "https://"), Logo: siteURL + mailLogo}
 	l := letter{To: to.Address}
 	switch purpose {
 	case webauth.PurposeLink:
@@ -137,7 +137,7 @@ func codeLetter(to accounts.Email, purpose webauth.Purpose, code, clientLabel, s
 }
 
 type codeLetterView struct {
-	Title, Lead, Code, Client, Site, Host string
+	Title, Lead, Code, Client, Site, Host, Logo string
 }
 
 const codeLetterWarning = "Никому не сообщайте код, даже поддержке. Если вы ничего не запрашивали, просто удалите письмо: без кода ничего не произойдёт."
@@ -154,7 +154,9 @@ func (v codeLetterView) text() string {
 }
 
 // Письмо свёрстано таблицей со стилями в атрибутах: так его одинаково
-// показывают почтовые программы. Картинок и внешних ссылок, кроме сайта, нет.
+// показывают почтовые программы. Картинка одна — логотип с самого сайта, у всех
+// писем общая: по её загрузке нельзя узнать, кто открыл письмо. Пока картинки
+// не показаны, на её месте пусто, а название написано текстом рядом.
 var codeLetterHTML = template.Must(template.New("code").Parse(`<!doctype html>
 <html lang="ru">
 <head>
@@ -167,8 +169,13 @@ var codeLetterHTML = template.Must(template.New("code").Parse(`<!doctype html>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f1ebff;">
 <tr><td align="center" style="padding:32px 16px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;background:#ffffff;border-radius:32px;">
-<tr><td style="padding:32px 32px 0;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:24px;color:#5a32d4;font-weight:bold;">House VPN</td></tr>
-<tr><td style="padding:16px 32px 0;font-family:Arial,Helvetica,sans-serif;font-size:26px;line-height:32px;color:#1a0f36;font-weight:bold;">{{.Title}}</td></tr>
+<tr><td style="padding:28px 32px 0;">
+<table role="presentation" cellpadding="0" cellspacing="0"><tr>
+<td style="padding:0 10px 0 0;"><img src="{{.Logo}}" width="40" height="40" alt="" style="display:block;width:40px;height:40px;border:0;"></td>
+<td style="font-family:Arial,Helvetica,sans-serif;font-size:20px;line-height:24px;color:#1a0f36;font-weight:bold;">House VPN</td>
+</tr></table>
+</td></tr>
+<tr><td style="padding:20px 32px 0;font-family:Arial,Helvetica,sans-serif;font-size:26px;line-height:32px;color:#1a0f36;font-weight:bold;">{{.Title}}</td></tr>
 <tr><td style="padding:12px 32px 0;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:24px;color:#4b3f69;">{{.Lead}}</td></tr>
 <tr><td style="padding:24px 32px 0;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>

@@ -65,12 +65,12 @@ test("подключение: выбранное устройство, прил�
   await page.setViewportSize({ width: 1280, height: 900 });
   await openScreen(page, byId("connect-manual"));
   await page.locator(".devices").getByRole("radio", { name: "Android" }).check();
-  const chosen = await page.locator("#connect-app-name").textContent();
-  await page.locator("summary", { hasText: "Другие приложения" }).click();
+  await page.locator(".apps").getByRole("radio", { name: "Happ" }).check();
+  await page.locator("summary", { hasText: "Добавить вручную" }).click();
   expect(await sweep(page)).toEqual([]);
   await expect(page.locator(".devices").getByRole("radio", { name: "Android" })).toBeChecked();
-  await expect(page.locator("#connect-app-name")).toHaveText(chosen ?? "");
-  await expect(page.locator(".apps")).toBeVisible();
+  await expect(page.locator(".apps").getByRole("radio", { name: "Happ" })).toBeChecked();
+  await expect(page.locator(".manual-body")).toBeVisible();
 });
 
 test("открытый диалог: помещается на любой ширине и не закрывается", async ({ page }) => {

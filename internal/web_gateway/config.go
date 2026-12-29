@@ -37,8 +37,7 @@ type Config struct {
 	Mail              MailConfig
 }
 
-// trialDays — пробный период, который обещают тексты и рисунок сайта: семь
-// окон дома — семь дней.
+// trialDays — пробный период, который обещают тексты сайта.
 const trialDays = 7
 
 var telegramNameRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{3,31}$`)

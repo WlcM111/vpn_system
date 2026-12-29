@@ -10,6 +10,7 @@ import { stash, useMedia } from "../lib/hooks.ts";
 import type { PlatformId } from "../lib/types.ts";
 import { Devices } from "../ui/connect-flow.tsx";
 import { ButtonLink, ButtonOut } from "../ui/controls.tsx";
+import { PromoBanner } from "../ui/promo.tsx";
 import { SupportLinks } from "../ui/support.tsx";
 import { Faq } from "./help.tsx";
 import { PlanRow } from "./plans.tsx";
@@ -47,6 +48,16 @@ function Start({ children = "Попробовать 7 дней бесплатн�
   );
 }
 
+/** К тарифам: вошедшего — сразу к оплате, гостя — к ценам на этой странице. */
+function PlansLink({ children }: { children: ReactNode }) {
+  const { me } = useSession();
+  return (
+    <ButtonLink to={me?.signed_in ? "/app/plans" : "/#prices"} tone="plain">
+      {children}
+    </ButtonLink>
+  );
+}
+
 function Hero() {
   return (
     <section className="hero">
@@ -55,18 +66,21 @@ function Hero() {
         <div className="hero-text">
           <div className="hero-title">
             <h1>
-              <span>Чужой Wi‑Fi,</span> <span>а вы</span> <span>как дома</span>
+              <span>Интернет</span> <span>под защитой</span>
             </h1>
             <Moon />
           </div>
           <p>
-            House VPN шифрует соединение между вашим устройством и нашим сервером. В&nbsp;кафе, гостинице и аэропорту
-            данные сложнее перехватить.
+            House VPN шифрует и&nbsp;защищает ваш трафик, помогает сохранять анонимность и&nbsp;безопасность
+            в&nbsp;сети. Безлимитный трафик и&nbsp;высокая скорость.
           </p>
           <Start />
           <p className="hero-note">Карта не нужна. Автосписаний нет.</p>
+          <PromoBanner>
+            <PlansLink>Выбрать тариф</PlansLink>
+          </PromoBanner>
         </div>
-        <House lit={7} days className="hero-house" />
+        <House lit={7} className="hero-house" />
       </div>
     </section>
   );
@@ -156,7 +170,7 @@ function Steps() {
               <p>
                 Понадобится приложение <b>{app.name}</b>. {offer.note}
               </p>
-              <ButtonOut href={offer.install_url} target="_blank" tone="plain" icon="download">
+              <ButtonOut href={offer.install_url ?? ""} target="_blank" tone="plain" icon="download">
                 {offer.store}
               </ButtonOut>
             </div>

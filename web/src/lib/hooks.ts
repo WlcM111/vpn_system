@@ -168,4 +168,19 @@ export const stash = {
       // Хранилище закрыто настройками браузера — обойдёмся без него.
     }
   },
+  /** То же, но надолго (localStorage): мелкие предпочтения, ничего личного. */
+  recall<T>(key: string): T | null {
+    try {
+      return JSON.parse(window.localStorage.getItem(`hv:${key}`) ?? "null") as T | null;
+    } catch {
+      return null;
+    }
+  },
+  remember(key: string, value: string): void {
+    try {
+      window.localStorage.setItem(`hv:${key}`, JSON.stringify(value));
+    } catch {
+      // То же самое.
+    }
+  },
 };

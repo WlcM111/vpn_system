@@ -175,6 +175,51 @@ func SaveProfileTx(ctx context.Context, tx pgx.Tx, p Profile) error {
 	return nil
 }
 
+// UncheckedTelegram — пользователи бота, чьё имя не подтверждалось дольше age:
+// они не писали боту и с Telegram их не сверяли. Сначала те, кого не сверяли
+// ни разу, и те, кто заходил недавно.
+func (r *Repository) UncheckedTelegram(ctx context.Context, age time.Duration, limit int) ([]int64, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT telegram_id FROM telegram_users
+		WHERE COALESCE(last_seen_at, '-infinity') < now() - $1::interval
+		  AND COALESCE(name_checked_at, '-infinity') < now() - $1::interval
+		ORDER BY name_checked_at NULLS FIRST, last_seen_at DESC NULLS LAST, telegram_id
+		LIMIT $2
+	`, age, limit)
+	if err != nil {
+		return nil, fmt.Errorf("load unchecked telegram names: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return nil, fmt.Errorf("load unchecked telegram names: %w", err)
+	}
+	return ids, nil
+}
+
+// SaveTelegramName записывает имя, которое сообщил сам Telegram (getChat).
+// Пустое — имени у человека больше нет. Визитом это не считается.
+func (r *Repository) SaveTelegramName(ctx context.Context, telegramID int64, username string) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE telegram_users
+		SET username = NULLIF($2, ''), name_checked_at = now(),
+		    updated_at = CASE WHEN username IS DISTINCT FROM NULLIF($2, '') THEN now() ELSE updated_at END
+		WHERE telegram_id = $1
+	`, telegramID, username)
+	if err != nil {
+		return fmt.Errorf("save telegram name: %w", err)
+	}
+	return nil
+}
+
+// MarkTelegramChecked — спросить имя не удалось, до следующего раза не повторять.
+func (r *Repository) MarkTelegramChecked(ctx context.Context, telegramID int64) error {
+	_, err := r.pool.Exec(ctx, `UPDATE telegram_users SET name_checked_at = now() WHERE telegram_id = $1`, telegramID)
+	if err != nil {
+		return fmt.Errorf("mark telegram name checked: %w", err)
+	}
+	return nil
+}
+
 // LoginTelegramTx возвращает аккаунт подтверждённого владельца Telegram ID, а
 // при первом входе создаёт его — точно такой же, какой создал бы бот.
 func LoginTelegramTx(ctx context.Context, tx pgx.Tx, p Profile) (acc *Account, created bool, err error) {

@@ -45,6 +45,9 @@ type BillingPaymentSucceededEvent struct {
 	AutoRenewEnabled bool                `json:"auto_renew_enabled"`
 	PaidAt           time.Time           `json:"paid_at"`
 	PaymentProvider  string              `json:"payment_provider,omitempty"`
+	// OrderedAt — когда оформлен заказ: по нему выбираются условия акции, если
+	// оплата подтвердилась уже после её окончания.
+	OrderedAt time.Time `json:"ordered_at,omitzero"`
 }
 
 type BillingPaymentCanceledEvent struct {

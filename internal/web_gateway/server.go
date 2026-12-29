@@ -11,11 +11,13 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"vpn-platform/internal/accounts"
 	"vpn-platform/internal/common/clientip"
 	commonmetrics "vpn-platform/internal/common/metrics"
+	"vpn-platform/internal/promo"
 	"vpn-platform/internal/webauth"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -36,6 +38,8 @@ type App struct {
 	mail      mailSender
 	publisher jsonPublisher
 	pages     *pages
+	// promo — акция, которая сейчас на страницах; nil — её нет.
+	promo atomic.Pointer[promo.Promo]
 }
 
 // New собирает приложение и загружает страницы.
@@ -52,6 +56,10 @@ func New(cfg Config, pool *pgxpool.Pool, publisher jsonPublisher) (*App, error) 
 	var err error
 	if a.pages, err = loadPages(cfg); err != nil {
 		return nil, err
+	}
+	// Дальше за акцией следит WatchPromo; без базы сайт запустится и без неё.
+	if err := a.refreshPromo(context.Background()); err != nil {
+		slog.Error("web: check the promo failed", "err", err)
 	}
 	return a, nil
 }

@@ -12,7 +12,8 @@ export interface Plan {
 
 export interface Offer {
   app: string;
-  install_url: string;
+  /** Нет — скачать приложение сейчас негде, оно есть только у тех, кто успел. */
+  install_url?: string;
   store: string;
   recommended?: boolean;
   foreign_store?: boolean;
@@ -45,6 +46,18 @@ export interface SiteConfig {
   region_guide: RegionGuide;
   checked_at: string;
   legal: { key: string; title: string }[];
+  promo?: Promo;
+}
+
+/** Бонус за покупку: дни акции прибавляются к оплаченным. */
+export interface Promo {
+  title: string;
+  /** Готовые фразы: «30 дней в подарок к любой покупке», «до 3 января включительно». */
+  offer: string;
+  until: string;
+  note: string;
+  ends_at: string;
+  days: Record<string, number>;
 }
 
 export interface LegalDocument {
@@ -77,7 +90,10 @@ export interface Account {
   confirmed: boolean;
 }
 
-export type Me = { signed_in: false } | { signed_in: true; account: Account; access: Access };
+export type Me =
+  | { signed_in: false }
+  /** bonus_spent — бонус действующей акции уже получен. */
+  | { signed_in: true; account: Account; access: Access; bonus_spent?: boolean };
 
 export type ChallengeKind = "email" | "telegram";
 export type Purpose = "login" | "link" | "reauth";
@@ -87,8 +103,11 @@ export interface Challenge {
   kind: ChallengeKind;
   purpose: Purpose;
   email?: string;
+  username?: string;
   bot_url?: string;
   bot_qr?: string[];
+  /** Код сразу отправляет бот, ссылка на него нужна как запасная. */
+  direct?: boolean;
   code_sent: boolean;
   resend_in: number;
   expires_in: number;
@@ -105,6 +124,8 @@ export interface ConnectLink {
   platform: PlatformId;
   app: string;
   import_url?: string;
+  /** Остальные приложения этого устройства, которые открываются по ссылке. */
+  others?: { app: string; import_url: string }[];
   subscription_url: string;
   qr: string[];
   handoff_url: string;
@@ -123,6 +144,8 @@ export interface Checkout {
   days?: number;
   amount_rub?: string;
   expires_at?: string;
+  /** Дни по акции: до оплаты обещанные, после неё начисленные. */
+  bonus_days?: number;
   applied: boolean;
   slow: boolean;
 }

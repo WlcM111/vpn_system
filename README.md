@@ -141,12 +141,12 @@ GitHub Actions · Xray-core · Hysteria2
 
 | | |
 |---|---|
-| Go source | 33 900+ lines across 153 files |
-| Go test code | 17 300+ lines across 75 files |
-| Website | 7 100+ lines of TypeScript and CSS, 3 900+ lines of browser tests |
+| Go source | 35 300+ lines across 159 files |
+| Go test code | 18 700+ lines across 79 files |
+| Website | 7 500+ lines of TypeScript and CSS, 4 400+ lines of browser tests |
 | Services | 7 |
 | Kafka topics | 16 including dead-letter topics |
-| Database migrations | 56 |
+| Database migrations | 60 |
 | Prometheus metrics | 59 |
 
 ## Getting started
@@ -205,20 +205,22 @@ Coverage of the packages that carry logic:
 | `internal/common/ratelimit` | 100.0% | 100.0% |
 | `internal/billing/platega` | 94.7% | 94.7% |
 | `internal/clients` | 94.3% | 94.3% |
-| `internal/webauth` | 28.4% | 83.7% |
-| `internal/web_gateway` | 13.4% | 81.9% |
-| `internal/accounts` | 18.1% | 75.5% |
+| `internal/webauth` | 20.8% | 86.2% |
+| `internal/web_gateway` | 12.1% | 82.4% |
+| `internal/accounts` | 17.1% | 71.6% |
 | `internal/vpn_orchestrator` | 29.2% | 65.1% |
 | `internal/billing` | 9.2% | 54.7% |
-| `internal/user_subscription` | 6.4% | 51.5% |
+| `internal/user_subscription` | 6.3% | 52.6% |
+| `internal/tg_bot_gateway` | 26.2% | 42.9% |
 | `internal/nudges` | 42.1% | 42.1% |
-| `internal/tg_bot_gateway` | 28.3% | 38.5% |
+| `internal/promo` | 34.0% | 34.0% |
 | `internal/crypto_billing` | 7.0% | 7.0% |
 
 The packages that move money and access are dominated by database access, so
-integration tests cover them better than unit tests do. `crypto_billing` is the
-one that still relies on unit tests alone; raising its number is the next step
-rather than a finished one.
+integration tests cover them better than unit tests do. The queries of `promo`
+are exercised by the tests of `user_subscription` and `web_gateway`, which its
+own number does not count. `crypto_billing` is the one that still relies on unit
+tests alone; raising its number is the next step rather than a finished one.
 
 ## Quality gates
 
@@ -270,6 +272,11 @@ lifecycle, node health, payment flow and consumer lag. Health endpoints
   when they were last checked.
 - [Connection help and trial tips](docs/user-messages.md): when the bot writes,
   to whom, and how a message is never sent twice.
+- [Purchase bonus](docs/purchase-bonus.md): extra days on top of a paid plan,
+  set per plan and switched on and off by the owner
+  (`scripts/purchase_bonus.sh`).
+- [Broadcast](docs/broadcast.md): one bot message to every user, resumable and
+  never sent twice (`scripts/broadcast.sh`).
 - [Bonus campaigns](docs/bonus-campaign.md): grant free days to users whose
   access recently ended and send them a bot message — once per user, only to
   them (`scripts/bonus_campaign.sh`).

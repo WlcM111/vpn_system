@@ -19,6 +19,9 @@ import (
 //	POST /stub/telegram/update             — новое событие (тело без update_id)
 //	GET  /stub/telegram/messages?chat_id=N — всё, что бот отправил в чат
 //	POST /stub/telegram/mode?chat_id=N&mode=ok|blocked|drop — ответы чата
+//	POST /stub/telegram/user?chat_id=N&username=имя — сменить имя в Telegram.
+//	Бот узнаёт о смене из следующего сообщения или спросив сам (getChat);
+//	пустое — имени нет
 //	GET  /stub/telegram/rejected           — сообщения, которые Telegram не
 //	принял бы: ошибки разметки, длины и кнопок (markup.go)
 // ---------------------------------------------------------------------------
@@ -37,6 +40,7 @@ type tgStub struct {
 	nextMsg int
 	calls   map[string][]tgCall // chat_id → отправленное
 	modes   map[string]string
+	names   map[string]string // chat_id → нынешнее имя
 	arrived chan struct{}
 	// rejected — сообщения с ошибками: настоящий Telegram их не доставит.
 	rejected []tgRejected
@@ -51,7 +55,8 @@ type tgRejected struct {
 
 func registerTelegram(mux *http.ServeMux) {
 	st := &tgStub{
-		nextUpd: int(time.Now().Unix()), nextMsg: 1000, calls: map[string][]tgCall{}, modes: map[string]string{}, arrived: make(chan struct{}, 1),
+		nextUpd: int(time.Now().Unix()), nextMsg: 1000, calls: map[string][]tgCall{}, modes: map[string]string{},
+		names: map[string]string{}, arrived: make(chan struct{}, 1),
 	}
 	username := env("STUB_BOT_USERNAME", "house_e2e_bot")
 
@@ -68,6 +73,8 @@ func registerTelegram(mux *http.ServeMux) {
 			tgOK(w, map[string]any{"id": 1, "is_bot": true, "first_name": "House", "username": username})
 		case "getUpdates":
 			tgOK(w, st.poll(r))
+		case "getChat":
+			st.getChat(w, r.FormValue("chat_id"))
 		default:
 			st.record(w, r, method)
 		}
@@ -82,6 +89,7 @@ func registerTelegram(mux *http.ServeMux) {
 		st.mu.Lock()
 		upd["update_id"] = json.RawMessage(strconv.Itoa(st.nextUpd))
 		st.nextUpd++
+		st.rememberSender(upd)
 		raw, _ := json.Marshal(upd)
 		st.updates = append(st.updates, raw)
 		st.mu.Unlock()
@@ -89,6 +97,12 @@ func registerTelegram(mux *http.ServeMux) {
 		case st.arrived <- struct{}{}:
 		default:
 		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /stub/telegram/user", func(w http.ResponseWriter, r *http.Request) {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		st.names[r.URL.Query().Get("chat_id")] = r.URL.Query().Get("username")
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /stub/telegram/messages", func(w http.ResponseWriter, r *http.Request) {
@@ -115,6 +129,38 @@ func registerTelegram(mux *http.ServeMux) {
 		st.modes[r.URL.Query().Get("chat_id")] = r.URL.Query().Get("mode")
 		w.WriteHeader(http.StatusNoContent)
 	})
+}
+
+// rememberSender запоминает имя того, кто написал боту или нажал кнопку.
+func (st *tgStub) rememberSender(upd map[string]json.RawMessage) {
+	for _, kind := range []string{"message", "callback_query"} {
+		var body struct {
+			From struct {
+				ID       int64  `json:"id"`
+				Username string `json:"username"`
+			} `json:"from"`
+		}
+		if raw, ok := upd[kind]; ok && json.Unmarshal(raw, &body) == nil && body.From.ID != 0 {
+			st.names[strconv.FormatInt(body.From.ID, 10)] = body.From.Username
+		}
+	}
+}
+
+// getChat отвечает только про тех, кто боту знаком, — как и Telegram.
+func (st *tgStub) getChat(w http.ResponseWriter, chat string) {
+	st.mu.Lock()
+	username, known := st.names[chat]
+	st.mu.Unlock()
+	if !known {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error_code": 400, "description": "Bad Request: chat not found"})
+		return
+	}
+	id, _ := strconv.ParseInt(chat, 10, 64)
+	result := map[string]any{"id": id, "type": "private", "first_name": "Анна"}
+	if username != "" {
+		result["username"] = username
+	}
+	tgOK(w, result)
 }
 
 // poll — getUpdates с ожиданием: возвращает события начиная с offset.

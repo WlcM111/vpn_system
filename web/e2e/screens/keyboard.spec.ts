@@ -136,8 +136,13 @@ test("выбор стрелками: устройство и приложени�
   await page.getByRole("button", { name: "Другое устройство" }).focus();
   await page.keyboard.press("Enter");
   await expect(page.locator(".devices input:checked")).toBeFocused();
+  const app = (name: string) => page.locator(".apps").getByRole("radio", { name, exact: true });
   await page.keyboard.press("ArrowRight");
-  await expect(page.getByRole("heading", { level: 2 }).first()).toHaveText("INCY");
+  await expect(app("INCY"), "рекомендованное для Android").toBeChecked();
   await page.keyboard.press("ArrowRight");
-  await expect(page.getByRole("heading", { level: 2 }).first()).toHaveText("Happ");
+  await expect(app("Happ"), "рекомендованное для Windows").toBeChecked();
+  await app("Happ").focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(app("INCY")).toBeChecked();
+  await expect(app("INCY")).toBeFocused();
 });

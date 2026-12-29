@@ -54,4 +54,8 @@ type TgNotification struct {
 	// NudgeID — запись user_nudges. Такое сообщение бот перед отправкой
 	// перепроверяет и отправляет не больше одного раза (internal/nudges).
 	NudgeID int64 `json:"nudge_id,omitempty"`
+	// SiteRequest — запрос подтверждения с сайта (web_auth_challenges.id).
+	// Получателя находит бот, он же выпускает и отправляет код (internal/webauth):
+	// в самом сообщении ни кода, ни адресата нет, остальные поля не заполняются.
+	SiteRequest string `json:"site_request,omitempty"`
 }

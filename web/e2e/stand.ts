@@ -185,6 +185,18 @@ export class TelegramUser {
     return this.waitFor(`ответ на кнопку «${target.text}»`, match, before);
   }
 
+  /** Меняет имя в Telegram. Бот об этом не знает, пока не спросит или пока человек ему не напишет. */
+  async rename(username: string): Promise<void> {
+    this.username = username;
+    await control(`telegram/user?chat_id=${this.id}&username=${encodeURIComponent(username)}`);
+  }
+
+  /** Код из сообщения, которое бот прислал сам; from — сколько сообщений уже было. */
+  async codeMessage(from: number): Promise<string> {
+    const message = await this.waitFor("код с сайта", /Код: <code>\d{6}</, from);
+    return /\d{6}/.exec(message.text)?.[0] ?? "";
+  }
+
   /** Открывает ссылку вида https://t.me/bot?start=… и возвращает код из ответа. */
   async codeFrom(botUrl: string): Promise<string> {
     const start = new URL(botUrl).searchParams.get("start");
@@ -233,6 +245,8 @@ const expectedNoise = new RegExp(
     "the server responded with a status of (4\\d\\d|50[23])",
     // Firefox: шрифты уже в памяти от прошлой страницы той же вкладки.
     "woff2” preloaded with link preload was not used",
+    // Firefox сообщает, что приложения из ссылки на устройстве нет.
+    "Prevented navigation to “(v2rage|happ|incy|v2raytun|streisand)://",
     // WebKit напоминает о SharedArrayBuffer, который сайту не нужен.
     "not cross-origin isolated because the Cross-Origin-Embedder-Policy",
   ].join("|"),
@@ -256,14 +270,23 @@ export async function loginByEmail(page: Page, email: string, path = "/login"): 
   await expect(page).toHaveURL(/\/app/);
 }
 
-/** Входит через Telegram: имя необязательно. */
-export async function loginByTelegram(page: Page, user: TelegramUser, username = user.username ?? ""): Promise<void> {
+/**
+ * Входит через Telegram. Код приходит сам, если бот знает владельца введённого
+ * имени. byLink — бот его не знает или имени нет: человек открывает ссылку.
+ */
+export async function loginByTelegram(
+  page: Page,
+  user: TelegramUser,
+  { username = user.username ?? "", byLink = false } = {},
+): Promise<void> {
   await page.goto("/login");
   await page.getByRole("radio", { name: "Через Telegram" }).check();
   await page.getByLabel("Имя в Telegram").fill(username);
+  const before = (await user.messages()).length;
   await page.getByRole("button", { name: "Получить код в Telegram" }).click();
-  const code = await user.codeFrom((await page.getByRole("link", { name: "Открыть бота" }).getAttribute("href")) ?? "");
-  await expect(page.getByText("Бот прислал код в Telegram")).toBeVisible();
+  const link = page.getByRole("link", { name: "Открыть бота" });
+  const code = byLink ? await user.codeFrom((await link.getAttribute("href")) ?? "") : await user.codeMessage(before);
+  if (!username) await expect(page.getByText("Бот прислал код в Telegram")).toBeVisible();
   await page.getByLabel("Код из шести цифр").fill(code);
   await expect(page).toHaveURL(/\/app/);
 }
@@ -276,6 +299,22 @@ export async function me(context: BrowserContext) {
     account?: { email?: string; telegram?: { username?: string } };
     access?: { state: string; until?: string; days_left: number; trial_available: boolean; seen?: string };
   };
+}
+
+/**
+ * Попытки открыть приложение, в том числе без нажатия. Самого приложения на
+ * стенде нет, поэтому браузер переход отменяет и сообщает об этом.
+ */
+export function appLaunches(page: Page): string[] {
+  const urls: string[] = [];
+  page.on("requestfailed", (r) => {
+    if (!/^(https?|data|blob):/.test(r.url())) urls.push(r.url());
+  });
+  page.on("console", (m) => {
+    const url = /Prevented navigation to “([^”]+)”/.exec(m.text())?.[1];
+    if (url) urls.push(url);
+  });
+  return urls;
 }
 
 export async function accountByEmail(email: string): Promise<string> {

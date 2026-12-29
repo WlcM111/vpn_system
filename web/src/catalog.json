@@ -111,22 +111,29 @@
         "store": "App Store",
         "foreign_store": true,
         "note": "В российском App Store приложения нет. Есть в США и Казахстане, в остальных странах — проверьте по ссылке.",
-        "direct": false
+        "direct": true
+      },
+      {
+        "app": "v2raytun",
+        "store": "Если уже установлено",
+        "note": "В App Store приложения сейчас нет. Подойдёт, если v2RayTun у вас уже установлен.",
+        "direct": true
       }
     ],
     "linux": [
       {
-        "app": "happ",
-        "install_url": "https://www.happ.su/main",
+        "app": "incy",
+        "install_url": "https://incy.cc/",
         "store": "Сайт разработчика",
         "recommended": true,
         "direct": true
       },
       {
-        "app": "incy",
-        "install_url": "https://incy.cc/",
+        "app": "happ",
+        "install_url": "https://www.happ.su/main",
         "store": "Сайт разработчика",
-        "direct": true
+        "note": "На Linux браузер не открывает Happ сам: подписку нужно добавить вручную.",
+        "direct": false
       }
     ],
     "macos": [
@@ -144,16 +151,17 @@
         "direct": true
       },
       {
-        "app": "v2raytun",
-        "install_url": "https://v2raytun.com/",
-        "store": "Сайт разработчика",
-        "direct": true
-      },
-      {
         "app": "streisand",
         "install_url": "https://streisandapp.com/",
         "store": "Сайт разработчика",
-        "direct": false
+        "note": "Нужен Mac с процессором Apple (M1 или новее). Ставится из App Store, но в российском приложения нет.",
+        "direct": true
+      },
+      {
+        "app": "v2raytun",
+        "store": "Если уже установлено",
+        "note": "В App Store приложения сейчас нет. Подойдёт, если v2RayTun у вас уже установлен.",
+        "direct": true
       }
     ],
     "windows": [
@@ -248,7 +256,7 @@
     ],
     "avoid": "Менять страну необязательно: v2RAGE есть в российском App Store и подходит для House VPN. Смена страны нужна, только если вы хотите именно Happ, INCY или Streisand."
   },
-  "checked_at": "28.12.2026",
+  "checked_at": "29.12.2026",
   "legal": [
     {
       "key": "agreement",

@@ -166,7 +166,7 @@ func (a *App) handleMainMenuChoice(ctx context.Context, chatID int64, state *Cha
 	case btnBuySubscription:
 		state.Step = StepBuyMenu
 		_ = a.stateStore.Set(ctx, chatID, state)
-		a.sendText(chatID, "Выбери действие в разделе оплаты 👇", buyMenuKeyboard())
+		a.sendText(chatID, bonusBanner(a.bonusOffer(ctx, chatID))+"Выбери действие в разделе оплаты 👇", buyMenuKeyboard())
 
 	case btnMySubscription:
 		a.handleMySubscription(ctx, chatID, state)

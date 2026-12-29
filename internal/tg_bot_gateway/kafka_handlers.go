@@ -48,6 +48,9 @@ func (a *App) sendKafkaNotificationToUser(ctx context.Context, n *kafkacontracts
 	if n.NudgeID != 0 {
 		return a.deliverNudge(ctx, n)
 	}
+	if n.SiteRequest != "" {
+		return a.deliverSiteCode(ctx, n.SiteRequest)
+	}
 
 	// n.TelegramID — номер аккаунта. Без привязанного Telegram писать некуда:
 	// человек видит результат на сайте.

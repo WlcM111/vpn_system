@@ -587,6 +587,7 @@ func (s *Service) applyPlategaTransaction(ctx context.Context, orderID string, p
 			AutoRenewEnabled: false,
 			PaidAt:           now,
 			PaymentProvider:  providerPlatega,
+			OrderedAt:        o.CreatedAt,
 		}); err != nil {
 			return err
 		}

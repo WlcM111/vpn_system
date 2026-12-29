@@ -1,7 +1,8 @@
 /**
- * Дом House VPN: семь окон — семь дней пробного периода, свет в окне — доступ.
- * Одна и та же картинка служит заставкой, состоянием в кабинете и знаком.
+ * Дом House VPN: семь окон — неделя доступа, свет в окне — день впереди. Одна и
+ * та же картинка служит заставкой и состоянием в кабинете.
  */
+import { useId } from "react";
 
 interface WindowSpot {
   x: number;
@@ -60,7 +61,7 @@ const inside = [
   />,
 ];
 
-export function House({ lit, className = "", days = false }: { lit: number; className?: string; days?: boolean }) {
+export function House({ lit, className = "" }: { lit: number; className?: string }) {
   return (
     // Дом стоит на земле: если рамка выше рисунка, свободное место остаётся над крышей.
     <svg
@@ -88,13 +89,8 @@ export function House({ lit, className = "", days = false }: { lit: number; clas
         <circle className="house-dark" cx="210" cy="152" r="25" fill="#2b1760" />
         <g className="house-light">
           <circle cx="210" cy="152" r="25" fill="#ffd66b" />
-          {days && (
-            <text x="210" y="165" className="house-day">
-              7
-            </text>
-          )}
         </g>
-        {!days && <path d="M210 127v50M185 152h50" stroke="#3a1f96" strokeWidth="4" />}
+        <path d="M210 127v50M185 152h50" stroke="#3a1f96" strokeWidth="4" />
       </g>
       {WINDOWS.map((w, i) => (
         <g
@@ -107,14 +103,9 @@ export function House({ lit, className = "", days = false }: { lit: number; clas
           <path className="house-dark" d={ARCH} fill="#2b1760" />
           <g className="house-light">
             <path d={ARCH} fill="#ffd66b" />
-            {!days && inside[i]}
-            {days && (
-              <text x="28" y="60" className="house-day">
-                {i + 1}
-              </text>
-            )}
+            {inside[i]}
           </g>
-          {!days && <path d="M28 0v76M0 40h56" stroke="#efe7ff" strokeWidth="4" />}
+          <path d="M28 0v76M0 40h56" stroke="#efe7ff" strokeWidth="4" />
           <rect x="-9" y="77" width="74" height="11" rx="5.5" fill="#8f70ec" />
         </g>
       ))}
@@ -134,15 +125,30 @@ export function House({ lit, className = "", days = false }: { lit: number; clas
   );
 }
 
-/** Знак: дом с открытой дверью, из которой идёт свет. */
+/**
+ * Логотип: дом с трубой и сигналом внутри — тот же, что у бота, но без подписи:
+ * название стоит рядом. Цвета задаёт стиль, на тёмном они светлее. Копии для
+ * писем и значка вкладки — web/public/logo.svg, их делает scripts/build_icons.mjs.
+ */
 export function Mark({ className = "" }: { className?: string }) {
+  const id = useId();
   return (
-    <svg className={`mark ${className}`} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-      <path
-        d="M13.5 2.4a4 4 0 0 1 5 0l11 8.8A4 4 0 0 1 31 14.3V27a5 5 0 0 1-5 5H6a5 5 0 0 1-5-5V14.3a4 4 0 0 1 1.5-3.1z"
-        fill="#5a32d4"
-      />
-      <path d="M11 32V18.5a5 5 0 0 1 10 0V32z" fill="#ffd66b" />
+    <svg className={`mark ${className}`} viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+      <linearGradient id={id} x1="5" y1="34" x2="43" y2="14" gradientUnits="userSpaceOnUse">
+        <stop className="mark-from" />
+        <stop className="mark-to" offset="1" />
+      </linearGradient>
+      <g fill="none" stroke={`url(#${id})`} strokeLinecap="round" strokeLinejoin="round">
+        <path
+          strokeWidth="3.2"
+          d="M4.6 23.4 24 7.6 43.4 23.4M9.2 20.4V37a4 4 0 0 0 4 4h21.6a4 4 0 0 0 4-4V20.4M31.4 13.2V9.2a1.5 1.5 0 0 1 1.5-1.5h2.6A1.5 1.5 0 0 1 37 9.2v8.4"
+        />
+        <path
+          strokeWidth="2.7"
+          d="M20.3 30.8A5 5 0 0 1 27.7 30.8M17 27.7A9.6 9.6 0 0 1 31 27.7M13.6 24.5A14.2 14.2 0 0 1 34.4 24.5"
+        />
+      </g>
+      <circle cx="24" cy="34.2" r="2.1" fill={`url(#${id})`} />
     </svg>
   );
 }

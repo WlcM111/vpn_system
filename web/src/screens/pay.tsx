@@ -77,6 +77,7 @@ export function Pay() {
           {order.amount_rub}&nbsp;₽ <span>за {days(order.days)}</span>
         </p>
       )}
+      {order?.bonus_days && <p className="pay-bonus">+{days(order.bonus_days)} в&nbsp;подарок по акции</p>}
       {error && !order ? (
         error.code === "not_found" ? (
           <Notice title="Такого заказа нет" action={<ButtonLink to="/app/plans">К тарифам</ButtonLink>}>
@@ -151,7 +152,9 @@ function State({
             )
           }
         >
-          Оплата прошла, дни прибавлены к вашему сроку.
+          {order.bonus_days
+            ? `Оплата прошла. К вашему сроку прибавлены оплаченные дни и ещё ${days(order.bonus_days)} в\u00a0подарок.`
+            : "Оплата прошла, дни прибавлены к вашему сроку."}
         </Notice>
       ) : (
         <Notice tone="wait" title="Оплата получена">

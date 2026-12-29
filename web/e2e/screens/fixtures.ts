@@ -1,4 +1,5 @@
 /** Постоянные данные для экранов. Все адреса и ссылки вымышленные. */
+import catalog from "../../src/catalog.json" with { type: "json" };
 import type {
   Access,
   Account,
@@ -131,15 +132,36 @@ export const telegramChallenge: Challenge = {
   resend_in: 0,
   expires_in: 600,
 };
+/** Код отправляет бот — сразу, владельцу введённого имени. */
+export const directChallenge: Challenge = {
+  ...telegramChallenge,
+  username: "anna_petrova",
+  direct: true,
+  code_sent: true,
+  resend_in: 60,
+};
 
 const subscription = "https://sub.example.com/sub/primer-lichnoy-ssylki";
-export const link = (platform: PlatformId, app: string, scheme?: string): ConnectLink => ({
+const schemes: Record<string, string> = {
+  v2rage: "v2rage://import?url=",
+  happ: "happ://add/",
+  incy: "incy://add/",
+  v2raytun: "v2raytun://import/",
+  streisand: "streisand://import/",
+};
+/** Ссылки, которые открывают приложения этого устройства; Happ на Linux так не умеет. */
+const importUrls = (platform: PlatformId) =>
+  catalog.offers[platform]
+    .filter((o) => platform !== "linux" || o.app !== "happ")
+    .map((o) => ({ app: o.app, import_url: `${schemes[o.app]}${encodeURIComponent(subscription)}` }));
+export const link = (platform: PlatformId, app: string): ConnectLink => ({
   platform,
   app,
-  ...(scheme ? { import_url: `${scheme}${encodeURIComponent(subscription)}` } : {}),
+  ...importUrls(platform).find((o) => o.app === app),
+  others: importUrls(platform).filter((o) => o.app !== app),
   subscription_url: subscription,
   qr: QR,
-  handoff_url: "https://house.example.com/connect#t=primer",
+  handoff_url: "https://house.example.com/connect#t=primer&other",
   handoff_qr: QR,
   until: at(7),
 });

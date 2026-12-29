@@ -71,7 +71,6 @@ const actions: Record<string, (page: Page) => Promise<void>> = {
     await page.getByRole("link", { name: "Настройки", exact: true }).click();
   },
   "/app/connect": async (page) => {
-    await page.locator("summary", { hasText: "Другие приложения" }).click();
     await page.locator(".apps label").nth(1).click();
     await page.locator("summary", { hasText: "Добавить вручную" }).click();
     await page.getByRole("button", { name: "Показать ссылку" }).click();

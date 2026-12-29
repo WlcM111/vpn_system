@@ -1,19 +1,21 @@
 // Package clients — единый каталог приложений для бота и сайта: где скачать,
 // в каких магазинах приложение есть и как передать ему подписку.
 //
-// Ссылки и схемы проверены по первоисточникам 28.12.2026 (магазины — через
+// Ссылки и схемы проверены по первоисточникам 29.12.2026: магазины — через
 // карточки и API App Store для России, США и Казахстана, Google Play — для
-// России). Таблица проверок — docs/clients.md. Меняя запись, обновите и её.
+// России; схемы — по документации и по самим официальным сборкам. Таблица
+// проверок — docs/clients.md. Меняя запись, обновите и её.
 package clients
 
 import (
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 )
 
 // CheckedAt — дата последней сверки каталога с магазинами и документацией.
-const CheckedAt = "28.12.2026"
+const CheckedAt = "29.12.2026"
 
 // Platform — устройство пользователя.
 type Platform string
@@ -57,6 +59,9 @@ type App struct {
 	scheme string
 	// encode — схема ждёт адрес, закодированный целиком.
 	encode bool
+	// unlinked — где официальная сборка не регистрирует свою схему в системе:
+	// ссылка из браузера её не откроет, импорт вручную.
+	unlinked []Platform
 	// Manual — шаги импорта, если ссылка из браузера не сработала.
 	Manual []string `json:"manual"`
 }
@@ -68,8 +73,13 @@ type App struct {
 //	v2RayTun  https://docs.v2raytun.com/deep-link — v2raytun://import/<адрес>
 //	Happ      документация подтверждает импорт подписки диплинком, но вид ссылки
 //	          не публикует; happ://add/<адрес> использует страница подписки
-//	          Remnawave (github.com/remnawave/subscription-page, app-config.json)
-//	Streisand описания схемы у разработчика нет — только ручной импорт
+//	          Remnawave (github.com/remnawave/subscription-page, app-config.json).
+//	          Сборки для Android, Windows и Mac эту схему регистрируют, а пакет
+//	          для Linux (4.8.17) — нет
+//	Streisand описания схемы у разработчика нет; streisand://import/<адрес>
+//	          используют страница подписки Remnawave (тот же app-config.json) и
+//	          документация панели Marzban. На Mac это то же приложение, что и на
+//	          iPhone
 var apps = map[string]App{
 	"v2rage": {
 		Key: "v2rage", Name: "v2RAGE", scheme: "v2rage://import?url=", encode: true,
@@ -88,7 +98,7 @@ var apps = map[string]App{
 		},
 	},
 	"happ": {
-		Key: "happ", Name: "Happ", scheme: "happ://add/",
+		Key: "happ", Name: "Happ", scheme: "happ://add/", unlinked: []Platform{Linux},
 		Manual: []string{
 			"Откройте Happ и нажмите «+» в правом верхнем углу.",
 			"Выберите «Добавить из буфера обмена».",
@@ -104,7 +114,7 @@ var apps = map[string]App{
 		},
 	},
 	"streisand": {
-		Key: "streisand", Name: "Streisand",
+		Key: "streisand", Name: "Streisand", scheme: "streisand://import/",
 		Manual: []string{
 			"Откройте Streisand и нажмите «+».",
 			"Выберите импорт из буфера обмена (Import from Clipboard).",
@@ -119,8 +129,9 @@ func Lookup(key string) (App, bool) {
 	return a, ok
 }
 
-// DirectImport — приложение умеет принимать подписку по ссылке.
-func (a App) DirectImport() bool { return a.scheme != "" }
+// DirectImport — на этой платформе ссылка открывает приложение и передаёт ему
+// подписку.
+func (a App) DirectImport(p Platform) bool { return a.scheme != "" && !slices.Contains(a.unlinked, p) }
 
 // SubscriptionURL добавляет к ссылке подписки подсказку о приложении: сервер
 // выдаёт под него формат маршрутизации и параметры профилей.
@@ -128,8 +139,8 @@ func (a App) SubscriptionURL(link string) string { return link + "?c=" + a.Key }
 
 // ImportURL — ссылка, которая открывает приложение и передаёт ему подписку.
 // Пустая строка — только ручной импорт.
-func (a App) ImportURL(link string) string {
-	if a.scheme == "" {
+func (a App) ImportURL(p Platform, link string) string {
+	if !a.DirectImport(p) {
 		return ""
 	}
 	sub := a.SubscriptionURL(link)
@@ -142,8 +153,9 @@ func (a App) ImportURL(link string) string {
 // Offer — приложение на конкретной платформе.
 type Offer struct {
 	App string `json:"app"`
-	// InstallURL — карточка официального магазина или сайт разработчика.
-	InstallURL string `json:"install_url"`
+	// InstallURL — карточка официального магазина или сайт разработчика. Пусто —
+	// скачать приложение сейчас негде, но тем, у кого оно есть, оно подходит.
+	InstallURL string `json:"install_url,omitempty"`
 	// Store — что откроется: «App Store», «Google Play», «сайт разработчика».
 	Store string `json:"store"`
 	// Recommended — предлагается первым.
@@ -159,8 +171,12 @@ const (
 	storeApple  = "App Store"
 	storeGoogle = "Google Play"
 	storeSite   = "Сайт разработчика"
+	storeNone   = "Если уже установлено"
 
 	noteForeign = "В российском App Store приложения нет. Есть в США и Казахстане, в остальных странах\u00a0— проверьте по ссылке."
+	// noteGone — из App Store приложение убрали, другого места загрузки у
+	// разработчика нет. У тех, кто его установил, оно остаётся.
+	noteGone = "В App Store приложения сейчас нет. Подойдёт, если v2RayTun у вас уже установлен."
 )
 
 // Offers возвращает приложения для платформы в порядке показа. Адреса сайтов
@@ -183,6 +199,7 @@ func Offers(p Platform) []Offer {
 				InstallURL: "https://apps.apple.com/us/app/incy/id6756943388"},
 			{App: "streisand", Store: storeApple, ForeignStore: true, Note: noteForeign,
 				InstallURL: "https://apps.apple.com/us/app/streisand/id6450534064"},
+			{App: "v2raytun", Store: storeNone, Note: noteGone},
 		}
 	case Android:
 		return []Offer{
@@ -203,13 +220,15 @@ func Offers(p Platform) []Offer {
 		return []Offer{
 			{App: "happ", Store: storeSite, InstallURL: happ, Recommended: true},
 			{App: "incy", Store: storeSite, InstallURL: incy},
-			{App: "v2raytun", Store: storeSite, InstallURL: v2raytun},
-			{App: "streisand", Store: storeSite, InstallURL: streisand},
+			{App: "streisand", Store: storeSite, InstallURL: streisand,
+				Note: "Нужен Mac с процессором Apple (M1 или новее). Ставится из App Store, но в российском приложения нет."},
+			{App: "v2raytun", Store: storeNone, Note: noteGone},
 		}
 	case Linux:
 		return []Offer{
-			{App: "happ", Store: storeSite, InstallURL: happ, Recommended: true},
-			{App: "incy", Store: storeSite, InstallURL: incy},
+			{App: "incy", Store: storeSite, InstallURL: incy, Recommended: true},
+			{App: "happ", Store: storeSite, InstallURL: happ,
+				Note: "На Linux браузер не открывает Happ сам: подписку нужно добавить вручную."},
 		}
 	}
 	return nil

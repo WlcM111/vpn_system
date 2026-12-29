@@ -2,9 +2,11 @@
 import { createHash } from "node:crypto";
 import type { Page } from "@playwright/test";
 import catalog from "../../src/catalog.json" with { type: "json" };
+import type { ConnectLink, PlatformId } from "../../src/lib/types.ts";
 import { ignoreAppLinks } from "../screens/screens.ts";
 import {
   accountByEmail,
+  appLaunches,
   expect,
   loginByEmail,
   newAddress,
@@ -21,7 +23,15 @@ const schemes: Record<string, RegExp> = {
   happ: /^happ:\/\/add\//,
   incy: /^incy:\/\/add\//,
   v2raytun: /^v2raytun:\/\/import\//,
+  streisand: /^streisand:\/\/import\//,
 };
+/** Официальный пакет Happ для Linux не регистрирует свою схему: только вручную. */
+const byLink = (platform: string, app: string) => `${platform}/${app}` !== "linux/happ";
+const isPhone = (platform: string) => platform === "ios" || platform === "android";
+const appChoice = (page: Page, name: string) => page.locator(".apps").getByRole("radio", { name, exact: true });
+/** Пока личная ссылка загружается, на этом месте кнопка ожидания, а не ссылка. */
+const connectButton = (page: Page) =>
+  page.locator(".connect-go").getByRole("link", { name: "Подключить", exact: true });
 
 /** Новый аккаунт с пробным периодом и выданным доступом на узле. */
 async function withAccess(page: Page, name = "connect"): Promise<string> {
@@ -49,45 +59,43 @@ async function feed(url: string): Promise<{ status: number; body: string }> {
   return { status: r.status, body: /^[A-Za-z0-9+/=\s]+$/.test(raw) ? Buffer.from(raw, "base64").toString() : raw };
 }
 
-test("у каждого устройства — своё приложение, рабочая ссылка и ручной путь", async ({ page }) => {
+test("у каждого устройства — свои приложения, и для каждого есть рабочая ссылка и ручной путь", async ({ page }) => {
   await ignoreAppLinks(page);
+  const links = new Map<string, ConnectLink>();
+  page.on("response", async (r) => {
+    if (!r.url().endsWith("/api/access/link") || !r.ok()) return;
+    const link = (await r.json()) as ConnectLink;
+    links.set(`${link.platform}/${link.app}`, link);
+  });
   await withAccess(page);
   await page.goto("/app/connect");
   await page.locator(".devices").waitFor();
-  for (const platform of catalog.platforms) {
-    const radio = page.locator(".devices").getByRole("radio", { name: platform.title, exact: true });
+  for (const { id: platform, title } of catalog.platforms as { id: PlatformId; title: string }[]) {
+    const radio = page.locator(".devices").getByRole("radio", { name: title, exact: true });
     if (!(await radio.isVisible())) await page.getByRole("button", { name: "Другое устройство" }).click();
     await radio.check();
-    for (const offer of catalog.offers[platform.id as keyof typeof catalog.offers]) {
+    const offers = catalog.offers[platform];
+    for (const offer of offers) {
+      const what = `${platform}/${offer.app}`;
       const app = catalog.apps[offer.app as keyof typeof catalog.apps];
-      const others = page.locator("details", { has: page.locator("summary", { hasText: "Другие приложения" }) });
-      if ((await others.getAttribute("open")) === null) await others.locator("summary").click();
-      const [answer] = await Promise.all([
-        page
-          .waitForResponse(
-            (r) => r.url().endsWith("/api/access/link") && r.request().postDataJSON().app === offer.app,
-            {
-              timeout: 3_000,
-            },
-          )
-          .catch(() => null),
-        page
-          .locator(".apps")
-          .getByRole("radio", { name: new RegExp(`^${app.name}`) })
-          .check(),
-      ]);
-      await expect(page.getByRole("heading", { name: app.name, exact: true })).toBeVisible();
+      await appChoice(page, app.name).check();
+      const link = await until(`ссылка ${what}`, async () => links.get(what));
+
       const install = page.getByRole("link", { name: `Установить ${app.name}` });
-      expect(await install.getAttribute("href")).toMatch(/^https:\/\//);
-      if (!answer) continue; // приложение уже было выбрано
-      const link = (await answer.json()) as { import_url?: string; subscription_url: string };
-      const scheme = schemes[offer.app];
-      if (scheme) {
-        expect(link.import_url).toMatch(scheme);
-        expect(decodeURIComponent(link.import_url ?? "")).toContain(link.subscription_url);
-      } else {
-        expect(link.import_url, `${app.name}: только ручной импорт`).toBeUndefined();
-      }
+      if (offer.install_url) await expect(install.first()).toHaveAttribute("href", offer.install_url);
+      else await expect(install, "скачать негде — кнопки нет").toHaveCount(0);
+
+      const opens = (url: string | undefined, key: string) => {
+        expect(url, what).toMatch(schemes[key] ?? /^$/);
+        expect(decodeURIComponent(url ?? ""), what).toContain(link.subscription_url.split("?")[0]);
+      };
+      if (byLink(platform, offer.app)) opens(link.import_url, offer.app);
+      else expect(link.import_url, `${what}: только ручной импорт`).toBeUndefined();
+      // Ссылки на остальные приложения: пригодятся, если это не откроется.
+      const rest = offers.map((o) => o.app).filter((key) => key !== offer.app && byLink(platform, key));
+      expect((link.others ?? []).map((o) => o.app)).toEqual(rest);
+      for (const o of link.others ?? []) opens(o.import_url, o.app);
+
       const got = await feed(link.subscription_url);
       expect(got.status).toBe(200);
       expect(got.body).toContain("vless://");
@@ -96,15 +104,40 @@ test("у каждого устройства — своё приложение, 
   }
 });
 
+test("приложение не открылось: страница предлагает установить его, открыть другое или добавить вручную", async ({
+  page,
+}) => {
+  await ignoreAppLinks(page, false);
+  await withAccess(page);
+  await page.goto("/app/connect");
+  await connectButton(page).click();
+  const stuck = page.locator(".connect-stuck");
+  await expect(stuck.getByText("Приложение не открылось")).toBeVisible();
+  await expect(stuck).toBeInViewport();
+  await expect(page.getByText("Ждём подключения"), "неудача не выдаётся за успех").toBeHidden();
+  await expect(stuck.getByRole("link", { name: /^Установить/ })).toHaveAttribute("href", /^https:/);
+
+  // Другое приложение открывается тем же нажатием, и страница переходит на него.
+  const other = stuck.locator(".connect-others a").first();
+  const name = (await other.textContent()) ?? "";
+  await other.click();
+  await expect(appChoice(page, name)).toBeChecked();
+  await expect(stuck.getByText(`Скорее всего, ${name} на этом устройстве не установлен.`)).toBeVisible();
+  await stuck.getByRole("button", { name: "добавьте подписку вручную" }).click();
+  await expect(page.getByRole("button", { name: "Скопировать ссылку" })).toBeVisible();
+  await expect(stuck).toBeHidden();
+  await expect(page.getByText("Ждём подключения")).toBeVisible();
+
+  // Выбор помнится: в следующий раз кнопка сразу открывает нужное приложение.
+  await page.reload();
+  await expect(appChoice(page, name)).toBeChecked();
+});
+
 test("нажатие не выдаётся за успех: отметка появляется, только когда сервер увидел трафик", async ({ page }) => {
   await ignoreAppLinks(page);
   const email = await withAccess(page);
   await page.goto("/app/connect");
-  const own = page.locator(".connect-go");
-  await expect(own.getByText("Подключить", { exact: true })).toBeVisible();
-  if (await own.getByRole("link", { name: "Подключить", exact: true }).isVisible())
-    await own.getByRole("link", { name: "Подключить", exact: true }).click();
-  else await own.getByRole("button", { name: "Подключить", exact: true }).click();
+  await connectButton(page).click();
   await expect(page.getByText("Ждём подключения")).toBeVisible();
   await page.waitForTimeout(6_000);
   await expect(page.getByText("VPN работает")).toBeHidden();
@@ -153,6 +186,7 @@ test("перевыпуск: прежняя ссылка перестаёт ра�
 
 test("из бота: устройство → приложение → «Подключить» → та же подписка, что на сайте", async ({ page }) => {
   await ignoreAppLinks(page);
+  const launches = appLaunches(page);
   const user = new TelegramUser();
   await user.ask("/start", (m) => m.buttons.length > 0);
   await user.ask("✨ Пробный период", (m) => m.buttons.some((b) => /Подключить/.test(b.text)));
@@ -173,13 +207,26 @@ test("из бота: устройство → приложение → «Под�
 
     // Кнопка открывает сайт без входа и сразу на выбранном приложении.
     await page.goto("about:blank");
+    launches.length = 0;
     await page.goto(connect);
-    await expect(page.getByRole("heading", { name: app.name, exact: true })).toBeVisible();
-    expect(
-      await page.getByRole("link", { name: `Установить ${app.name}` }).getAttribute("href"),
+    await expect(appChoice(page, app.name)).toBeChecked();
+    await expect(
+      page.getByRole("link", { name: `Установить ${app.name}` }).first(),
       "та же ссылка, что в боте",
-    ).toBe(install);
+    ).toHaveAttribute("href", install ?? "");
     await expect(page).toHaveURL(/\/connect$/); // билет убран из адреса
+    const here = await page.evaluate(() => (/iPhone/.test(navigator.userAgent) ? "ios" : "windows"));
+    if (here === platform.id || (!isPhone(here) && !isPhone(platform.id))) {
+      // «Подключить» уже нажали в боте: приложение открывается само, один раз.
+      await until(`${app.name} открывается без второго нажатия`, async () => launches.length);
+      expect(launches).toHaveLength(1);
+      expect(launches[0]).toMatch(schemes[offer?.app ?? ""] ?? /^$/);
+      await expect(page.getByText("Приложение не открылось"), "браузер мог не разрешить").toBeHidden();
+    } else {
+      // Страница открыта не на том устройстве, для которого ссылка.
+      await expect(connectButton(page)).toBeHidden();
+      expect(launches).toEqual([]);
+    }
     const url = await personalLink(page);
     const [token] = await sql<{ token: string }>(
       "SELECT token FROM subscription_tokens WHERE telegram_id = $1",
@@ -187,9 +234,35 @@ test("из бота: устройство → приложение → «Под�
     );
     expect(url).toContain(token?.token ?? "нет токена");
   }
-  // Повторное открытие и перезагрузка страницы не ломают подключение.
+  // Повторное открытие и перезагрузка страницы не ломают подключение и не
+  // открывают приложение снова.
+  launches.length = 0;
   await page.reload();
   await expect(page.locator("summary", { hasText: "Добавить вручную" })).toBeVisible();
+  await page.waitForTimeout(1_000);
+  expect(launches).toEqual([]);
+});
+
+test("QR-код и адрес для другого устройства: страница открывается без входа и ничего не запускает сама", async ({
+  page,
+  browser,
+  address,
+}) => {
+  await ignoreAppLinks(page);
+  await withAccess(page);
+  const answer = page.waitForResponse((r) => r.url().endsWith("/api/access/link"));
+  await page.goto("/app/connect");
+  const { handoff_url } = (await (await answer).json()) as ConnectLink;
+  expect(handoff_url, "личной ссылки в адресе нет").not.toContain("/sub/");
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, extraHTTPHeaders: { "X-Test-IP": address } });
+  const phone = await context.newPage();
+  const launches = appLaunches(phone);
+  await phone.goto(handoff_url);
+  await expect(phone.locator("summary", { hasText: "Добавить вручную" })).toBeVisible();
+  await expect(phone).toHaveURL(/\/connect$/);
+  await phone.waitForTimeout(1_000);
+  expect(launches).toEqual([]);
+  await context.close();
 });
 
 test("билет из бота: чужие приложения и подделка не проходят, срок ограничен", async ({ page, request }) => {

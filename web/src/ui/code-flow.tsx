@@ -89,15 +89,9 @@ function StartStep({
   started,
   onConfirmRequired,
 }: Props & { value: string; setValue: (v: string) => void; started: (c: Challenge) => void }) {
+  const { bot } = useConfig();
   const { act, busy, error } = useAction(async () => {
-    const body =
-      purpose === "reauth"
-        ? { kind }
-        : kind === "email"
-          ? { email: value }
-          : purpose === "login"
-            ? { username: value }
-            : {};
+    const body = purpose === "reauth" ? { kind } : kind === "email" ? { email: value } : { username: value };
     try {
       started(await api<Challenge>(startPath[purpose][kind], body));
     } catch (e) {
@@ -127,7 +121,7 @@ function StartStep({
           error={fieldError}
         />
       )}
-      {purpose === "login" && kind === "telegram" && (
+      {purpose !== "reauth" && kind === "telegram" && (
         <Field
           label="Имя в Telegram"
           name="username"
@@ -138,13 +132,11 @@ function StartStep({
           value={value}
           onChange={(e) => setValue(e.target.value)}
           error={fieldError}
-          hint="Можно с @ и без. Если имени нет или вы его не помните, оставьте поле пустым: владельца проверит бот."
+          hint={`Код сразу придёт в чат с ботом @${bot}. Если имени в Telegram нет, оставьте поле пустым.`}
         />
       )}
       {purpose === "reauth" && kind === "email" && <p>Отправим код на {knownEmail}.</p>}
-      {purpose !== "login" && kind === "telegram" && (
-        <p>Откройте бота, он пришлёт одноразовый код. Введите его здесь, в этом же браузере.</p>
-      )}
+      {purpose === "reauth" && kind === "telegram" && <p>Отправим код в ваш Telegram, в чат с ботом @{bot}.</p>}
       {error && !fieldError && <Notice tone="error">{error.message}</Notice>}
       <Button type="submit" busy={busy} wide>
         {kind === "email" ? "Получить код" : "Получить код в Telegram"}
@@ -166,6 +158,7 @@ function CodeStep({
   const [code, setCode] = useState("");
   const field = useRef<HTMLInputElement>(null);
   const waitingBot = kind === "telegram" && !challenge.code_sent;
+  const direct = challenge.direct === true;
 
   const verify = useAction(async (entered: string) => {
     try {
@@ -244,6 +237,17 @@ function CodeStep({
         <p>
           Код отправлен на <b className="break">{challenge.email}</b>. Если письма нет, проверьте папку «Спам».
         </p>
+      ) : direct ? (
+        <p>
+          Код придёт в Telegram
+          {challenge.username && (
+            <>
+              {" "}
+              <b className="break">@{challenge.username}</b>
+            </>
+          )}
+          , в чат с ботом <b className="break">@{bot}</b>. Обычно это занимает несколько секунд.
+        </p>
       ) : (
         <TelegramSteps challenge={challenge} bot={bot} />
       )}
@@ -255,7 +259,7 @@ function CodeStep({
         inputMode="numeric"
         autoComplete="one-time-code"
         placeholder="000000"
-        autoFocus={kind === "email"}
+        autoFocus={kind === "email" || direct}
         value={code}
         onChange={(e) => change(e.target.value)}
         error={verify.error?.code === "wrong_code" ? verify.error.message : undefined}
@@ -266,16 +270,38 @@ function CodeStep({
         {purpose === "login" ? "Войти" : purpose === "link" ? "Привязать" : "Подтвердить"}
       </Button>
       <div className="code-more">
-        {kind === "email" && (
+        {(kind === "email" || direct) && (
           <Button tone="quiet" busy={resend.busy} disabled={wait > 0} onClick={() => void resend.act()}>
             {wait > 0 ? `Отправить ещё раз через ${clock(wait)}` : "Отправить ещё раз"}
           </Button>
         )}
         <Button tone="quiet" onClick={restart}>
-          {kind === "email" && purpose !== "reauth" ? "Изменить почту" : "Начать заново"}
+          {purpose === "reauth" || (kind === "telegram" && !direct)
+            ? "Начать заново"
+            : kind === "email"
+              ? "Изменить почту"
+              : "Изменить имя"}
         </Button>
       </div>
+      {direct && challenge.bot_url && <NoMessage challenge={challenge} />}
     </form>
+  );
+}
+
+/**
+ * Код отправлен по имени, но мог и не дойти: первым написать незнакомому
+ * человеку Telegram боту не разрешает, а остановленному — тоже. Дошло ли
+ * сообщение, сервер не говорит, поэтому запасной путь показан всегда.
+ */
+function NoMessage({ challenge }: { challenge: Challenge }): ReactNode {
+  return (
+    <div className="no-message">
+      <p>
+        <b>Сообщения нет?</b> {challenge.username && "Проверьте имя. "}Если вы ещё не пользовались ботом или остановили
+        его, откройте его и нажмите «Запустить» (Start)&nbsp;— код придёт сразу.
+      </p>
+      <BotLink challenge={challenge} tone="plain" />
+    </div>
   );
 }
 
@@ -293,8 +319,16 @@ function TelegramSteps({ challenge, bot }: { challenge: Challenge; bot: string }
         Откройте бота <b>@{bot}</b> и нажмите «Запустить» (Start). Он пришлёт код&nbsp;— введите его ниже, в этом же
         браузере.
       </p>
+      <BotLink challenge={challenge} tone="main" />
+    </div>
+  );
+}
+
+function BotLink({ challenge, tone }: { challenge: Challenge; tone: "main" | "plain" }): ReactNode {
+  return (
+    <>
       {challenge.bot_url && (
-        <ButtonOut href={challenge.bot_url} target="_blank" icon="plane" wide>
+        <ButtonOut href={challenge.bot_url} target="_blank" icon="plane" tone={tone} wide>
           Открыть бота
         </ButtonOut>
       )}
@@ -306,6 +340,6 @@ function TelegramSteps({ challenge, bot }: { challenge: Challenge; bot: string }
           </div>
         </More>
       )}
-    </div>
+    </>
   );
 }

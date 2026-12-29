@@ -21,9 +21,19 @@ const config = {
   offers: Object.fromEntries(
     Object.entries(catalog.offers).map(([platform, offers]) => [
       platform,
-      offers.map((o) => ({ ...o, install_url: `{{install:${platform}:${o.app}}}` })),
+      offers.map((o) => (o.install_url ? { ...o, install_url: `{{install:${platform}:${o.app}}}` } : o)),
     ]),
   ),
+};
+// Во время акции у страниц другая разметка: готовятся оба варианта, а сервер
+// выбирает нужный (pages/ или pages/promo/).
+const promo = {
+  title: "{{promo:title}}",
+  offer: "{{promo:offer}}",
+  until: "{{promo:until}}",
+  note: "{{promo:note}}",
+  ends_at: "",
+  days: Object.fromEntries(catalog.plans.map((p) => [p.code, `{{promo:${p.code}}}`])),
 };
 const document = { key: "{{document_key}}", title: "{{document_title}}", html: "{{document_html}}" };
 
@@ -40,10 +50,17 @@ const pages = [
 
 const template = await readFile(path.join(dist, "index.html"), "utf8");
 await rm(path.join(dist, "index.html"));
-await mkdir(path.join(dist, "pages"), { recursive: true });
+await mkdir(path.join(dist, "pages", "promo"), { recursive: true });
 const attribute = (s) => s.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
-for (const page of pages) {
-  const { html, title, description } = render(page.url, { config, ...(page.document ? { document } : {}) });
+const variants = pages.flatMap((page) => [
+  { ...page, config },
+  { ...page, file: `promo/${page.file}`, config: { ...config, promo } },
+]);
+for (const page of variants) {
+  const { html, title, description } = render(page.url, {
+    config: page.config,
+    ...(page.document ? { document } : {}),
+  });
   const out = template
     .replace("<!--title-->", () => attribute(title))
     .replace("<!--meta-->", () =>
@@ -67,4 +84,4 @@ for (const entry of await readdir(dist, { recursive: true, withFileTypes: true }
   await writeFile(`${file}.br`, brotliCompressSync(body, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } }));
 }
 await rm(path.join(root, "dist-ssr"), { recursive: true });
-console.log(`prerendered ${pages.length} pages`);
+console.log(`prerendered ${variants.length} pages`);

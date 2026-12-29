@@ -390,6 +390,7 @@ func (s *Service) ProcessWebhook(ctx context.Context, raw []byte, fingerprint st
 		AutoRenewEnabled: false,
 		PaidAt:           paidAt,
 		PaymentProvider:  string(kafkacontracts.BillingPaymentProviderCryptoBot),
+		OrderedAt:        inv.CreatedAt,
 	}); err != nil {
 		return err
 	}

@@ -83,6 +83,9 @@ type meView struct {
 	SignedIn bool         `json:"signed_in"`
 	Account  *accountView `json:"account,omitempty"`
 	Access   *accessView  `json:"access,omitempty"`
+	// BonusSpent — бонус действующей акции аккаунт уже получил: предлагать его
+	// снова нельзя.
+	BonusSpent bool `json:"bonus_spent,omitempty"`
 }
 
 type accountView struct {
@@ -122,7 +125,13 @@ func (a *App) handleMe(r *request) (any, error) {
 			return nil, fmt.Errorf("load telegram profile: %w", err)
 		}
 	}
-	return meView{SignedIn: true, Account: view, Access: access}, nil
+	out := meView{SignedIn: true, Account: view, Access: access}
+	if terms := a.promo.Load(); terms != nil {
+		if out.BonusSpent, err = terms.Spent(ctx, a.pool, acc.ID); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // ---------------------------------------------------------------------------

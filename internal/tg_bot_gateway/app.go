@@ -215,6 +215,8 @@ func (a *App) Run() error {
 	}
 
 	go a.cleanupChatLocks(a.ctx)
+	go a.checkNamesLoop(a.ctx)
+	go a.broadcastLoop(a.ctx)
 
 	// Внутренний HTTP-эндпоинт массовой рассылки (только 127.0.0.1, по токену).
 	// Если BROADCAST_TOKEN не задан — эндпоинт не поднимается.

@@ -104,7 +104,9 @@ func connectAppScreen(p clients.Platform, o clients.Offer, access accessState, c
 	}
 
 	var s screen
-	s.row(urlButton("⬇️ Установить: "+o.Store, o.InstallURL))
+	if o.InstallURL != "" {
+		s.row(urlButton("⬇️ Установить: "+o.Store, o.InstallURL))
+	}
 	if !access.Active {
 		sb.WriteString("Установите приложение, а затем откройте доступ — без него подключиться нельзя.")
 		if !access.TrialUsed {
@@ -112,14 +114,19 @@ func connectAppScreen(p clients.Platform, o clients.Offer, access accessState, c
 		}
 		s.row(actionButton("💳 Выбрать тариф", kafkacontracts.TgActionBuy))
 	} else {
-		sb.WriteString("1. Установите приложение.\n")
-		sb.WriteString("2. Вернитесь сюда и нажмите «Подключить».\n")
-		if app.DirectImport() && connectURL != "" {
-			sb.WriteString("3. Подтвердите добавление подписки в приложении и включите VPN.\n")
-		} else {
-			sb.WriteString("3. Добавьте подписку по шагам и включите VPN.\n")
+		steps := []string{"Установите приложение.", "Вернитесь сюда и нажмите «Подключить»."}
+		if o.InstallURL == "" {
+			steps = []string{"Нажмите «Подключить»."}
 		}
-		sb.WriteString("\nПриложение уже установлено? Сразу нажимайте «Подключить».")
+		if app.DirectImport(p) && connectURL != "" {
+			steps = append(steps, "Подтвердите добавление подписки в приложении и включите VPN.")
+		} else {
+			steps = append(steps, "Добавьте подписку по шагам и включите VPN.")
+		}
+		for i, step := range steps {
+			fmt.Fprintf(&sb, "%d. %s\n", i+1, step)
+		}
+		fmt.Fprintf(&sb, "\n%s уже установлен? Сразу нажимайте «Подключить». Стоит другое приложение? Выберите его в «Других приложениях»: кнопка открывает только выбранное.", app.Name)
 		if connectURL != "" {
 			s.row(urlButton("🔌 Подключить", connectURL))
 			s.row(dataButton("📋 Добавить вручную", "c:l:"+o.App))
@@ -134,7 +141,7 @@ func connectAppScreen(p clients.Platform, o clients.Offer, access accessState, c
 
 func connectOthersScreen(p clients.Platform) screen {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s\n\nС House VPN работают эти приложения. Установите любое одно:\n\n", platformTitle(p))
+	fmt.Fprintf(&sb, "%s\n\nС House VPN работают эти приложения. Выберите то, что уже стоит, или установите любое одно:\n\n", platformTitle(p))
 	var s screen
 	foreign := false
 	for _, o := range clients.Offers(p) {
@@ -145,6 +152,8 @@ func connectOthersScreen(p clients.Platform) screen {
 			sb.WriteString(" — рекомендуем")
 		case o.ForeignStore:
 			sb.WriteString(" — нет в российском App Store")
+		case o.InstallURL == "":
+			sb.WriteString(" — если уже установлен")
 		}
 		sb.WriteString("\n")
 		foreign = foreign || o.ForeignStore

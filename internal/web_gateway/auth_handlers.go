@@ -25,12 +25,13 @@ import (
 
 var (
 	errEmail     = &apiError{Status: 400, Code: "invalid_email", Message: "Проверьте адрес почты: он должен выглядеть как name@example.com."}
-	errUsername  = &apiError{Status: 400, Code: "invalid_username", Message: "Имя в Telegram состоит из латинских букв, цифр и подчёркиваний. Можно оставить поле пустым."}
+	errUsername  = &apiError{Status: 400, Code: "invalid_username", Message: "Имя в Telegram начинается с латинской буквы и состоит из букв, цифр и подчёркиваний. Его видно в настройках Telegram."}
 	errMail      = &apiError{Status: 502, Code: "mail_failed", Message: "Не получилось отправить письмо. Попробуйте ещё раз через минуту или войдите через Telegram."}
 	errMailLimit = &apiError{Status: 429, Code: "mail_limit", Message: "На этот адрес уже отправлено много писем. Подождите час или войдите через Telegram."}
 	errGone      = &apiError{Status: 410, Code: "challenge_gone", Message: "Запрос устарел или начат в другом браузере. Начните заново."}
 	errWrongCode = &apiError{Status: 400, Code: "wrong_code", Message: "Код не подошёл."}
 	errNoTries   = &apiError{Status: 410, Code: "no_attempts", Message: "Попытки закончились. Запросите новый код."}
+	errCodeLimit = &apiError{Status: 429, Code: "telegram_limit", Message: "На это имя уже отправлено много кодов. Откройте бота по ссылке: он пришлёт код сразу."}
 	errTooSoon   = &apiError{Status: 429, Code: "too_soon", Message: "Новый код можно запросить чуть позже."}
 	errReauth    = &apiError{Status: 403, Code: "confirm_required", Message: "Подтвердите, что это вы: пришлём код."}
 	errHasEmail  = &apiError{Status: 409, Code: "email_exists", Message: "К аккаунту уже привязана почта."}
@@ -42,11 +43,18 @@ type challengeView struct {
 	ID      string          `json:"id"`
 	Kind    webauth.Kind    `json:"kind"`
 	Purpose webauth.Purpose `json:"purpose"`
-	Email   string          `json:"email,omitempty"`
-	BotURL  string          `json:"bot_url,omitempty"`
+	// Email и Username — то, что ввели в этом браузере.
+	Email    string `json:"email,omitempty"`
+	Username string `json:"username,omitempty"`
+	BotURL   string `json:"bot_url,omitempty"`
 	// BotQR — та же ссылка для телефона, если сайт открыт на компьютере.
-	BotQR    []string `json:"bot_qr,omitempty"`
-	CodeSent bool     `json:"code_sent"`
+	BotQR []string `json:"bot_qr,omitempty"`
+	// Direct — бота попросили прислать код сразу, ссылка нужна как запасная.
+	Direct bool `json:"direct,omitempty"`
+	// CodeSent — код уже можно вводить. У запроса с Direct — всегда: нашёл ли
+	// бот получателя, сайт не сообщает (иначе форма входа отвечала бы на
+	// вопрос, кто пользуется House VPN).
+	CodeSent bool `json:"code_sent"`
 	// ResendIn и ExpiresIn — секунды: часы пользователя могут отставать.
 	ResendIn  int `json:"resend_in"`
 	ExpiresIn int `json:"expires_in"`
@@ -55,8 +63,9 @@ type challengeView struct {
 func (a *App) viewChallenge(ch *webauth.Challenge, startArg string) challengeView {
 	now := time.Now()
 	v := challengeView{
-		ID: ch.ID, Kind: ch.Kind, Purpose: ch.Purpose, Email: ch.Email.Address,
-		CodeSent:  ch.Status == "code_sent",
+		ID: ch.ID, Kind: ch.Kind, Purpose: ch.Purpose, Email: ch.Email.Address, Username: ch.UsernameHint,
+		Direct:    ch.Direct,
+		CodeSent:  ch.Direct || ch.Status == "code_sent",
 		ResendIn:  int(ch.ResendIn(now).Seconds()),
 		ExpiresIn: max(0, int(ch.ExpiresAt.Sub(now).Seconds())),
 	}
@@ -150,35 +159,102 @@ func (a *App) handleEmailLogin(r *request) (any, error) {
 }
 
 func (a *App) handleTelegramLogin(r *request) (any, error) {
-	var in struct {
-		Username string `json:"username"`
-	}
-	if err := r.decode(&in); err != nil {
+	hint, err := typedUsername(r)
+	if err != nil {
 		return nil, err
-	}
-	// Имя — только подсказка: оно попадёт в сообщение бота, если владелец
-	// Telegram пишет под другим именем. Аккаунт определит бот.
-	hint := ""
-	if strings.TrimSpace(in.Username) != "" {
-		var err error
-		if hint, err = accounts.ParseUsername(in.Username); err != nil {
-			return nil, errUsername
-		}
 	}
 	return a.startTelegram(r, webauth.PurposeLogin, hint)
 }
 
+// typedUsername — имя в Telegram из запроса. Оно подсказывает боту, кому
+// отправить код; какой аккаунт откроется, решает Telegram, подтвердивший код.
+// Пусто — имени нет: вместо сообщения человек получит ссылку на бота.
+func typedUsername(r *request) (string, error) {
+	var in struct {
+		Username string `json:"username"`
+	}
+	if err := r.decode(&in); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(in.Username) == "" {
+		return "", nil
+	}
+	hint, err := accounts.ParseUsername(in.Username)
+	if err != nil {
+		return "", errUsername
+	}
+	return hint, nil
+}
+
+// startTelegram начинает подтверждение через Telegram. Код сразу отправляет бот:
+// владельцу имени hint, а для повторного подтверждения — в Telegram аккаунта.
+// Ссылка на бота есть в ответе всегда: ею пользуются, если имени нет, если
+// человек пишет боту впервые или сообщение не пришло.
 func (a *App) startTelegram(r *request, purpose webauth.Purpose, hint string) (any, error) {
 	if ok, err := a.limits.hit(r.Context(), limitTelegramNetwork, r.network()); err != nil {
 		return nil, err
 	} else if !ok {
 		return nil, errTooMany
 	}
-	ch, arg, err := a.auth.StartTelegram(r.Context(), a.startFor(r, purpose), hint)
+	direct := purpose == webauth.PurposeReauth || hint != ""
+	if direct {
+		var err error
+		if direct, err = a.allowCode(r, purpose, hint); err != nil {
+			return nil, err
+		}
+	}
+	ch, arg, err := a.auth.StartTelegram(r.Context(), a.startFor(r, purpose), hint, direct)
 	if err != nil {
 		return nil, err
 	}
+	if direct {
+		a.askBot(r.Context(), ch.ID)
+	}
 	return a.viewChallenge(ch, arg), nil
+}
+
+// allowCode — можно ли сейчас отправить код по имени. Ответ не зависит от того,
+// есть ли у бота такой пользователь.
+func (a *App) allowCode(r *request, purpose webauth.Purpose, hint string) (bool, error) {
+	subject := nameSubject(hint)
+	if purpose == webauth.PurposeReauth {
+		subject = accountSubject(r.session.AccountID)
+	}
+	// Код уже подбирали: владельцу имени остаётся ссылка, на неё порог не влияет.
+	if over, err := a.limits.exceeded(r.Context(), limitWrongCodes, subject); err != nil || over {
+		return false, err
+	}
+	for _, l := range []struct {
+		limit   limit
+		subject string
+	}{
+		{limitCodesPerNetwork, r.network()},
+		{limitCodesPerName, subject},
+		{limitCodesPerDay, subject},
+		{limitCodesTotal, "all"},
+	} {
+		ok, err := a.limits.hit(r.Context(), l.limit, l.subject)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			slog.Warn("web: telegram code limit reached", "limit", l.limit.name)
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// askBot просит бота отправить код. В сообщении только номер запроса: код
+// выпускает бот, и ни в очереди, ни у сайта его нет. Сбой не прерывает вход:
+// ссылка на бота работает и без этого сообщения.
+func (a *App) askBot(ctx context.Context, challengeID string) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := a.publisher.PublishJSON(ctx, commonkafka.TopicTgNotifications, challengeID,
+		&kafkacontracts.TgNotification{SiteRequest: challengeID}); err != nil {
+		slog.Error("web: ask the bot for a code failed", "err", err)
+	}
 }
 
 // handleReauth начинает повторное подтверждение тем способом, который уже
@@ -228,7 +304,8 @@ func (a *App) handleLinkEmail(r *request) (any, error) {
 }
 
 func (a *App) handleLinkTelegram(r *request) (any, error) {
-	if err := r.decode(&struct{}{}); err != nil {
+	hint, err := typedUsername(r)
+	if err != nil {
 		return nil, err
 	}
 	acc, err := a.accounts.Get(r.Context(), r.session.AccountID)
@@ -241,11 +318,12 @@ func (a *App) handleLinkTelegram(r *request) (any, error) {
 	if !r.session.confirmed(time.Now()) {
 		return nil, errReauth
 	}
-	return a.startTelegram(r, webauth.PurposeLink, "")
+	return a.startTelegram(r, webauth.PurposeLink, hint)
 }
 
 // handleChallenge — ожидание перехода в бота. Кто открыл ссылку, не сообщается:
-// тот, кто начал вход, мог прислать её другому человеку.
+// тот, кто начал вход, мог прислать её другому человеку. Нашёл ли бот владельца
+// имени — тоже.
 func (a *App) handleChallenge(r *request) (any, error) {
 	ch, err := a.auth.Get(r.Context(), r.PathValue("id"), cookieToken(r.Request, cookieBrowser))
 	if errors.Is(err, webauth.ErrGone) {
@@ -268,7 +346,10 @@ func (a *App) handleResend(r *request) (any, error) {
 	}
 	browser := cookieToken(r.Request, cookieBrowser)
 	cur, err := a.auth.Get(r.Context(), in.Challenge, browser)
-	if err == nil && cur.Kind == webauth.KindEmail && cur.ResendIn(time.Now()) == 0 {
+	if err == nil && cur.Kind == webauth.KindTelegram {
+		return a.resendTelegram(r, cur, browser)
+	}
+	if err == nil && cur.ResendIn(time.Now()) == 0 {
 		err = a.allowMail(r, cur.Email)
 	}
 	var known *apiError
@@ -285,6 +366,23 @@ func (a *App) handleResend(r *request) (any, error) {
 	if err := a.deliverCode(r, ch, code); err != nil {
 		return nil, err
 	}
+	return a.viewChallenge(ch, ""), nil
+}
+
+// resendTelegram ещё раз просит бота прислать код.
+func (a *App) resendTelegram(r *request, cur *webauth.Challenge, browser string) (any, error) {
+	if cur.Direct && cur.ResendIn(time.Now()) == 0 {
+		if ok, err := a.allowCode(r, cur.Purpose, cur.UsernameHint); err != nil {
+			return nil, err
+		} else if !ok {
+			return nil, errCodeLimit
+		}
+	}
+	ch, err := a.auth.AskAgain(r.Context(), cur.ID, browser)
+	if err != nil {
+		return nil, challengeError(ch, err)
+	}
+	a.askBot(r.Context(), ch.ID)
 	return a.viewChallenge(ch, ""), nil
 }
 
@@ -324,6 +422,26 @@ type verifyResult struct {
 	ConflictID int64 `json:"conflict_id,omitempty"`
 }
 
+// codeRecipient — кому без его участия уходят коды этого запроса: почте или
+// владельцу имени в Telegram. Такие запросы может создавать кто угодно, поэтому
+// неверные коды к одному получателю считаются вместе. Пусто — код получил тот,
+// кто сам открыл ссылку на бота.
+func codeRecipient(ch *webauth.Challenge) string {
+	switch {
+	case ch.Kind == webauth.KindEmail:
+		return ch.Email.Key
+	case !ch.ByRequest():
+		return ""
+	case ch.Purpose == webauth.PurposeReauth:
+		return accountSubject(ch.AccountID)
+	}
+	return nameSubject(ch.UsernameHint)
+}
+
+func nameSubject(username string) string { return "@" + strings.ToLower(username) }
+
+func accountSubject(id int64) string { return "account:" + accountKey(id) }
+
 func (a *App) handleVerify(r *request) (any, error) {
 	var in struct {
 		Challenge string `json:"challenge"`
@@ -349,8 +467,9 @@ func (a *App) handleVerify(r *request) (any, error) {
 	if err != nil {
 		return nil, challengeError(nil, err)
 	}
-	if cur.Kind == webauth.KindEmail {
-		if over, err := a.limits.exceeded(ctx, limitWrongCodes, cur.Email.Key); err != nil {
+	recipient := codeRecipient(cur)
+	if recipient != "" {
+		if over, err := a.limits.exceeded(ctx, limitWrongCodes, recipient); err != nil {
 			return nil, err
 		} else if over {
 			return nil, errTooMany
@@ -383,8 +502,8 @@ func (a *App) handleVerify(r *request) (any, error) {
 	})
 	if err != nil {
 		if errors.Is(err, webauth.ErrWrongCode) || errors.Is(err, webauth.ErrTooMany) {
-			if ch.Kind == webauth.KindEmail {
-				if _, lerr := a.limits.hit(ctx, limitWrongCodes, ch.Email.Key); lerr != nil {
+			if recipient != "" {
+				if _, lerr := a.limits.hit(ctx, limitWrongCodes, recipient); lerr != nil {
 					return nil, lerr
 				}
 			}

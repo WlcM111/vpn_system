@@ -27,15 +27,23 @@ type linkView struct {
 	Platform clients.Platform `json:"platform"`
 	App      string           `json:"app"`
 	// ImportURL открывает приложение и передаёт подписку; пусто — вручную.
-	ImportURL       string   `json:"import_url,omitempty"`
-	SubscriptionURL string   `json:"subscription_url"`
-	QR              []string `json:"qr"`
+	ImportURL string `json:"import_url,omitempty"`
+	// Others — то же для остальных приложений этого устройства: если выбранное
+	// не открылось, человек сразу открывает то, что у него стоит.
+	Others          []otherApp `json:"others,omitempty"`
+	SubscriptionURL string     `json:"subscription_url"`
+	QR              []string   `json:"qr"`
 	// HandoffURL открывает эту же страницу на другом устройстве: в адресе
 	// билет, а не сама ссылка.
 	HandoffURL string     `json:"handoff_url"`
 	HandoffQR  []string   `json:"handoff_qr"`
 	Until      *time.Time `json:"until,omitempty"`
 	Seen       *time.Time `json:"seen,omitempty"`
+}
+
+type otherApp struct {
+	App       string `json:"app"`
+	ImportURL string `json:"import_url"`
 }
 
 // choice — для какого устройства и приложения нужна ссылка.
@@ -80,13 +88,22 @@ func (a *App) personalLink(ctx context.Context, accountID int64, c choice, issue
 	if err != nil {
 		return nil, fmt.Errorf("seal connect ticket: %w", err)
 	}
-	return &linkView{
+	// На другом устройстве приложения может ещё не быть: страница откроется, но
+	// запускать его сама не станет (см. TicketConnect).
+	handoff += "&other"
+	view := &linkView{
 		HandoffURL: handoff, HandoffQR: qrRows(handoff),
 		Platform: c.platform, App: c.app.Key,
-		ImportURL: c.app.ImportURL(base), SubscriptionURL: c.app.SubscriptionURL(base),
+		ImportURL: c.app.ImportURL(c.platform, base), SubscriptionURL: c.app.SubscriptionURL(base),
 		QR:    qrRows(c.app.SubscriptionURL(base)),
 		Until: access.Until, Seen: access.Seen,
-	}, nil
+	}
+	for _, o := range clients.Offers(c.platform) {
+		if app, _ := clients.Lookup(o.App); app.Key != c.app.Key && app.DirectImport(c.platform) {
+			view.Others = append(view.Others, otherApp{App: app.Key, ImportURL: app.ImportURL(c.platform, base)})
+		}
+	}
+	return view, nil
 }
 
 func (a *App) handleAccessLink(r *request) (any, error) {

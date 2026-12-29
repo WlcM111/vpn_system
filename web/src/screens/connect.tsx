@@ -12,17 +12,22 @@ export function TicketConnect() {
   const { navigate } = useRouter();
   const { me } = useSession();
   const [ticket, setTicket] = useState<string | null>();
+  const [auto, setAuto] = useState(false);
   const [start, setStart] = useState<Choice>();
   const [error, setError] = useState<ApiError | null>(null);
 
   useEffect(() => {
-    const fresh = new URLSearchParams(window.location.hash.slice(1)).get("t");
+    const hash = new URLSearchParams(window.location.hash.slice(1));
+    const fresh = hash.get("t");
     // Билет сразу убирается из адреса: его не сохранит история и не увидит
     // тот, кому пришлют снимок экрана. На время вкладки он остаётся, чтобы
     // страница пережила перезагрузку.
     if (fresh) {
       window.history.replaceState(null, "", window.location.pathname);
       stash.set("ticket", fresh);
+      // Кнопку «Подключить» человек уже нажал в боте. С QR-кода («other») он
+      // приходит на новое устройство, где приложения может ещё не быть.
+      setAuto(!hash.has("other"));
     }
     setTicket(fresh ?? stash.get<string>("ticket"));
   }, []);
@@ -68,7 +73,7 @@ export function TicketConnect() {
           Откройте эту страницу кнопкой «Подключить» в боте&nbsp;— или войдите на сайт.
         </Notice>
       ) : ticket && start ? (
-        <ConnectFlow ticket={ticket} start={start} onError={setError} />
+        <ConnectFlow ticket={ticket} start={start} auto={auto} onError={setError} />
       ) : (
         <Skeleton rows={5} />
       )}

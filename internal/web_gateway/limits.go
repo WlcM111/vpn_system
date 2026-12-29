@@ -32,9 +32,17 @@ var (
 	limitMailPerNetwork  = limit{"mail-network", 60, time.Hour}
 	limitMailTotal       = limit{"mail-total", 600, time.Hour}
 	limitTelegramNetwork = limit{"telegram-network", 120, time.Hour}
+	// Коды, которые бот отправляет по имени. Имя на сайте может ввести кто угодно,
+	// поэтому сообщений одному человеку немного. Когда они закончились, вход не
+	// закрывается: остаётся ссылка на бота.
+	limitCodesPerName    = limit{"telegram-name-hour", 5, time.Hour}
+	limitCodesPerDay     = limit{"telegram-name-day", 15, 24 * time.Hour}
+	limitCodesPerNetwork = limit{"telegram-name-network", 60, time.Hour}
+	limitCodesTotal      = limit{"telegram-name-total", 600, time.Hour}
 	limitVerifyNetwork   = limit{"verify-network", 300, 10 * time.Minute}
-	// Неверные коды для одной почты за сутки: каждая новая операция даёт пять
-	// попыток, и без общего порога код можно было бы подбирать неделями.
+	// Неверные коды для одного получателя (почты или имени в Telegram) за сутки:
+	// каждая новая операция даёт пять попыток, и без общего порога код можно было
+	// бы подбирать неделями.
 	limitWrongCodes   = limit{"wrong-code-address", 30, 24 * time.Hour}
 	limitTicket       = limit{"ticket-network", 600, time.Hour}
 	limitTrial        = limit{"trial-account", 5, time.Hour}

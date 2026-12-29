@@ -12,7 +12,7 @@ import { openScreen, type Screen, screens, settle } from "./screens.ts";
 const viewports = { phone: { width: 390, height: 844 }, desktop: { width: 1440, height: 900 } };
 
 /** Всё, куда сайт может увести: магазины и сайты приложений, бот, поддержка, Apple. */
-const install = Object.values(catalog.offers).flatMap((offers) => offers.map((o) => o.install_url));
+const install = Object.values(catalog.offers).flatMap((offers) => offers.flatMap((o) => o.install_url ?? []));
 const outside = [
   ...install.map((url) => url.toLowerCase()),
   /^https:\/\/t\.me\/(house_e2e_bot|house_support)(\?start=[\w-]+)?$/,

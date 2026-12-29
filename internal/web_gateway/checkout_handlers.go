@@ -1,6 +1,7 @@
 package web_gateway
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -8,6 +9,7 @@ import (
 	commonkafka "vpn-platform/internal/common/kafka"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
 	"vpn-platform/internal/plans"
+	"vpn-platform/internal/promo"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -66,6 +68,8 @@ type checkoutView struct {
 	Days      int        `json:"days,omitempty"`
 	AmountRUB string     `json:"amount_rub,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	// BonusDays — дни по акции: до оплаты обещанные, после неё начисленные.
+	BonusDays int `json:"bonus_days,omitempty"`
 	// Applied — оплата уже превратилась в дни подписки.
 	Applied bool `json:"applied"`
 	// Slow — ответа нет дольше обычного.
@@ -93,18 +97,23 @@ func (a *App) handleCheckoutStatus(r *request) (any, error) {
 	}
 
 	var (
-		v      checkoutView
-		status string
-		payURL string
+		v         checkoutView
+		status    string
+		payURL    string
+		createdAt time.Time
 	)
+	// Бонус начисляется вместе с оплатой и продолжает её срок.
 	err = a.pool.QueryRow(ctx, `
 		SELECT p.status, p.confirmation_url, p.plan_code, p.duration_days,
-		       trim_scale(p.amount_value)::text, p.expires_at,
-		       EXISTS (SELECT 1 FROM subscription_grants g
-		               WHERE g.source = 'paid' AND g.business_key = p.payment_id AND p.payment_id <> '')
+		       trim_scale(p.amount_value)::text, p.expires_at, p.created_at,
+		       g.id IS NOT NULL,
+		       COALESCE((SELECT max(b.duration_days) FROM subscription_grants b
+		                 WHERE b.telegram_id = g.telegram_id AND b.source = 'promo' AND b.effective_from = g.effective_until), 0)
 		FROM payments p
+		LEFT JOIN subscription_grants g ON g.source = 'paid' AND g.business_key = p.payment_id AND p.payment_id <> ''
 		WHERE p.order_id = $1 AND p.telegram_id = ANY($2) AND p.channel = 'web' AND p.provider = 'platega'
-	`, orderID, a.ownIDs(ctx, r.session.AccountID)).Scan(&status, &payURL, &v.PlanCode, &v.Days, &v.AmountRUB, &v.ExpiresAt, &v.Applied)
+	`, orderID, a.ownIDs(ctx, r.session.AccountID)).Scan(&status, &payURL, &v.PlanCode, &v.Days, &v.AmountRUB, &v.ExpiresAt,
+		&createdAt, &v.Applied, &v.BonusDays)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// В этот момент создавался счёт из бота (in_flight): на сайте его не
 		// оплатить, а новый можно выставить повтором.
@@ -120,8 +129,26 @@ func (a *App) handleCheckoutStatus(r *request) (any, error) {
 	if v.State == "awaiting" {
 		v.PayURL = payURL
 	}
+	if !v.Applied && (v.State == "preparing" || v.State == "awaiting" || v.State == "paid") {
+		if v.BonusDays, err = a.promisedBonus(ctx, r.session.AccountID, kafkacontracts.PlanCode(v.PlanCode), createdAt); err != nil {
+			return nil, err
+		}
+	}
 	v.Slow = v.State == "preparing" && time.Since(at) > 20*time.Second
 	return v, nil
+}
+
+// promisedBonus — сколько дней акция добавит к этому заказу, если его оплатить.
+func (a *App) promisedBonus(ctx context.Context, accountID int64, plan kafkacontracts.PlanCode, orderedAt time.Time) (int, error) {
+	terms, err := promo.ForPurchase(ctx, a.pool, plan, orderedAt, time.Now())
+	if err != nil || terms == nil {
+		return 0, err
+	}
+	spent, err := terms.Spent(ctx, a.pool, accountID)
+	if err != nil || spent {
+		return 0, err
+	}
+	return terms.Days(plan), nil
 }
 
 // orderState переводит статус заказа billing в состояние для интерфейса.

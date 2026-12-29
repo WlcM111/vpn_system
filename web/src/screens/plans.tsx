@@ -7,6 +7,7 @@ import { days } from "../lib/format.ts";
 import { useAction } from "../lib/hooks.ts";
 import type { Plan } from "../lib/types.ts";
 import { Button, Notice } from "../ui/controls.tsx";
+import { PlanBonus, PromoBanner } from "../ui/promo.tsx";
 
 /** Создаёт заказ и открывает страницу ожидания, которая сама ведёт к оплате. */
 export function useCheckout() {
@@ -21,7 +22,10 @@ export function useCheckout() {
 export function PlanRow({ plan, level: Title, children }: { plan: Plan; level: "h2" | "h3"; children: ReactNode }) {
   return (
     <li className="plan">
-      <Title>{days(plan.days)}</Title>
+      <div className="plan-term">
+        <Title>{days(plan.days)}</Title>
+        <PlanBonus plan={plan} />
+      </div>
       <p className="plan-price">{plan.price_rub}&nbsp;₽</p>
       <p className="plan-month">
         {plan.days > 30 ? <>выходит {plan.month_rub}&nbsp;₽ за&nbsp;30&nbsp;дней</> : "минимальный срок"}
@@ -44,6 +48,7 @@ export function Plans() {
         {active ? "Оплаченные дни прибавятся к текущему сроку." : "Доступ включится сразу после оплаты."} Платёж
         разовый: карта не сохраняется, автосписаний нет.
       </p>
+      <PromoBanner />
       {error && <Notice tone="error">{error.message}</Notice>}
       <ul className="plans">
         {plans.map((p) => (

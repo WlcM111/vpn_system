@@ -29,7 +29,7 @@ export function Login() {
   return (
     <main className="login">
       <div className="login-art" aria-hidden="true">
-        <House lit={trial ? 7 : 3} days={trial} />
+        <House lit={trial ? 7 : 3} />
       </div>
       <div className="login-form">
         <h1>{trial ? "7 дней бесплатно" : "Вход"}</h1>

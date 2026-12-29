@@ -13,4 +13,9 @@ test("detectPlatform", () => {
   ] as const) {
     assert.equal(detectPlatform(ua, touch), want, ua);
   }
+  // Один и тот же браузер: планшет Android в режиме «Версия для ПК» и ноутбук с
+  // сенсорным экраном отличаются только главным указателем.
+  const desktop = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/141.0 Safari/537.36";
+  assert.equal(detectPlatform(desktop, 10, true), "android");
+  assert.equal(detectPlatform(desktop, 10, false), "linux");
 });

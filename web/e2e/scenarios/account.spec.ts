@@ -32,14 +32,15 @@ test("регистрация по почте → пробный период →
   const before = await me(context);
   expect(before.access).toMatchObject({ state: "trial", days_left: 7, trial_available: false });
 
-  // Привязка Telegram: код приходит из бота, вводится на сайте.
+  // Привязка Telegram. Этот человек боту ещё не писал, и отправить ему код
+  // первым бот не может: его присылает ссылка.
   const user = new TelegramUser();
   await page.getByRole("button", { name: "Привязать Telegram" }).click();
   const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Имя в Telegram").fill(`@${user.username}`);
   await dialog.getByRole("button", { name: "Получить код в Telegram" }).click();
   const link = await dialog.getByRole("link", { name: "Открыть бота" }).getAttribute("href");
   const code = await user.codeFrom(link ?? "");
-  await expect(dialog.getByText("Бот прислал код в Telegram")).toBeVisible();
   await dialog.getByLabel("Код из шести цифр").fill(code);
   await expect(dialog).toBeHidden();
   await expect(page.getByRole("heading", { name: "Telegram не привязан" })).toBeHidden();
@@ -61,6 +62,48 @@ test("регистрация по почте → пробный период →
   expect(await sql("SELECT 1 FROM accounts WHERE account_id = $1", user.id), "второй аккаунт не создан").toHaveLength(
     0,
   );
+});
+
+test("привязка Telegram, который боту знаком: код приходит сразу", async ({ page, context }) => {
+  const user = new TelegramUser();
+  await user.ask("/start", (m) => m.buttons.length > 0);
+  await loginByEmail(page, newEmail("oleg"));
+  await page.goto("/app/settings");
+  await page.getByRole("button", { name: "Привязать Telegram" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Имя в Telegram").fill(user.username ?? "");
+  const before = (await user.messages()).length;
+  await dialog.getByRole("button", { name: "Получить код в Telegram" }).click();
+  const message = await user.waitFor("код привязки", /Привязка Telegram/, before);
+  await dialog.getByLabel("Код из шести цифр").fill(/\d{6}/.exec(message.text)?.[0] ?? "");
+  await expect(dialog).toBeHidden();
+  expect((await me(context)).account?.telegram?.username).toBe(user.username);
+});
+
+test("давний вход: перед привязкой почты код подтверждения приходит в Telegram сам", async ({ page, context }) => {
+  const user = new TelegramUser();
+  await user.ask("/start", (m) => m.buttons.length > 0);
+  await loginByTelegram(page, user);
+  await sql(
+    "UPDATE web_sessions SET confirmed_at = now() - interval '1 hour' WHERE account_id = (SELECT account_id FROM accounts WHERE telegram_id = $1)",
+    user.id,
+  );
+  const email = newEmail("late");
+  await page.goto("/app/settings");
+  await page.getByRole("button", { name: "Привязать почту" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Почта").fill(email);
+  await dialog.getByRole("button", { name: "Получить код" }).click();
+  await expect(dialog.getByRole("heading", { name: "Подтвердите, что это вы" })).toBeVisible();
+  const before = (await user.messages()).length;
+  await dialog.getByRole("button", { name: "Получить код в Telegram" }).click();
+  const message = await user.waitFor("код подтверждения", /Подтверждение на сайте/, before);
+  await dialog.getByLabel("Код из шести цифр").fill(/\d{6}/.exec(message.text)?.[0] ?? "");
+  await dialog.getByLabel("Почта").fill(email);
+  await dialog.getByRole("button", { name: "Получить код" }).click();
+  await dialog.getByLabel("Код из шести цифр").fill(await mailCode(email));
+  await expect(dialog).toBeHidden();
+  expect((await me(context)).account?.email).toBe(email);
 });
 
 test("пользователь бота входит на сайт, привязывает почту и возвращается по ней", async ({ page, context }) => {
@@ -213,8 +256,9 @@ test("вход в Telegram продолжается после перезагр�
   await page.getByRole("button", { name: "Получить код в Telegram" }).click();
   const link = await page.getByRole("link", { name: "Открыть бота" }).getAttribute("href");
   await page.reload();
+  await expect(page.getByText(`@${user.username}`)).toBeVisible();
+  await expect(page.getByRole("link", { name: "Открыть бота" })).toHaveAttribute("href", link ?? "");
   const code = await user.codeFrom(link ?? "");
-  await expect(page.getByText("Бот прислал код в Telegram")).toBeVisible();
   await page.getByLabel("Код из шести цифр").fill(code);
   await expect(page).toHaveURL(/\/app/);
 });

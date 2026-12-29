@@ -79,8 +79,10 @@ func TestCodeLetter(t *testing.T) {
 				}
 			}
 		}
-		if strings.Contains(l.HTML, "<img") || strings.Contains(l.HTML, "http://") {
-			t.Error("the letter loads external content")
+		// Единственная картинка — логотип сайта, без признаков получателя.
+		if strings.Count(l.HTML, "<img") != 1 || !strings.Contains(l.HTML, `<img src="https://house.example/logo-mail.png" width="40"`) ||
+			strings.Contains(l.HTML, "http://") {
+			t.Error("the letter loads something besides the site logo")
 		}
 	}
 	if len(subjects) != 3 {

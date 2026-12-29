@@ -12,6 +12,7 @@ import (
 	commonkafka "vpn-platform/internal/common/kafka"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
 	"vpn-platform/internal/plans"
+	"vpn-platform/internal/promo"
 
 	"github.com/google/uuid"
 )
@@ -57,8 +58,8 @@ func planByButton(text string) (plans.Plan, bool) {
 	return plans.Plan{}, false
 }
 
-func paymentMethodPrompt(p plans.Plan) string {
-	return fmt.Sprintf("Тариф: %s — %s ₽.\n\nВыберите способ оплаты 👇", p.Title, p.PriceRUB)
+func paymentMethodPrompt(p plans.Plan, bonus *promo.Promo) string {
+	return fmt.Sprintf("Тариф: %s — %s ₽.\n%s\nВыберите способ оплаты 👇", p.Title, p.PriceRUB, bonusLine(bonus, p.Code))
 }
 
 // isPlategaConfigured проверяет, задан ли PLATEGA_MERCHANT_ID в формате
@@ -125,7 +126,7 @@ func (a *App) handlePlanSelected(ctx context.Context, chatID int64, state *ChatS
 	if err := a.stateStore.Set(ctx, chatID, state); err != nil {
 		log.Printf("[tg-bot] failed to save state: %v", err)
 	}
-	a.sendText(chatID, paymentMethodPrompt(p), paymentMethodKeyboard())
+	a.sendText(chatID, paymentMethodPrompt(p, a.bonusOffer(ctx, chatID)), paymentMethodKeyboard())
 }
 
 // handlePaymentMethodMenu — сообщения на шаге выбора способа оплаты, кроме
@@ -142,7 +143,7 @@ func (a *App) handlePaymentMethodMenu(ctx context.Context, chatID int64, state *
 		return
 	}
 	if p, ok := a.freshPendingPlan(state); ok {
-		a.sendText(chatID, paymentMethodPrompt(p), paymentMethodKeyboard())
+		a.sendText(chatID, paymentMethodPrompt(p, a.bonusOffer(ctx, chatID)), paymentMethodKeyboard())
 		return
 	}
 	a.resetToTariffs(ctx, chatID, state, "Выбери тариф 👇")

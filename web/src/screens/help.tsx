@@ -160,7 +160,7 @@ export function AppleRegion() {
           {(offers.ios ?? [])
             .filter((o) => o.foreign_store)
             .map((o) => (
-              <ButtonOut key={o.app} href={o.install_url} target="_blank" tone="plain" icon="download">
+              <ButtonOut key={o.app} href={o.install_url ?? ""} target="_blank" tone="plain" icon="download">
                 {apps[o.app]?.name}
               </ButtonOut>
             ))}

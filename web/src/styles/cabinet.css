@@ -199,43 +199,66 @@
   margin-bottom: 0.5rem;
 }
 .connect-app,
-.connect-go,
 .manual-body {
   padding: clamp(1.125rem, 0.9rem + 1.2vw, 1.75rem);
   border-radius: var(--r-m);
 }
-/* Название забирает всё свободное место; если кнопка рядом с ним не помещается,
-   она переходит на свою строку и занимает её целиком. */
 .connect-app {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.625rem 1rem;
+  display: grid;
+  gap: 0.875rem;
   background: var(--paper);
   box-shadow: var(--soft);
 }
-.connect-app h2 {
-  flex: 9999 1 auto;
-  font-size: clamp(2.5rem, 2.1rem + 2vw, 4rem);
-}
-.connect-app > .button {
-  flex: 1 1 auto;
-}
-.connect-app > :not(h2, .button) {
-  flex-basis: 100%;
+.connect-app > * {
   min-width: 0;
+}
+/* На телефоне важнее, чтобы «Подключить» была видна сразу, без прокрутки. */
+@media (width < 40rem) {
+  .connect-app .apps legend {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+}
+/* Если кнопка рядом с пояснением не помещается, она переходит на свою строку и
+   занимает её целиком. */
+.connect-about {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.25rem;
+}
+.connect-about > p {
+  flex: 9999 1 16rem;
+}
+.connect-about > .button {
+  flex: 1 0 auto;
 }
 .connect-go {
   display: grid;
   gap: 0.875rem;
-  background: var(--lilac-2);
+}
+.connect-go > * {
+  min-width: 0;
 }
 .connect-go .button-wide {
   min-height: 4rem;
   font-size: 1.3125rem;
 }
-.connect-verify {
+.connect-verify,
+.connect-stuck {
   scroll-margin-block: 5rem calc(var(--bar, 0rem) + 1.5rem);
+}
+.connect-stuck {
+  display: grid;
+  gap: 1rem;
+  justify-items: start;
+}
+.connect-stuck > .notice {
+  width: 100%;
+}
+.connect-others {
+  display: grid;
+  gap: 0.625rem;
 }
 .connect > .manual {
   margin-top: 0.5rem;

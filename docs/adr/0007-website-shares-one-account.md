@@ -34,10 +34,18 @@ its ids as at most 52 bits long, so the two ranges cannot meet.
 
 **A name finds, only the ID confirms.** The Telegram name typed on the site
 starts a sign-in request and nothing else: the answer is the same whether the
-name exists or not. The bot receives the request through a deep link, takes the
-numeric ID from the authenticated update, sends a one-time code to that chat,
-and the code is accepted only by the browser that started the request. Whoever
-holds the name now signs in to *their own* account.
+name exists or not. The bot sends a one-time code to the chat of whoever holds
+that name now — it asks Telegram before writing, because the stored name may
+have changed hands — and the code is accepted only by the browser that started
+the request. Reading the code in one's own chat is the proof; the name merely
+picks the recipient, so a wrong or stale name can send a message to nobody or to
+its present owner, never sign anyone in to somebody else's account.
+
+The bot may only write to people who have started it. For everybody else, and
+for people without a name, the request is delivered through a deep link: the bot
+takes the numeric ID from the authenticated update and answers with the code.
+Since anybody can type anybody's name, messages by name are limited per name,
+per network and in total; beyond the limit the site falls back to the link.
 
 **`web-gateway` is a gateway, like the bot.** It serves the pages and an API for
 the browser, decides who is asking (session), and publishes the same Kafka

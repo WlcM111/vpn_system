@@ -53,6 +53,7 @@ func main() {
 	}
 	commonmetrics.StartServer(ctx, ":9090")
 	go app.RunCleanup(ctx)
+	go app.WatchPromo(ctx)
 
 	mux := http.NewServeMux()
 	httpserver.RegisterLivez(mux)

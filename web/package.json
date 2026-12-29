@@ -14,7 +14,7 @@
     "test": "node --test \"src/**/*.test.ts\"",
     "build": "vite build && vite build --ssr src/entry-server.tsx --outDir dist-ssr && node scripts/prerender.mjs",
     "check": "npm run typecheck && npm run lint && npm run test && npm run build",
-    "e2e": "playwright test --project=scenarios-* --project=screens-*",
+    "e2e": "playwright test --project=scenarios-* --project=screens-* && playwright test --project=promo",
     "e2e:vitals": "playwright test --project=vitals"
   },
   "dependencies": {

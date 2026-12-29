@@ -14,11 +14,14 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"vpn-platform/internal/clients"
+	kafkacontracts "vpn-platform/internal/contracts/kafka"
 	"vpn-platform/internal/legal"
 	"vpn-platform/internal/plans"
+	"vpn-platform/internal/promo"
 )
 
 // ============================================================================
@@ -29,9 +32,14 @@ import (
 //	dist/pages/<имя>.html  готовая разметка публичных страниц и оболочка
 //	                       кабинета (app.html); в них сервер подставляет
 //	                       настройки: цены, контакты, каталог приложений
+//	dist/pages/promo/…     те же страницы для времени, когда действует акция
 //	dist/assets/…          файлы с хешем в имени — кешируются навсегда
 //	dist/…                 значки, шрифты, robots.txt
 // ============================================================================
+
+// mailLogo — логотип для писем с кодами. Его показывает почта, а не сайт, поэтому
+// загружать его можно с чужих страниц.
+const mailLogo = "/logo-mail.png"
 
 type asset struct {
 	body, gzip, brotli []byte
@@ -41,10 +49,19 @@ type asset struct {
 
 type pages struct {
 	assets map[string]*asset
+	// raw — разметка из сборки, до подстановки настроек.
+	raw    map[string][]byte
+	config pageConfig
+	// slashed — адрес с косой чертой на конце → сам адрес.
+	slashed map[string]string
+	// ready — собранные страницы. Когда начинается, меняется или заканчивается
+	// акция, они собираются заново и заменяются целиком (show).
+	ready atomic.Pointer[readyPages]
+}
+
+type readyPages struct {
 	// html — страницы по адресу: "/", "/login", "/legal/offer".
-	html map[string]*asset
-	// slashed — тот же адрес с косой чертой на конце → сам адрес.
-	slashed  map[string]string
+	html     map[string]*asset
 	shell    *asset
 	notFound *asset
 }
@@ -66,6 +83,33 @@ type pageConfig struct {
 	RegionGuide clients.RegionGuide              `json:"region_guide"`
 	CheckedAt   string                           `json:"checked_at"`
 	Legal       []legalLink                      `json:"legal"`
+	// Promo — действующая акция; нет — nil.
+	Promo *promoView `json:"promo,omitempty"`
+}
+
+// promoView — бонус за покупку, каким его показывают до оплаты.
+type promoView struct {
+	Title string `json:"title"`
+	// Offer и Until — готовые фразы: «30 дней в подарок к любой покупке», «до
+	// 3 января включительно».
+	Offer  string    `json:"offer"`
+	Until  string    `json:"until"`
+	Note   string    `json:"note"`
+	EndsAt time.Time `json:"ends_at"`
+	// Days — сколько дней добавляется к каждому тарифу.
+	Days map[kafkacontracts.PlanCode]int `json:"days"`
+}
+
+func newPromoView(p *promo.Promo) *promoView {
+	if p == nil {
+		return nil
+	}
+	v := &promoView{Title: p.Title, Offer: p.Offer(), Until: p.Until(), Note: p.Note(),
+		EndsAt: p.EndsAt.UTC(), Days: map[kafkacontracts.PlanCode]int{}}
+	for _, plan := range plans.All() {
+		v.Days[plan.Code] = p.Days(plan.Code)
+	}
+	return v
 }
 
 type planView struct {
@@ -120,7 +164,7 @@ func newPageConfig(cfg Config) pageConfig {
 	for _, p := range clients.Platforms {
 		for _, o := range clients.Offers(p.ID) {
 			app, _ := clients.Lookup(o.App)
-			out.Offers[p.ID] = append(out.Offers[p.ID], offerView{Offer: o, Direct: app.DirectImport()})
+			out.Offers[p.ID] = append(out.Offers[p.ID], offerView{Offer: o, Direct: app.DirectImport(p.ID)})
 			out.Apps[o.App] = app
 		}
 	}
@@ -139,9 +183,8 @@ var (
 )
 
 func loadPages(cfg Config) (*pages, error) {
-	p := &pages{assets: map[string]*asset{}, html: map[string]*asset{}, slashed: map[string]string{}}
+	p := &pages{assets: map[string]*asset{}, raw: map[string][]byte{}, slashed: map[string]string{}, config: newPageConfig(cfg)}
 	root := os.DirFS(cfg.StaticDir)
-	raw := map[string][]byte{}
 	err := fs.WalkDir(root, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -151,7 +194,7 @@ func loadPages(cfg Config) (*pages, error) {
 			return err
 		}
 		if page, ok := strings.CutPrefix(name, "pages/"); ok {
-			raw[strings.TrimSuffix(page, ".html")] = body
+			p.raw[strings.TrimSuffix(page, ".html")] = body
 			return nil
 		}
 		base, enc := name, ""
@@ -179,11 +222,27 @@ func loadPages(cfg Config) (*pages, error) {
 		return nil, fmt.Errorf("read site files from %s: %w", cfg.StaticDir, err)
 	}
 
-	config := newPageConfig(cfg)
+	if err := p.show(nil); err != nil {
+		return nil, fmt.Errorf("site build in %s: %w", cfg.StaticDir, err)
+	}
+	for url := range p.ready.Load().html {
+		if url != "/" {
+			p.slashed[url+"/"] = url
+		}
+	}
+	return p, nil
+}
+
+// show собирает страницы с акцией (nil — без неё) и начинает отдавать их.
+func (p *pages) show(offer *promoView) error {
+	config, dir := p.config, ""
+	if config.Promo = offer; offer != nil {
+		dir = "promo/"
+	}
 	render := func(name string, doc *legal.Document) (*asset, error) {
-		body, ok := raw[name]
+		body, ok := p.raw[dir+name]
 		if !ok {
-			return nil, fmt.Errorf("site build has no page %q in %s", name, cfg.StaticDir)
+			return nil, fmt.Errorf("no page %q", dir+name)
 		}
 		body, err := fillPage(body, config, doc)
 		if err != nil {
@@ -197,31 +256,29 @@ func loadPages(cfg Config) (*pages, error) {
 		}
 		return &asset{body: body, gzip: gz.Bytes(), contentType: "text/html; charset=utf-8"}, nil
 	}
+	next := &readyPages{html: map[string]*asset{}}
+	var err error
 	for url, name := range publicPages {
-		if p.html[url], err = render(name, nil); err != nil {
-			return nil, err
+		if next.html[url], err = render(name, nil); err != nil {
+			return err
 		}
 	}
 	for _, d := range legal.Documents {
-		if p.html["/legal/"+d.Key], err = render("legal", &d); err != nil {
-			return nil, err
+		if next.html["/legal/"+d.Key], err = render("legal", &d); err != nil {
+			return err
 		}
 	}
-	if p.shell, err = render("app", nil); err != nil {
-		return nil, err
+	if next.shell, err = render("app", nil); err != nil {
+		return err
 	}
 	for _, url := range cabinetPages {
-		p.html[url] = p.shell
+		next.html[url] = next.shell
 	}
-	for url := range p.html {
-		if url != "/" {
-			p.slashed[url+"/"] = url
-		}
+	if next.notFound, err = render("404", nil); err != nil {
+		return err
 	}
-	if p.notFound, err = render("404", nil); err != nil {
-		return nil, err
-	}
-	return p, nil
+	p.ready.Store(next)
+	return nil
 }
 
 // fillPage подставляет настройки в готовую разметку. Метки {{имя}} ставит
@@ -238,7 +295,15 @@ func fillPage(body []byte, config pageConfig, doc *legal.Document) ([]byte, erro
 	}
 	for platform, offers := range config.Offers {
 		for _, o := range offers {
+			// Приложению без ссылки метка не нужна: кнопки «Установить» у него нет.
 			values["install:"+string(platform)+":"+o.App] = o.InstallURL
+		}
+	}
+	if offer := config.Promo; offer != nil {
+		values["promo:title"], values["promo:offer"] = offer.Title, offer.Offer
+		values["promo:until"], values["promo:note"] = offer.Until, offer.Note
+		for code, days := range offer.Days {
+			values["promo:"+string(code)] = strconv.Itoa(days)
 		}
 	}
 	if doc != nil {
@@ -289,12 +354,13 @@ func (p *pages) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, own, http.StatusPermanentRedirect)
 		return
 	}
-	body, status := p.html[url], http.StatusOK
+	ready := p.ready.Load()
+	body, status := ready.html[url], http.StatusOK
 	if body == nil && strings.HasPrefix(url, "/app/pay/") && strings.Count(url, "/") == 3 {
-		body = p.shell
+		body = ready.shell
 	}
 	if body == nil {
-		body, status = p.notFound, http.StatusNotFound
+		body, status = ready.notFound, http.StatusNotFound
 	}
 	h := w.Header()
 	h.Set("Content-Type", body.contentType)
@@ -332,6 +398,9 @@ func (a *asset) serve(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "public, max-age=3600")
 	if a.immutable {
 		h.Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	if r.URL.Path == mailLogo {
+		h.Set("Cross-Origin-Resource-Policy", "cross-origin")
 	}
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(a.encoded(r, h)))
 }

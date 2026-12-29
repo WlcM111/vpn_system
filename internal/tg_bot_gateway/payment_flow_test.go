@@ -35,6 +35,12 @@ type fakeTelegram struct {
 	// fail — ответ вместо успеха на sendMessage: тело или "" — оборвать
 	// соединение без ответа.
 	fail *string
+	// chats — ответы getChat: номер чата → нынешнее имя. Остальные чаты не
+	// найдены. chatFail — ответ вместо них.
+	chats    map[string]string
+	chatFail *string
+	// failTo — отказы отдельным чатам на sendMessage.
+	failTo map[string]string
 }
 
 func newFakeTelegram(t *testing.T) *fakeTelegram {
@@ -49,7 +55,11 @@ func newFakeTelegram(t *testing.T) *fakeTelegram {
 		}
 		ft.mu.Lock()
 		ft.reqs = append(ft.reqs, sentRequest{Method: method, Params: params})
-		fail := ft.fail
+		fail, chatFail := ft.fail, ft.chatFail
+		username, known := ft.chats[params["chat_id"]]
+		if body, ok := ft.failTo[params["chat_id"]]; ok {
+			fail = &body
+		}
 		ft.mu.Unlock()
 		if fail != nil && method == "sendMessage" {
 			if *fail == "" {
@@ -65,6 +75,15 @@ func newFakeTelegram(t *testing.T) *fakeTelegram {
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"test","username":"test_bot"}}`)
 		case "answerCallbackQuery":
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case "getChat":
+			switch {
+			case chatFail != nil:
+				_, _ = fmt.Fprint(w, *chatFail)
+			case !known:
+				_, _ = fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}`)
+			default:
+				_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"id":%s,"type":"private","first_name":"Имя","username":%q}}`, params["chat_id"], username)
+			}
 		default:
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":1,"date":0,"chat":{"id":1,"type":"private"}}}`)
 		}

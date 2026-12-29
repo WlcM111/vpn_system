@@ -21,6 +21,7 @@ const grants: Record<string, string> = {
   trial: "Пробный период",
   referral: "За приглашённого друга",
   admin: "Подарок от House VPN",
+  promo: "Бонус за покупку",
 };
 
 /** /app/history — все операции аккаунта, в том числе из бота. */

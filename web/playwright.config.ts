@@ -30,7 +30,12 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   projects: [
-    { name: "scenarios-chromium", testMatch: /scenarios\/.*\.spec\.ts/, use: { ...devices["Desktop Chrome"] } },
+    {
+      name: "scenarios-chromium",
+      testMatch: /scenarios\/.*\.spec\.ts/,
+      testIgnore: /promo\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"] },
+    },
     { name: "scenarios-webkit", testMatch: /scenarios\/(account|connect|pay)\.spec\.ts/, use: { ...iphone } },
     {
       name: "scenarios-firefox",
@@ -57,6 +62,9 @@ export default defineConfig({
       testMatch: /screens\/shots\.spec\.ts/,
       use: { browserName: "chromium", contextOptions: { reducedMotion: "reduce" } },
     },
+    // Акция действует на весь стенд сразу, поэтому проверяется отдельно: make e2e-web
+    // запускает этот проект после остальных.
+    { name: "promo", testMatch: /scenarios\/promo\.spec\.ts/, workers: 1, use: { ...devices["Desktop Chrome"] } },
     // Замер скорости: одна страница за раз, без соседних проверок.
     { name: "vitals", testMatch: /vitals\.spec\.ts/, workers: 1, use: { browserName: "chromium" } },
   ],

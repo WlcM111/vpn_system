@@ -55,6 +55,9 @@ jobs:
         run: bash scripts/tests/setup_web_env_test.sh
       - name: Тесты scripts/check_web.sh
         run: bash scripts/tests/check_web_test.sh
+      # Docker на ubuntu-latest есть: база для этих тестов — во временном контейнере.
+      - name: Тесты scripts/purchase_bonus.sh и scripts/broadcast.sh
+        run: bash scripts/tests/promo_test.sh
       - name: Тесты scripts/setup_web_nginx.sh
         run: |
           sudo apt-get update -qq

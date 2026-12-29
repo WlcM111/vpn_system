@@ -291,12 +291,14 @@ input:focus-visible + :is(.switch-side, .device, .app) {
   outline-offset: 2px;
 }
 
-.devices {
+.devices,
+.apps {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
 }
-.devices legend {
+.devices legend,
+.apps legend {
   margin-bottom: 0.625rem;
   padding: 0;
   font-weight: 650;
@@ -352,32 +354,27 @@ input:checked + .device {
   }
 }
 
-.apps {
-  display: grid;
-  gap: 0.5rem;
-}
 .app {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0 1rem;
-  padding: 0.75rem 1.25rem;
+  display: inline-flex;
+  align-items: center;
+  min-height: 3rem;
+  padding: 0.25rem 1.125rem;
   border: 2px solid var(--lilac);
-  border-radius: var(--r-s);
+  border-radius: var(--pill);
   background: var(--paper);
+  font-weight: 650;
+  text-decoration: none;
 }
 input:checked + .app {
   border-color: var(--violet);
   background: var(--violet);
   color: var(--paper);
 }
-.app small {
-  color: var(--ink-soft);
-  font-size: 1rem;
-}
-input:checked + .app small {
-  color: inherit;
+@media (hover: hover) {
+  .apps label:hover input:not(:checked) + .app,
+  a.app:hover {
+    background: var(--lilac-2);
+  }
 }
 
 .toggle {
@@ -629,9 +626,14 @@ input:checked + .app small {
   justify-content: space-between;
   gap: 0 calc(1.75rem + 4px); /* два вылета тихих кнопок */
 }
-.telegram-steps {
+.telegram-steps,
+.no-message {
   display: grid;
   gap: 1rem;
+}
+.no-message {
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--lilac-2);
 }
 
 /* Дом: один рисунок на первой странице, входе и в кабинете. Размер задаёт экран. */
@@ -649,10 +651,74 @@ input:checked + .app small {
 .house-window[data-lit] .house-dark {
   visibility: hidden;
 }
-.house-day {
+
+/* Акция: баннер на первой странице, в кабинете и над тарифами. */
+.promo {
+  --focus: var(--light);
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0.75rem 1rem;
+  width: 100%;
+  padding: 2.375rem 1.25rem 1.25rem;
+  overflow: clip;
+  border-radius: var(--r-m);
+  background: linear-gradient(100deg, var(--violet), var(--violet-deep));
+  color: var(--paper);
+}
+.garland {
+  position: absolute;
+  inset: 0 0 auto;
+  width: 100%;
+}
+.gift {
+  align-self: start;
+  width: 3.5rem;
+  height: 3.5rem;
+}
+.promo-text {
+  display: grid;
+  gap: 0.375rem;
+}
+.promo-offer {
   font-family: var(--display);
-  font-size: 44px;
+  font-size: clamp(1.625rem, 1.45rem + 0.8vw, 2.125rem);
   font-weight: 800;
-  text-anchor: middle;
-  fill: var(--ink);
+  line-height: 1.05;
+}
+.promo-until::first-letter {
+  text-transform: uppercase;
+}
+.promo-until {
+  display: inline-block;
+}
+.promo-action {
+  grid-column: 2;
+}
+.promo .promo-action .button-plain {
+  border-color: transparent;
+  background: var(--paper);
+  color: var(--violet-deep);
+}
+@media (hover: hover) {
+  .promo .promo-action .button-plain:hover {
+    background: var(--light-soft);
+    color: var(--ink);
+  }
+}
+@media (width >= 46rem) {
+  .promo {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    column-gap: 1.25rem;
+    padding-inline: 1.5rem;
+  }
+  .promo-action {
+    grid-column: auto;
+  }
+  .gift {
+    align-self: center;
+    width: 4rem;
+    height: 4rem;
+  }
 }

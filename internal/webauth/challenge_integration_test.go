@@ -5,9 +5,12 @@ package webauth
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -177,7 +180,7 @@ func TestTelegramChallenge(t *testing.T) {
 	e := newAuthEnv(t)
 	ctx := context.Background()
 	start := func(browser string) (*Challenge, string) {
-		ch, arg, err := e.r.StartTelegram(ctx, Start{Purpose: PurposeLogin, Browser: browser, ClientLabel: "Chrome, Windows"}, "old_name")
+		ch, arg, err := e.r.StartTelegram(ctx, Start{Purpose: PurposeLogin, Browser: browser, ClientLabel: "Chrome, Windows"}, "old_name", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -235,7 +238,7 @@ func TestChallengeBelongsToSessionAndOwner(t *testing.T) {
 	e := newAuthEnv(t)
 	ctx := context.Background()
 	e.exec(`INSERT INTO accounts (account_id, telegram_id, email, email_key) VALUES (300, 300, 'owner@example.com', 'owner@example.com')`)
-	ch, arg, err := e.r.StartTelegram(ctx, Start{Purpose: PurposeReauth, Browser: "b", AccountID: 300, SessionID: 7}, "")
+	ch, arg, err := e.r.StartTelegram(ctx, Start{Purpose: PurposeReauth, Browser: "b", AccountID: 300, SessionID: 7}, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,6 +256,262 @@ func TestChallengeBelongsToSessionAndOwner(t *testing.T) {
 		}
 	}
 	if _, err := e.r.Verify(ctx, ch.ID, "b", 7, op.Code, noop); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *authEnv) direct(browser, name string) (*Challenge, string) {
+	e.t.Helper()
+	ch, arg, err := e.r.StartTelegram(context.Background(), Start{Purpose: PurposeLogin, Browser: browser}, name, true)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return ch, arg
+}
+
+// Код по введённому имени: одна просьба сайта — один код.
+func TestDirectCode(t *testing.T) {
+	e := newAuthEnv(t)
+	ctx := context.Background()
+	e.exec(`INSERT INTO telegram_users (telegram_id, username) VALUES (100, 'Ivan_P'), (200, 'other')`)
+	owner := accounts.Profile{TelegramID: 100, Username: "Ivan_P", FirstName: "Иван"}
+
+	ch, _ := e.direct("b", "ivan_p")
+	if !ch.Direct || ch.ResendIn(time.Now()) < 55*time.Second || !ch.ByRequest() {
+		t.Fatalf("%+v", ch)
+	}
+	to, err := e.r.FindRecipients(ctx, ch.ID)
+	if err != nil || !to.ByName || len(to.Telegram) != 1 || to.Telegram[0] != 100 {
+		t.Fatalf("%+v %v", to, err)
+	}
+	op, err := e.r.IssueDirect(ctx, ch.ID, owner)
+	if err != nil || op.Code == "" {
+		t.Fatalf("%+v %v", op, err)
+	}
+	// Срок не сдвинулся: по нему на сайте было бы видно, что получатель нашёлся.
+	if !op.ExpiresAt.Equal(ch.ExpiresAt) {
+		t.Fatalf("expiry moved: %s → %s", ch.ExpiresAt, op.ExpiresAt)
+	}
+	// Повтор сообщения.
+	if _, err := e.r.IssueDirect(ctx, ch.ID, owner); !errors.Is(err, ErrGone) {
+		t.Fatalf("second code for one request: %v", err)
+	}
+	if _, err := e.r.FindRecipients(ctx, ch.ID); !errors.Is(err, ErrGone) {
+		t.Fatalf("answered request: %v", err)
+	}
+
+	// Ещё раз — не раньше чем через минуту, и прежний код перестаёт подходить.
+	if _, err := e.r.AskAgain(ctx, ch.ID, "b"); !errors.Is(err, ErrTooSoon) {
+		t.Fatalf("too soon: %v", err)
+	}
+	e.exec(`UPDATE web_auth_challenges SET asked_at = now() - interval '61 seconds'`)
+	if _, err := e.r.AskAgain(ctx, ch.ID, "another browser"); !errors.Is(err, ErrGone) {
+		t.Fatalf("another browser: %v", err)
+	}
+	if _, err := e.r.AskAgain(ctx, ch.ID, "b"); err != nil {
+		t.Fatal(err)
+	}
+	again, err := e.r.IssueDirect(ctx, ch.ID, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Code != op.Code {
+		if err := e.verify(ch.ID, "b", op.Code); !errors.Is(err, ErrWrongCode) {
+			t.Fatalf("previous code: %v", err)
+		}
+	}
+	got, err := e.r.Verify(ctx, ch.ID, "b", 0, again.Code, func(context.Context, pgx.Tx, *Challenge) error { return nil })
+	if err != nil || got.Telegram != owner {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if _, err := e.r.IssueDirect(ctx, ch.ID, owner); !errors.Is(err, ErrGone) {
+		t.Fatalf("used request: %v", err)
+	}
+}
+
+// По ответам сайта нельзя узнать, есть ли у бота пользователь с таким именем.
+func TestDirectRequestHidesWhetherTheNameIsKnown(t *testing.T) {
+	e := newAuthEnv(t)
+	ctx := context.Background()
+	e.exec(`INSERT INTO telegram_users (telegram_id, username) VALUES (100, 'known_name')`)
+
+	run := func(browser, name string) []string {
+		var log []string
+		note := func(step string, ch *Challenge, err error) {
+			line := step + ": " + fmt.Sprint(err)
+			if ch != nil {
+				line += fmt.Sprintf(" left=%d resend=%t expires=%s", ch.AttemptsLeft(), ch.ResendIn(time.Now()) > 0,
+					ch.ExpiresAt.Sub(ch.AskedAt).Round(time.Millisecond))
+			}
+			log = append(log, line)
+		}
+		ch, _ := e.direct(browser, name)
+		bad := "000000"
+		answer := func() {
+			to, err := e.r.FindRecipients(ctx, ch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range to.Telegram {
+				op, err := e.r.IssueDirect(ctx, ch.ID, accounts.Profile{TelegramID: id, Username: name})
+				if err != nil {
+					t.Fatal(err)
+				}
+				bad = wrong(op.Code)
+			}
+		}
+		answer()
+		got, err := e.r.Get(ctx, ch.ID, browser)
+		note("after the bot", got, err)
+		verify := func() {
+			got, err := e.r.Verify(ctx, ch.ID, browser, 0, bad, func(context.Context, pgx.Tx, *Challenge) error { return nil })
+			note("wrong code", got, err)
+		}
+		verify()
+		e.exec(`UPDATE web_auth_challenges SET asked_at = asked_at - interval '61 seconds', expires_at = expires_at - interval '61 seconds' WHERE id = $1`, ch.ID)
+		got, err = e.r.AskAgain(ctx, ch.ID, browser)
+		note("ask again", got, err)
+		answer()
+		for range maxAttempts {
+			verify()
+		}
+		got, err = e.r.AskAgain(ctx, ch.ID, browser)
+		note("too soon", got, err)
+		return log
+	}
+	known, unknown := run("b1", "Known_Name"), run("b2", "nobody_at_all")
+	if !slices.Equal(known, unknown) {
+		t.Fatalf("answers differ:\nknown   %q\nunknown %q", known, unknown)
+	}
+}
+
+func TestAskLimit(t *testing.T) {
+	e := newAuthEnv(t)
+	ctx := context.Background()
+	ch, _ := e.direct("b", "nobody_at_all")
+	for i := range maxSends {
+		e.exec(`UPDATE web_auth_challenges SET asked_at = now() - interval '61 seconds'`)
+		_, err := e.r.AskAgain(ctx, ch.ID, "b")
+		if last := i == maxSends-1; last != errors.Is(err, ErrTooMany) || (!last && err != nil) {
+			t.Fatalf("repeat %d: %v", i+1, err)
+		}
+	}
+	// У запроса со ссылкой просить некого.
+	link, _, err := e.r.StartTelegram(ctx, Start{Purpose: PurposeLogin, Browser: "b"}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.r.AskAgain(ctx, link.ID, "b"); !errors.Is(err, ErrGone) {
+		t.Fatalf("request without a name: %v", err)
+	}
+}
+
+// Имя введено с ошибкой и принадлежит другому: код ушёл ему, но ссылка из того
+// же запроса отдаёт запрос тому, кто её открыл.
+func TestLinkOverridesTheTypedName(t *testing.T) {
+	e := newAuthEnv(t)
+	ctx := context.Background()
+	e.exec(`INSERT INTO telegram_users (telegram_id, username) VALUES (100, 'me_myself'), (200, 'neighbor')`)
+	me, neighbor := accounts.Profile{TelegramID: 100, Username: "me_myself"}, accounts.Profile{TelegramID: 200, Username: "neighbor"}
+
+	ch, arg := e.direct("b", "neighbor")
+	wrongOne, err := e.r.IssueDirect(ctx, ch.ID, neighbor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Сам адресат, открыв ссылку следом, второго кода не получает.
+	if _, err := e.r.OpenTelegram(ctx, arg, neighbor); !errors.Is(err, ErrTooSoon) {
+		t.Fatalf("the same person: %v", err)
+	}
+	mine, err := e.r.OpenTelegram(ctx, arg, me)
+	if err != nil {
+		t.Fatalf("the link: %v", err)
+	}
+	// Дальше запрос принадлежит открывшему: ни сосед, ни повтор просьбы его не вернут.
+	if _, err := e.r.OpenTelegram(ctx, arg, neighbor); !errors.Is(err, ErrOtherUser) {
+		t.Fatalf("neighbor after the link: %v", err)
+	}
+	e.exec(`UPDATE web_auth_challenges SET asked_at = now() - interval '61 seconds'`)
+	if _, err := e.r.AskAgain(ctx, ch.ID, "b"); err != nil {
+		t.Fatal(err)
+	}
+	to, err := e.r.FindRecipients(ctx, ch.ID)
+	if err != nil || to.ByName || len(to.Telegram) != 1 || to.Telegram[0] != 100 {
+		t.Fatalf("%+v %v", to, err)
+	}
+	if _, err := e.r.IssueDirect(ctx, ch.ID, neighbor); !errors.Is(err, ErrOtherUser) {
+		t.Fatalf("neighbor by name: %v", err)
+	}
+	if wrongOne.Code != mine.Code {
+		if err := e.verify(ch.ID, "b", wrongOne.Code); !errors.Is(err, ErrWrongCode) {
+			t.Fatalf("neighbor's code: %v", err)
+		}
+	}
+	got, err := e.r.Verify(ctx, ch.ID, "b", 0, mine.Code, func(context.Context, pgx.Tx, *Challenge) error { return nil })
+	if err != nil || got.Telegram != me || got.ByRequest() {
+		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+func TestUndeliveredDirectCode(t *testing.T) {
+	e := newAuthEnv(t)
+	ctx := context.Background()
+	p := accounts.Profile{TelegramID: 100, Username: "me_myself"}
+	ch, arg := e.direct("b", "me_myself")
+	lost, err := e.r.IssueDirect(ctx, ch.ID, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Временный отказ: на ту же просьбу можно ответить снова.
+	if err := e.r.Undelivered(ctx, ch.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	second, err := e.r.IssueDirect(ctx, ch.ID, p)
+	if err != nil || second.Sends != 1 {
+		t.Fatalf("%+v %v", second, err)
+	}
+	// Бот заблокирован: код не дошёл, получатель забыт, работает ссылка.
+	if err := e.r.Undelivered(ctx, ch.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{lost.Code, second.Code} {
+		if err := e.verify(ch.ID, "b", code); !errors.Is(err, ErrWrongCode) {
+			t.Fatalf("undelivered code: %v", err)
+		}
+	}
+	if _, err := e.r.FindRecipients(ctx, ch.ID); !errors.Is(err, ErrGone) {
+		t.Fatalf("the same request is answered again: %v", err)
+	}
+	op, err := e.r.OpenTelegram(ctx, arg, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.verify(ch.ID, "b", op.Code); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Повторное подтверждение: код уходит в Telegram аккаунта и никому больше.
+func TestDirectConfirmation(t *testing.T) {
+	e := newAuthEnv(t)
+	ctx := context.Background()
+	e.exec(`INSERT INTO accounts (account_id, telegram_id) VALUES (300, 300)`)
+	ch, _, err := e.r.StartTelegram(ctx, Start{Purpose: PurposeReauth, Browser: "b", AccountID: 300, SessionID: 7}, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	to, err := e.r.FindRecipients(ctx, ch.ID)
+	if err != nil || to.ByName || len(to.Telegram) != 1 || to.Telegram[0] != 300 {
+		t.Fatalf("%+v %v", to, err)
+	}
+	if _, err := e.r.IssueDirect(ctx, ch.ID, accounts.Profile{TelegramID: 301}); !errors.Is(err, ErrOtherUser) {
+		t.Fatalf("another telegram: %v", err)
+	}
+	op, err := e.r.IssueDirect(ctx, ch.ID, accounts.Profile{TelegramID: 300})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.r.Verify(ctx, ch.ID, "b", 7, op.Code, func(context.Context, pgx.Tx, *Challenge) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 }

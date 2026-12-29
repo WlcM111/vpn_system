@@ -190,30 +190,23 @@ test("Telegram: вход по имени и привязка почты", async 
     () => page.getByLabel("Имя в Telegram").waitFor(),
   );
   await login.act(
-    "ввести имя (можно пропустить)",
+    "ввести имя",
     () => page.getByLabel("Имя в Telegram").fill(`@${user.username}`),
     async () => undefined,
   );
+  const before = (await user.messages()).length;
   await login.act(
     "«Получить код в Telegram»",
     () => button(page, "Получить код в Telegram").click(),
-    () => link(page, "Открыть бота").waitFor(),
+    () => code(page).waitFor(),
   );
-  const bot = (await link(page, "Открыть бота").getAttribute("href")) ?? "";
-  let fromBot = "";
+  const fromBot = await user.codeMessage(before);
   await login.act(
-    "«Открыть бота» и «Запустить»",
-    async () => {
-      fromBot = await user.codeFrom(bot);
-    },
-    () => page.getByText("Бот прислал код в Telegram").waitFor(),
-  );
-  await login.act(
-    "ввести код из бота",
+    "ввести код из сообщения",
     () => code(page).fill(fromBot),
     () => title(page, /Доступа пока нет/).waitFor(),
   );
-  login.done(6);
+  login.done(5);
 
   const email = newEmail("ux");
   const bind = new Walk("привязка почты", "кабинет", "в настройках видна почта");

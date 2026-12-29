@@ -8,6 +8,7 @@ import type { Me, PlatformId } from "../../src/lib/types.ts";
 import {
   access,
   accounts,
+  directChallenge,
   emailChallenge,
   friends,
   history,
@@ -40,6 +41,8 @@ export interface Screen {
   act?: (page: Page) => Promise<void>;
   /** Где состояние существует; без списка — везде. */
   devices?: Device[];
+  /** Приложения на устройстве нет: ссылка на него ничего не открывает. */
+  appMissing?: boolean;
 }
 
 const ok = (body: unknown): Reply => ({ body });
@@ -55,7 +58,7 @@ export const problems = {
   username: fail(
     400,
     "invalid_username",
-    "Имя в Telegram состоит из латинских букв, цифр и подчёркиваний. Можно оставить поле пустым.",
+    "Имя в Telegram начинается с латинской буквы и состоит из букв, цифр и подчёркиваний. Его видно в настройках Telegram.",
   ),
   mail: fail(
     502,
@@ -76,18 +79,9 @@ export const problems = {
   confirm: fail(403, "confirm_required", "Подтвердите, что это вы: пришлём код."),
 };
 
-const schemes: Record<string, string> = {
-  v2rage: "v2rage://import?url=",
-  happ: "happ://add/",
-  incy: "incy://add/",
-  v2raytun: "v2raytun://import/",
-};
-
 /** Личная ссылка; без выбора на странице — то, что выбрано в боте. */
-const personal = (body: Record<string, unknown>): Reply => {
-  const app = String(body.app ?? "v2rage");
-  return ok(link((body.platform ?? "ios") as PlatformId, app, schemes[app]));
-};
+const personal = (body: Record<string, unknown>): Reply =>
+  ok(link((body.platform ?? "ios") as PlatformId, String(body.app ?? "v2rage")));
 
 /** Ответы по умолчанию для вошедшего. */
 const cabinet: Api = {
@@ -109,14 +103,14 @@ const cabinet: Api = {
 
 const guest: Api = {
   "POST auth/email/start": ok(emailChallenge),
-  "POST auth/telegram/start": ok(telegramChallenge),
+  "POST auth/telegram/start": ok(directChallenge),
   "POST link/email/start": ok({ ...emailChallenge, purpose: "link" }),
-  "POST link/telegram/start": ok({ ...telegramChallenge, purpose: "link" }),
+  "POST link/telegram/start": ok({ ...directChallenge, purpose: "link" }),
   "POST reauth/start": ok({ ...emailChallenge, purpose: "reauth" }),
   "POST auth/resend": ok(emailChallenge),
   "POST auth/cancel": ok({}),
   "POST auth/verify": problems.wrongCode,
-  "GET auth/challenge/*": ok(telegramChallenge),
+  "GET auth/challenge/*": ok(directChallenge),
   "POST connect/open": personal,
   "POST connect/status": ok({ now: NOW.toISOString() }),
 };
@@ -130,11 +124,16 @@ const askEmailCode = async (page: Page) => {
   await click(page, "Получить код");
   await code(page).waitFor();
 };
-const askTelegramCode = async (page: Page) => {
+const askTelegramCode = async (page: Page, name = "anna_petrova") => {
   await page.getByRole("radio", { name: "Через Telegram" }).check();
-  await page.getByLabel("Имя в Telegram").fill("anna_petrova");
+  await page.getByLabel("Имя в Telegram").fill(name);
   await click(page, "Получить код в Telegram");
   await page.getByRole("link", { name: "Открыть бота" }).waitFor();
+};
+/** Имени нет: вместо сообщения — ссылка на бота. */
+const byLink: Api = {
+  "POST auth/telegram/start": ok(telegramChallenge),
+  "GET auth/challenge/*": ok(telegramChallenge),
 };
 const openMore = (page: Page, name: string) => page.locator("summary", { hasText: name }).click();
 const device = async (page: Page, name: string) => {
@@ -265,17 +264,32 @@ const publicScreens: Screen[] = [
       await page.getByRole("radio", { name: "Через Telegram" }).check();
       await page.getByLabel("Имя в Telegram").fill("анна петрова");
       await click(page, "Получить код в Telegram");
-      await page.getByText("Имя в Telegram состоит").waitFor();
+      await page.getByText("Имя в Telegram начинается").waitFor();
     },
   },
-  { id: "login-telegram-wait", screen: "Вход", state: "ждём бота", path: "/login", act: askTelegramCode },
+  {
+    id: "login-telegram-code",
+    screen: "Вход",
+    state: "код отправлен в Telegram",
+    path: "/login",
+    act: (page) => askTelegramCode(page),
+  },
+  {
+    id: "login-telegram-wait",
+    screen: "Вход",
+    state: "имени нет, ждём перехода в бота",
+    path: "/login",
+    api: byLink,
+    act: (page) => askTelegramCode(page, ""),
+  },
   {
     id: "login-telegram-qr",
     screen: "Вход",
     state: "QR-код бота",
     path: "/login",
+    api: byLink,
     act: async (page) => {
-      await askTelegramCode(page);
+      await askTelegramCode(page, "");
       await openMore(page, "Telegram на другом устройстве");
     },
   },
@@ -284,7 +298,7 @@ const publicScreens: Screen[] = [
     screen: "Вход",
     state: "бот прислал код",
     path: "/login",
-    api: { "GET auth/challenge/*": ok({ ...telegramChallenge, code_sent: true }) },
+    api: { ...byLink, "GET auth/challenge/*": ok({ ...telegramChallenge, code_sent: true }) },
     act: async (page) => {
       await page.getByRole("radio", { name: "Через Telegram" }).check();
       await click(page, "Получить код в Telegram");
@@ -444,13 +458,24 @@ const cabinetScreens: Screen[] = [
   {
     id: "connect-apps",
     screen: "Подключение",
-    state: "другие приложения для iPhone",
+    state: "другое приложение для iPhone",
     path: "/app/connect",
     me: signedIn(access.trialNew),
     act: async (page) => {
       await device(page, "iPhone или iPad");
-      await openMore(page, "Другие приложения");
-      await page.locator(".apps").getByRole("radio", { name: /INCY/ }).check();
+      await page.locator(".apps").getByRole("radio", { name: "INCY" }).check();
+    },
+  },
+  {
+    id: "connect-stuck",
+    screen: "Подключение",
+    state: "приложение не открылось",
+    path: "/app/connect",
+    me: signedIn(access.trialNew),
+    appMissing: true,
+    act: async (page) => {
+      await page.getByRole("link", { name: "Подключить", exact: true }).click();
+      await page.getByText("Приложение не открылось").waitFor();
     },
   },
   {
@@ -703,18 +728,31 @@ export const screens: readonly Screen[] = [
 /**
  * Ссылки вида v2rage:// в браузере стенда открывать нечем, а незавершённый
  * переход останавливает Playwright. Нажатие остаётся, переход отменяется.
+ *
+ * installed — приложение как будто установлено: страница уходит на задний план
+ * и возвращается. Иначе не происходит ничего, как и в настоящем браузере.
  */
-export async function ignoreAppLinks(page: Page): Promise<void> {
-  await page.addInitScript(() => {
+export async function ignoreAppLinks(page: Page, installed = true): Promise<void> {
+  await page.addInitScript((opens) => {
+    const visibility = (value: string) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => value });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
     document.addEventListener(
       "click",
       (event) => {
         const link = event.target instanceof Element ? event.target.closest("a") : null;
-        if (link && !/^(https?|mailto):/.test(link.href)) event.preventDefault();
+        if (!link || /^(https?|mailto):/.test(link.href)) return;
+        event.preventDefault();
+        if (!opens) return;
+        setTimeout(() => {
+          visibility("hidden");
+          visibility("visible");
+        }, 200);
       },
       true,
     );
-  });
+  }, installed);
 }
 
 /** Подставляет ответы API и открывает экран в нужном состоянии. */
@@ -727,7 +765,7 @@ export async function openScreen(page: Page, screen: Screen): Promise<void> {
     await page.unrouteAll({ behavior: "ignoreErrors" });
   }
   await page.clock.setFixedTime(NOW);
-  await ignoreAppLinks(page);
+  await ignoreAppLinks(page, !screen.appMissing);
   const api: Api = { "GET me": ok(screen.me ?? { signed_in: false }), ...guest, ...screen.api };
   const calls = new Map<string, number>();
   await page.route("**/api/**", async (route: Route) => {
