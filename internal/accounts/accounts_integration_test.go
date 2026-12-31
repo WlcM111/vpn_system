@@ -200,11 +200,16 @@ func TestLoginEmailIsOneAccount(t *testing.T) {
 	}
 }
 
+// refuse — сложить права нельзя. Как они складываются, проверяет internal/merge.
+func refuse(_ context.Context, _ pgx.Tx, current, other *Account) (*Merged, error) {
+	return &Merged{To: current.ID, From: other.ID, Refusal: "test"}, nil
+}
+
 func TestLinkOutcomes(t *testing.T) {
 	ctx := context.Background()
 	link := func(t *testing.T, pool *pgxpool.Pool, acc int64, tg int64) LinkResult {
 		t.Helper()
-		res, err := LinkTelegram(ctx, pool, acc, Profile{TelegramID: tg, Username: "u"})
+		res, err := LinkTelegram(ctx, pool, acc, Profile{TelegramID: tg, Username: "u"}, refuse)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -283,7 +288,7 @@ func TestLinkOutcomes(t *testing.T) {
 				t.Fatalf("%+v", res)
 			}
 		}
-		if res, err := LinkEmail(ctx, pool, 51, mustEmail(t, "d@example.com")); err != nil || res.Outcome != OutcomeConflict {
+		if res, err := LinkEmail(ctx, pool, 51, mustEmail(t, "d@example.com"), refuse); err != nil || res.Outcome != OutcomeConflict {
 			t.Fatalf("other direction %+v %v", res, err)
 		}
 		if n := count(t, pool, `SELECT count(*) FROM accounts WHERE merged_into IS NULL AND ((account_id=51 AND telegram_id=51 AND email IS NULL) OR (account_id=$1 AND telegram_id IS NULL AND email_key='d@example.com'))`, web.ID); n != 2 {
@@ -321,7 +326,7 @@ func TestLinkOutcomes(t *testing.T) {
 			if i%2 == 1 {
 				id = b.ID
 			}
-			wg.Go(func() { res[i], _ = LinkTelegram(ctx, pool, id, Profile{TelegramID: 71}) })
+			wg.Go(func() { res[i], _ = LinkTelegram(ctx, pool, id, Profile{TelegramID: 71}, refuse) })
 		}
 		wg.Wait()
 		if n := count(t, pool, `SELECT count(*) FROM accounts WHERE telegram_id=71`); n != 1 {
@@ -352,9 +357,9 @@ func TestLinkOutcomes(t *testing.T) {
 		for i := range errs {
 			wg.Go(func() {
 				if i%2 == 0 {
-					_, errs[i] = LinkTelegram(ctx, pool, web.ID, Profile{TelegramID: 81})
+					_, errs[i] = LinkTelegram(ctx, pool, web.ID, Profile{TelegramID: 81}, refuse)
 				} else {
-					_, errs[i] = LinkEmail(ctx, pool, 81, Email{Address: "z@example.com", Key: "z@example.com"})
+					_, errs[i] = LinkEmail(ctx, pool, 81, Email{Address: "z@example.com", Key: "z@example.com"}, refuse)
 				}
 			})
 		}

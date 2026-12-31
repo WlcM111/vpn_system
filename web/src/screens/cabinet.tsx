@@ -4,8 +4,8 @@ import { useSignedIn } from "../app/session.tsx";
 import { House } from "../art/house.tsx";
 import { type ApiError, api } from "../lib/api.ts";
 import { date, days, moment } from "../lib/format.ts";
-import { commandDone, useAction } from "../lib/hooks.ts";
-import type { Access } from "../lib/types.ts";
+import { commandDone, useAction, useLoad } from "../lib/hooks.ts";
+import type { Access, Device, DevicesView } from "../lib/types.ts";
 import { Button, ButtonLink, Notice } from "../ui/controls.tsx";
 import { LinkIdentity } from "../ui/link-identity.tsx";
 import { PromoBanner } from "../ui/promo.tsx";
@@ -107,6 +107,8 @@ export function Cabinet() {
           </ButtonLink>
         </PromoBanner>
 
+        <DevicesSummary />
+
         {!account.telegram && !needsTelegram && (
           <section className="aside">
             <h2>Telegram не привязан</h2>
@@ -136,6 +138,27 @@ export function Cabinet() {
         }}
       />
     </main>
+  );
+}
+
+/** Сколько устройств подключено и кому не хватило места. */
+function DevicesSummary() {
+  const { data } = useLoad<DevicesView>("devices");
+  if (!data || (!data.live && data.devices.length === 0)) return null;
+  const count = (status: Device["status"]) => data.devices.filter((d) => d.status === status).length;
+  const active = count("active");
+  const waiting = count("waiting");
+  return (
+    <section className="aside">
+      <h2>Устройства</h2>
+      <p>
+        {data.enforced ? `Подключено ${active} из\u00a0${data.limit}.` : `Подключено: ${active}.`}
+        {waiting > 0 && ` Без доступа: ${waiting}.`}
+      </p>
+      <ButtonLink to="/app/devices" tone="plain" icon="phone">
+        Управлять устройствами
+      </ButtonLink>
+    </section>
   );
 }
 

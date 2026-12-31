@@ -221,7 +221,17 @@ func (a *App) handleConnectStatus(r *request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	device, err := a.recentDevice(r.Context(), accountID)
+	if err != nil {
+		return nil, err
+	}
+	// Трафик виден по устройству: иначе новый телефон считался бы подключённым,
+	// пока работает старый. Прежний общий ключ устройств не различает.
+	seen := access.Seen
+	if device != nil {
+		seen = device.Traffic
+	}
 	// now — часы сервера: по ним интерфейс отличает новое подключение от
 	// прежнего, даже если часы устройства отстают.
-	return map[string]any{"seen": access.Seen, "now": time.Now().UTC()}, nil
+	return map[string]any{"seen": seen, "device": device, "now": time.Now().UTC()}, nil
 }

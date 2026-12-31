@@ -40,6 +40,8 @@ export interface SiteConfig {
   bot: string;
   support: { email: string; telegram: string };
   friend_rule: string;
+  /** Сколько устройств входит в тариф и сколько стоит следующее. */
+  device_rule: string;
   platforms: { id: PlatformId; title: string }[];
   offers: Record<PlatformId, Offer[]>;
   apps: Record<string, VpnApp>;
@@ -118,6 +120,68 @@ export interface VerifyResult {
   created?: boolean;
   link?: "linked" | "already" | "merged" | "conflict" | "occupied";
   conflict_id?: number;
+  /** Почему два аккаунта не объединить. */
+  reason?: "both_paid" | "grace" | "other_login";
+  /** Как сложились права двух аккаунтов; нет — складывать было нечего. */
+  merge?: {
+    until?: string;
+    added_days: number;
+    trial_dropped: boolean;
+    displaced?: string[];
+    refresh: boolean;
+  };
+}
+
+export interface Device {
+  id: number;
+  status: "active" | "waiting" | "blocked";
+  reason?: "limit" | "displaced" | "rotated" | "trial_used" | "owner";
+  name: string;
+  phone: boolean;
+  details?: string;
+  /** Короткий код: по нему различаются одинаковые телефоны. */
+  code?: string;
+  added?: string;
+  used: string;
+}
+
+/** Что можно оплатить: места и до какого дня. */
+export interface PlaceOffer {
+  rub: number;
+  count: number;
+  until: string;
+}
+
+export interface DevicesView {
+  enforced: boolean;
+  included: number;
+  limit: number;
+  free: number;
+  live: boolean;
+  devices: Device[];
+  /** Прежний общий ключ, если им ещё пользуются. */
+  shared?: { id: number; until: string };
+  /** Мест сверх тарифа: оплачено сейчас, войдёт в следующую оплату, не войдёт. */
+  extra: number;
+  extra_until?: string;
+  renewing: number;
+  leaving: number;
+  /** Цена места: «29 ₽ за 30 дней». */
+  rate: string;
+  add?: PlaceOffer;
+  add_refusal?: "no_subscription" | "trial" | "grace" | "max" | "off";
+  extend?: PlaceOffer;
+  /** Доплата за места к каждому тарифу, рубли. */
+  plan_extra?: Record<string, number>;
+}
+
+/** Устройство, которое только что обновило подписку. */
+export interface RecentDevice {
+  name: string;
+  status: Device["status"];
+  reason?: Device["reason"];
+  at: string;
+  traffic?: string;
 }
 
 export interface ConnectLink {
@@ -139,6 +203,10 @@ export type OrderState =
 
 export interface Checkout {
   state: OrderState;
+  /** plan — тариф, devices — только места под устройства. */
+  kind: "plan" | "devices";
+  places?: number;
+  places_until?: string;
   pay_url?: string;
   plan_code?: string;
   days?: number;
@@ -146,12 +214,15 @@ export interface Checkout {
   expires_at?: string;
   /** Дни по акции: до оплаты обещанные, после неё начисленные. */
   bonus_days?: number;
+  /** Доступ уже заканчивался и включён заново: приложению нужно переподключиться. */
+  resumed?: boolean;
   applied: boolean;
   slow: boolean;
 }
 
 export interface HistoryItem {
-  kind: "payment" | "grant";
+  kind: "payment" | "devices" | "grant";
+  places?: number;
   state?: OrderState;
   source?: string;
   at: string;

@@ -30,10 +30,19 @@ func NewFromEnv() *Client {
 	})}
 }
 
-func (c *Client) Incr(ctx context.Context, key string) (int64, error) {
-	return c.rdb.Incr(ctx, key).Result()
-}
+// incrWithin увеличивает счётчик и задаёт ему срок одной операцией. Двумя
+// запросами нельзя: не прошёл второй — счётчик живёт вечно, и тот, кого он
+// ограничивает, остаётся заблокированным навсегда. Срок возвращается и ключам,
+// у которых он так потерялся.
+var incrWithin = goredis.NewScript(`
+local n = redis.call('INCR', KEYS[1])
+if n == 1 or redis.call('PTTL', KEYS[1]) < 0 then
+	redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return n
+`)
 
-func (c *Client) Expire(ctx context.Context, key string, ttl time.Duration) error {
-	return c.rdb.Expire(ctx, key, ttl).Err()
+// IncrWithin считает обращения за окно ttl, которое начинается с первого.
+func (c *Client) IncrWithin(ctx context.Context, key string, ttl time.Duration) (int64, error) {
+	return incrWithin.Run(ctx, c.rdb, []string{key}, ttl.Milliseconds()).Int64()
 }

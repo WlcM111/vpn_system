@@ -28,6 +28,7 @@ func referralScreenText(stats *referrals.Stats, botUsername string) string {
 		add(fmt.Sprintf("За каждые *%d* %s, оформивших платную подписку, вы получаете *1 месяц бесплатно*.\n\n",
 			stats.UsersPerMonth, pluralFriends(stats.UsersPerMonth)))
 	}
+	add("Считаются друзья со своими устройствами: если телефон друга уже был в вашей подписке, приглашение не засчитается.\n\n")
 	add(fmt.Sprintf("👥 Приглашено (с оплатой): *%d*\n", stats.InvitedTotal))
 	add(fmt.Sprintf("🎟 Доступно бесплатных месяцев: *%d*\n", stats.AvailableMonths))
 	if stats.AvailableMonths > 0 {

@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"vpn-platform/internal/accounts"
+	"vpn-platform/internal/devices"
 	"vpn-platform/internal/webauth"
 )
 
@@ -34,7 +35,9 @@ type Config struct {
 	// TrialNetworkLimit — сколько пробных периодов без Telegram можно начать из
 	// одной сети за сутки.
 	TrialNetworkLimit int
-	Mail              MailConfig
+	// PlacePricing — цена места под устройство: та же, что у billing.
+	PlacePricing devices.Pricing
+	Mail         MailConfig
 }
 
 // trialDays — пробный период, который обещают тексты сайта.
@@ -84,6 +87,9 @@ func LoadConfig() (Config, error) {
 	}
 	if _, err := accounts.ParseEmail(cfg.SupportEmail); err != nil {
 		fail("SUPPORT_EMAIL must be an email address: the site shows how to get help")
+	}
+	if cfg.PlacePricing, err = devices.LoadPricing(); err != nil {
+		errs = append(errs, err)
 	}
 	if envInt("TRIAL_DAYS", trialDays) != trialDays {
 		fail("TRIAL_DAYS must be %d: the site promises exactly this trial period", trialDays)

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,7 +56,7 @@ func startPlatformDB(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	for _, dir := range []string{"platform", "billing-service", "tg-bot-gateway",
-		"user-subscription-service", "vpn-orchestrator-service", "crypto-billing-service"} {
+		"user-subscription-service", "vpn-orchestrator-service", "crypto-billing-service", "web-gateway"} {
 		files, err := filepath.Glob(filepath.Join("..", "..", "migrations", dir, "*.sql"))
 		if err != nil {
 			t.Fatal(err)
@@ -86,8 +87,10 @@ type bench struct {
 
 type fakeProfile struct {
 	telegramID int64
+	uuid       string
 	rev        int64
 	enabled    bool
+	up, down   int64 // накопленный трафик ключа
 }
 
 // fakeNode повторяет поведение vpn-node-agent: state.json — это map
@@ -100,6 +103,7 @@ type fakeNode struct {
 	// команда считается успешной.
 	missingInbounds map[string]bool
 	syncs, revokes  int
+	agent           string // версия агента из heartbeat
 }
 
 const (
@@ -167,15 +171,39 @@ func (b *bench) inTx(fn func(tx pgx.Tx) error) {
 	}
 }
 
-// subscribe заводит подписку прямо в базе, минуя событие.
+// subscribe заводит подписку прямо в базе, минуя событие, и одно устройство,
+// если у человека его ещё нет.
 func (b *bench) subscribe(telegramID int64, status string, left time.Duration, rev int64) {
 	b.t.Helper()
 	b.exec(`INSERT INTO telegram_users (telegram_id) VALUES ($1) ON CONFLICT DO NOTHING`, telegramID)
+	b.exec(`INSERT INTO accounts (account_id, telegram_id) VALUES ($1, $1) ON CONFLICT DO NOTHING`, telegramID)
+	if b.count(`SELECT count(*) FROM subscription_devices WHERE account_id = $1`, telegramID) == 0 {
+		b.addDevice(telegramID, 1)
+	}
 	b.exec(`
 		INSERT INTO user_subscriptions (telegram_id, status, country_code, expires_at, access_rev, updated_at)
 		VALUES ($1, $2, 'LT', $3, $4, now() - interval '1 hour')
 		ON CONFLICT (telegram_id) DO UPDATE SET status = $2, expires_at = $3, access_rev = $4, updated_at = now() - interval '1 hour'`,
 		telegramID, status, time.Now().UTC().Add(left).Truncate(time.Microsecond), rev)
+}
+
+// addDevice подключает человеку устройство с номером n; возвращает его id.
+func (b *bench) addDevice(telegramID int64, n int) int64 {
+	b.t.Helper()
+	var id int64
+	if err := b.pool.QueryRow(b.ctx, `
+		INSERT INTO subscription_devices (account_id, hwid_hash, status, added_at, model)
+		VALUES ($1, encode(sha256(convert_to($2, 'UTF8')), 'hex'), 'active', now(), $2) RETURNING id`,
+		telegramID, fmt.Sprintf("Phone %d of %d", n, telegramID)).Scan(&id); err != nil {
+		b.t.Fatal(err)
+	}
+	return id
+}
+
+// device — id первого устройства человека.
+func (b *bench) device(telegramID int64) int64 {
+	b.t.Helper()
+	return int64(b.count(`SELECT id FROM subscription_devices WHERE account_id = $1 ORDER BY id LIMIT 1`, telegramID))
 }
 
 // deliver — узлы применяют накопившиеся команды и присылают подтверждения.
@@ -248,26 +276,27 @@ func (n *fakeNode) applySync(cmd *kafkacontracts.NodeSyncUserCommand) {
 		if n.missingInbounds[p.InboundTag] {
 			continue
 		}
-		n.profiles[p.InboundTag+"|"+p.Email] = fakeProfile{telegramID: cmd.TelegramID, rev: cmd.AccessRev, enabled: true}
+		have := n.profiles[p.InboundTag+"|"+p.Email]
+		have.telegramID, have.uuid, have.rev, have.enabled = cmd.TelegramID, p.VLESSUUID, cmd.AccessRev, true
+		n.profiles[p.InboundTag+"|"+p.Email] = have
 	}
 }
 
+// applyRevoke — как agent.revokeUser: перечисленные профили снимаются, чьими бы
+// узел их ни считал, а без Scope — ещё и всё остальное, что записано за человеком.
 func (n *fakeNode) applyRevoke(cmd *kafkacontracts.NodeRevokeUserCommand) {
 	listed := map[string]bool{}
 	for _, p := range cmd.Profiles {
 		listed[p.InboundTag+"|"+p.Email] = true
 	}
-	affected := func(key string, have fakeProfile) bool {
-		return have.telegramID == cmd.TelegramID &&
-			(cmd.Scope != kafkacontracts.RevokeScopeListedProfiles || listed[key])
-	}
+	onlyListed := cmd.Scope == kafkacontracts.RevokeScopeListedProfiles
 	for key, have := range n.profiles {
-		if affected(key, have) && have.rev > cmd.AccessRev {
+		if have.telegramID == cmd.TelegramID && (!onlyListed || listed[key]) && have.rev > cmd.AccessRev {
 			return
 		}
 	}
 	for key, have := range n.profiles {
-		if affected(key, have) {
+		if listed[key] || (!onlyListed && have.telegramID == cmd.TelegramID) {
 			have.enabled, have.rev = false, cmd.AccessRev
 			n.profiles[key] = have
 		}
@@ -308,6 +337,35 @@ func (n *fakeNode) users() []int64 {
 	return out
 }
 
+// items — строки отчёта: по одной на email. Ключ в нескольких инбаундах узел
+// присылает без тега.
+func (n *fakeNode) items() []kafkacontracts.VPNNodeTrafficItem {
+	index := map[string]int{}
+	var items []kafkacontracts.VPNNodeTrafficItem
+	keys := make([]string, 0, len(n.profiles))
+	for key := range n.profiles {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		p := n.profiles[key]
+		if !p.enabled {
+			continue
+		}
+		inbound, email, _ := strings.Cut(key, "|")
+		if i, ok := index[email]; ok {
+			items[i].InboundTag = ""
+			items[i].Uplink += p.up
+			items[i].Downlink += p.down
+			continue
+		}
+		index[email] = len(items)
+		items = append(items, kafkacontracts.VPNNodeTrafficItem{
+			TelegramID: p.telegramID, Email: email, InboundTag: inbound, Uplink: p.up, Downlink: p.down})
+	}
+	return items
+}
+
 // report — узлы присылают heartbeat и список ключей (как раз в минуту).
 func (b *bench) report() {
 	b.t.Helper()
@@ -315,15 +373,11 @@ func (b *bench) report() {
 		b.inTx(func(tx pgx.Tx) error {
 			if err := b.svc.ApplyNodeHeartbeat(b.ctx, tx, &kafkacontracts.VPNNodeHeartbeatEvent{
 				Type: kafkacontracts.VPNEventNodeHeartbeat, NodeID: n.nodeID, Online: true,
-				AppliedUsers: n.enabledProfiles(), CreatedAt: time.Now().UTC()}); err != nil {
+				AppliedUsers: n.enabledProfiles(), AgentVersion: n.agent, CreatedAt: time.Now().UTC()}); err != nil {
 				return err
 			}
-			items := make([]kafkacontracts.VPNNodeTrafficItem, 0)
-			for _, tg := range n.users() {
-				items = append(items, kafkacontracts.VPNNodeTrafficItem{TelegramID: tg, Email: fmt.Sprintf("tg-%d", tg)})
-			}
 			return b.svc.ApplyNodeTraffic(b.ctx, tx, &kafkacontracts.VPNNodeTrafficEvent{
-				Type: kafkacontracts.VPNEventNodeTraffic, NodeID: n.nodeID, Items: items, CreatedAt: time.Now().UTC()})
+				Type: kafkacontracts.VPNEventNodeTraffic, NodeID: n.nodeID, Items: n.items(), CreatedAt: time.Now().UTC()})
 		})
 	}
 }
@@ -331,9 +385,9 @@ func (b *bench) report() {
 // age сдвигает историю в прошлое — как будто между проходами прошло d.
 func (b *bench) age(d time.Duration) {
 	b.t.Helper()
-	b.exec(`UPDATE vpn_user_node_credentials
+	b.exec(`UPDATE vpn_device_credentials
 	        SET last_sent_at = last_sent_at - $1::interval, last_synced_at = last_synced_at - $1::interval`, d.String())
-	b.exec(`UPDATE vpn_user_traffic_node SET updated_at = updated_at - $1::interval`, d.String())
+	b.exec(`UPDATE vpn_node_telemetry SET updated_at = updated_at - $1::interval, reported_at = reported_at - $1::interval`, d.String())
 }
 
 // tenMinutesLater — следующий проход: прошло 10 минут, узлы отчитались.
@@ -407,8 +461,19 @@ func TestReconcileSendsOnlyDifferences(t *testing.T) {
 		b.wantIdle(fmt.Sprintf("проход %d", i+2))
 	}
 
-	// Раз в сутки ключи обновляются — понемногу, а не все сразу.
+	// Прежнему агенту плановое обновление не отправляется: повтор ключа он
+	// применяет с обрывом соединений человека.
 	b.age(24 * time.Hour)
+	for _, n := range b.nodes {
+		n.agent = "vpn-node-agent/1.1.0"
+	}
+	b.report()
+	b.wantIdle("сутки спустя, прежний агент")
+
+	// Новому — раз в сутки, понемногу, а не все сразу.
+	for _, n := range b.nodes {
+		n.agent = "vpn-node-agent/1.2.0"
+	}
 	b.report()
 	res = b.pass()
 	if n := res.Sent[reasonRefresh]; len(res.Sent) != 1 || n == 0 || n > 2*b.rec.refreshLimit(50) {
@@ -496,11 +561,11 @@ func TestReconcileUnconfirmedAndMissing(t *testing.T) {
 	us := b.nodes[benchUS]
 
 	// Команда потерялась: узел её не подтвердил.
-	b.exec(`UPDATE vpn_user_node_credentials SET last_synced_at = last_sent_at - interval '1 second', last_synced_rev = 0
+	b.exec(`UPDATE vpn_device_credentials SET last_synced_at = last_sent_at - interval '1 second', last_synced_rev = 0
 	        WHERE telegram_id = 1 AND node_id = $1`, benchUS)
-	b.exec(`UPDATE vpn_user_node_credentials SET last_sent_at = now() - interval '1 minute' WHERE telegram_id = 1 AND node_id = $1`, benchUS)
+	b.exec(`UPDATE vpn_device_credentials SET last_sent_at = now() - interval '1 minute' WHERE telegram_id = 1 AND node_id = $1`, benchUS)
 	b.wantIdle("команда ушла минуту назад — ждём")
-	b.exec(`UPDATE vpn_user_node_credentials SET last_sent_at = now() - interval '6 minutes' WHERE telegram_id = 1 AND node_id = $1`, benchUS)
+	b.exec(`UPDATE vpn_device_credentials SET last_sent_at = now() - interval '6 minutes' WHERE telegram_id = 1 AND node_id = $1`, benchUS)
 
 	// Узел без связи: повторы только удлинили бы его очередь.
 	b.exec(`UPDATE vpn_servers SET last_heartbeat_at = now() - interval '1 hour' WHERE node_id = $1`, benchUS)
@@ -529,12 +594,12 @@ func TestReconcileUnconfirmedAndMissing(t *testing.T) {
 	// Свежесозданный ключ ещё не попал в отчёт — это не пропажа.
 	b.subscribe(9, "active", 24*time.Hour, 1)
 	b.pass()
-	b.exec(`UPDATE vpn_user_node_credentials SET last_sent_at = last_sent_at - interval '6 minutes' WHERE telegram_id = 9`)
+	b.exec(`UPDATE vpn_device_credentials SET last_sent_at = last_sent_at - interval '6 minutes' WHERE telegram_id = 9`)
 	b.wantIdle("ключ моложе отчёта")
 
 	// Старый список ни о чём не говорит.
 	b.age(10 * time.Minute)
-	b.exec(`DELETE FROM vpn_user_traffic_node WHERE telegram_id = 3`)
+	b.exec(`UPDATE vpn_node_telemetry SET listed_keys = '{}', listed_accounts = '{}'`)
 	b.wantIdle("список устарел")
 }
 
@@ -603,7 +668,7 @@ func TestReconcileRevokesAccessClosedWithoutEvent(t *testing.T) {
 	if got := b.nodes[benchAT].users(); !reflect.DeepEqual(got, []int64{1, 3}) {
 		t.Fatalf("на узле остались %v, ожидались 1 и 3 (3 закроет обычный путь)", got)
 	}
-	if n := b.count(`SELECT count(*) FROM vpn_user_node_credentials WHERE telegram_id = 2 AND enabled`); n != 0 {
+	if n := b.count(`SELECT count(*) FROM vpn_device_credentials WHERE telegram_id = 2 AND enabled`); n != 0 {
 		t.Fatalf("включённых учёток %d", n)
 	}
 	if n := b.count(`SELECT count(*) FROM vpn_user_access WHERE telegram_id = 2 AND status = 'expired' AND access_rev = 2`); n != 1 {
@@ -669,17 +734,27 @@ func TestReconcileRevokesStrayKeys(t *testing.T) {
 	b.tenMinutesLater()
 	b.wantIdle("после чистки")
 
-	// Человек, чей ключ отозван как неизвестный, пришёл в бот. Пока узел помнит
-	// выключенный профиль с большой ревизией, команду он пропускает; Центр
-	// видит, что ключа в списке нет, и повторяет. Через сутки агент забывает
-	// выключенные профили — и ключ появляется.
+	// Человек, чей прежний ключ отозван как неизвестный, пришёл в бот: у его
+	// устройства своё имя ключа, и выключенный профиль ему не мешает.
 	put(us, 778, 3)
-	us.profiles["vless-reality-in|tg-778-cas-main@vpn-platform.local"] = fakeProfile{telegramID: 778, rev: 3, enabled: true}
 	b.tenMinutesLater()
 	b.pass()
 	b.tenMinutesLater()
 	b.pass()
 	b.subscribe(778, "active", 24*time.Hour, 1)
+	b.pass()
+	if got := us.users(); !reflect.DeepEqual(got, []int64{1, 2, 778}) {
+		t.Fatalf("новый человек не получил ключ: %v", got)
+	}
+
+	// Узел помнит ключ устройства с ревизией больше нынешней (базу восстановили
+	// из копии) и команду пропускает. Центр видит, что ключа в списке нет, и
+	// повторяет; через сутки агент забывает выключенные профили — и ключ
+	// появляется.
+	b.subscribe(779, "active", 24*time.Hour, 1)
+	for _, inbound := range []string{"vless-reality-in", "vless-xhttp-in", "hysteria-in"} {
+		us.profiles[inbound+"|"+deviceEmail(b.device(779), "cas-main")] = fakeProfile{telegramID: 779, rev: 1 << 40}
+	}
 	b.pass()
 	b.tenMinutesLater()
 	if res := b.pass(); res.Sent[reasonMissing] != 1 {
@@ -688,8 +763,8 @@ func TestReconcileRevokesStrayKeys(t *testing.T) {
 	us.pruneDisabled()
 	b.tenMinutesLater()
 	b.pass()
-	if got := us.users(); !reflect.DeepEqual(got, []int64{1, 2, 778}) {
-		t.Fatalf("новый человек не получил ключ: %v", got)
+	if got := us.users(); !reflect.DeepEqual(got, []int64{1, 2, 778, 779}) {
+		t.Fatalf("ключ не вернулся: %v", got)
 	}
 }
 
@@ -739,17 +814,26 @@ func TestReconcileKeepsKeysWhenServerListIsEmpty(t *testing.T) {
 	}
 }
 
-// Ключ человека с доступом на рабочем узле, где у него нет учётки, не
+// Ключ действующего устройства на рабочем узле, где у него нет учётки, не
 // снимается: его приложение могло не обновить подписку после смены сервера.
 func TestReconcileKeepsKeysOfUsersWithAccessOnWorkingNodes(t *testing.T) {
 	b := newBench(t)
 	b.subscribe(1, "trial", 24*time.Hour, 1)
 	b.settle()
 	us := b.nodes[benchUS]
-	us.profiles["vless-reality-in|tg-1-cas-main@vpn-platform.local"] = fakeProfile{telegramID: 1, rev: 1, enabled: true}
+	us.profiles["vless-reality-in|"+deviceEmail(b.device(1), "cas-main")] = fakeProfile{telegramID: 1, rev: 1, enabled: true}
 	for i := 0; i < 3; i++ {
 		b.tenMinutesLater()
 		b.wantIdle(fmt.Sprintf("проход %d", i+1))
+	}
+	// Прежний общий ключ, который аккаунту больше не положен, снимается, хотя
+	// подписка действует; ключ устройства рядом с ним остаётся.
+	us.profiles["vless-reality-in|tg-1-cas-main@vpn-platform.local"] = fakeProfile{telegramID: 1, rev: 1, enabled: true}
+	b.tenMinutesLater()
+	b.pass()
+	b.tenMinutesLater()
+	if res := b.pass(); res.Strays != 1 || us.enabledProfiles() != 1 {
+		t.Fatalf("прежний общий ключ: %+v, профилей на узле %d", res, us.enabledProfiles())
 	}
 	// Доступ закончился — ключ снимается вместе с остальными.
 	b.inTx(func(tx pgx.Tx) error {
@@ -826,14 +910,14 @@ func TestReconcileRefusesToRevokeUnknownMass(t *testing.T) {
 	// Базу восстанавливают из копии: подписки ещё не вернулись.
 	b.exec(`CREATE TABLE saved AS TABLE user_subscriptions`)
 	b.exec(`DELETE FROM user_subscriptions WHERE telegram_id > 5`)
-	b.exec(`UPDATE vpn_user_node_credentials SET updated_at = now() - interval '1 hour'`)
+	b.exec(`UPDATE vpn_device_credentials SET updated_at = now() - interval '1 hour'`)
 	for i := 0; i < 3; i++ {
 		b.report()
 		if res := b.pass(); res.Closed != 0 || res.Strays != 0 {
 			t.Fatalf("проход %d отозвал доступ: %+v", i+1, res)
 		}
 	}
-	b.exec(`DELETE FROM vpn_user_node_credentials WHERE telegram_id > 5`)
+	b.exec(`DELETE FROM vpn_device_credentials WHERE telegram_id > 5`)
 	for i := 0; i < 3; i++ {
 		b.report()
 		if res := b.pass(); res.Closed != 0 || res.Strays != 0 {
@@ -872,7 +956,7 @@ func TestReconcileDoesNotResurrectClosedAccess(t *testing.T) {
 		t.Fatalf("done=%v err=%v", done, err)
 	}
 	b.deliver()
-	if n := b.count(`SELECT count(*) FROM vpn_user_node_credentials WHERE enabled`); n != 0 || len(b.nodes[benchUS].users()) != 0 {
+	if n := b.count(`SELECT count(*) FROM vpn_device_credentials WHERE enabled`); n != 0 || len(b.nodes[benchUS].users()) != 0 {
 		t.Fatalf("включённых учёток %d, ключей %v", n, b.nodes[benchUS].users())
 	}
 }

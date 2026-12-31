@@ -1,9 +1,6 @@
 package vpn_orchestrator
 
-import (
-	"context"
-	"log/slog"
-)
+import "context"
 
 // ============================================================================
 // Загрузка CDN-эндпоинтов (VLESS-over-XHTTP фронтов).
@@ -16,27 +13,25 @@ import (
 // Источник — таблица vpn_cdn_endpoints. Если она пуста, но задан CDN_ADDRESS
 // в окружении — используется он (привязка задаётся CDN_SERVER_KEY).
 //
-// Сборкой строк фида занимается buildGroupedFeedLines (feed_builder.go):
+// Сборкой строк фида занимается buildGroupedFeedLinesWithEndpointsForClient (feed_builder.go):
 // там же гарантируется, что каждому эндпоинту достаётся UUID именно того
 // сервера, к которому он привязан.
 // ============================================================================
 
 // loadCDNEndpoints отдаёт включённые CDN-эндпоинты с учётом глобального
-// рубильника CDN_CONFIG_ENABLED и env-фолбэка. Ошибки не возвращает: CDN —
-// дополнительный транспорт, из-за него подписка падать не должна.
-func (s *Service) loadCDNEndpoints(ctx context.Context) []CDNEndpoint {
+// рубильника CDN_CONFIG_ENABLED и env-фолбэка (см. loadTransportEndpoints).
+func (r *Repository) loadCDNEndpoints(ctx context.Context) ([]CDNEndpoint, error) {
 	if !cdnConfigEnabled() {
-		return nil
+		return nil, nil
 	}
-	endpoints, err := s.repo.ListEnabledCDNEndpoints(ctx)
+	endpoints, err := r.ListEnabledCDNEndpoints(ctx)
 	if err != nil {
-		slog.Error("load cdn endpoints failed", "err", err)
-		endpoints = nil
+		return nil, err
 	}
 	if len(endpoints) == 0 {
 		if envEndpoint, ok := cdnEndpointFromEnv(); ok {
 			endpoints = []CDNEndpoint{envEndpoint}
 		}
 	}
-	return endpoints
+	return endpoints, nil
 }

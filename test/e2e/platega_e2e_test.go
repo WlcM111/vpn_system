@@ -85,8 +85,7 @@ func TestE2EPlategaPaymentGrantsAccess(t *testing.T) {
 		}
 	}
 	waitForActiveSubscription(t, pool, telegramID)
-	waitForCredentials(t, pool, telegramID)
-	body := fetchFeed(t, fetchToken(t, pool, telegramID))
+	body := fetchFeed(t, fetchToken(t, pool, telegramID), "e2e-phone")
 	if !strings.Contains(body, "vless://") {
 		t.Fatalf("фид не содержит конфигурации:\n%s", body)
 	}
@@ -126,7 +125,12 @@ func publishPlategaCheckout(t *testing.T, telegramID int64, commandID string) {
 
 func sendPlategaCallback(t *testing.T, paymentID, payload, secret string) int {
 	t.Helper()
-	body := fmt.Sprintf(`{"id":%q,"amount":89,"currency":"RUB","status":"CONFIRMED","paymentMethod":2,"payload":%q}`, paymentID, payload)
+	return sendPlategaCallbackFor(t, paymentID, payload, secret, "89")
+}
+
+func sendPlategaCallbackFor(t *testing.T, paymentID, payload, secret, amount string) int {
+	t.Helper()
+	body := fmt.Sprintf(`{"id":%q,"amount":%s,"currency":"RUB","status":"CONFIRMED","paymentMethod":2,"payload":%q}`, paymentID, amount, payload)
 	req, err := http.NewRequest(http.MethodPost, billingURL+"/webhooks/platega", bytes.NewReader([]byte(body)))
 	if err != nil {
 		t.Fatal(err)

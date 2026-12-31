@@ -38,7 +38,7 @@ func (r *Repository) ListHysteriaEndpoints(ctx context.Context) ([]HysteriaEndpo
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	rows, err := r.pool.Query(queryCtx, `
+	rows, err := r.q.Query(queryCtx, `
 		SELECT
 			hysteria_key, COALESCE(server_key, ''), enabled, sort_order,
 			address, port, sni, insecure, obfs_type, obfs_password, remarks,

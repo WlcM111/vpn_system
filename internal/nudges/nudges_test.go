@@ -63,6 +63,7 @@ func TestDecideNoTraffic(t *testing.T) {
 		{"paid access still needs help", func(f *Facts) { f.Status = "active" }, Send, ""},
 		{"grace", func(f *Facts) { f.Status = "grace" }, Send, ""},
 		{"no nodes yet", func(f *Facts) { f.Nodes = nil }, Wait, "no_keys_on_nodes"},
+		{"never added to an app", func(f *Facts) { f.Nodes, f.NoDevice = nil, true }, Send, ""},
 		{"never reported", func(f *Facts) { f.Nodes[0].ReportedAt = time.Time{} }, Wait, "telemetry_stale"},
 		{"reported before the hour", func(f *Facts) { f.Nodes[0].ReportedAt = f.DueAt.Add(-time.Second) }, Wait, "telemetry_stale"},
 		{"stale", func(f *Facts) { f.Nodes[0].ReportedAt = now.Add(-telemetryFreshness - time.Second) }, Wait, "telemetry_stale"},

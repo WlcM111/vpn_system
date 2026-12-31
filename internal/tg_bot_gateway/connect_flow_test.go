@@ -153,7 +153,7 @@ func TestEveryConnectButtonWorks(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"c:r", "c:a:ios:happ", "c:a:ios:incy", "c:l:streisand", "c:l:v2rage"} {
+	for _, want := range []string{"c:r", "c:a:ios:happ", "c:a:ios:incy", "c:l:v2raytun", "c:l:v2rage"} {
 		if !seen[want] {
 			t.Errorf("%s is unreachable", want)
 		}

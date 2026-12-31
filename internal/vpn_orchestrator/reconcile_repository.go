@@ -2,7 +2,6 @@ package vpn_orchestrator
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -15,85 +14,30 @@ import (
 // какие ключи держит на самом деле.
 // ============================================================================
 
-// credentialSyncState — учётка пользователя на узле вместе с историей её
-// отправки: что ушло узлу последним и что узел подтвердил.
-type credentialSyncState struct {
-	UserCredential
-
-	// DesiredHash — отпечаток профилей последней отправленной команды
-	// (см. nodeTarget.Hash). Пусто — команда ещё не отправлялась.
-	DesiredHash   string
-	LastSentAt    *time.Time
-	LastSyncedRev int64
-	LastSyncedAt  *time.Time
-}
-
-// ListCredentialSyncStates возвращает учётки пользователей (включённые и
-// выключенные), сгруппированные по telegram_id.
-func (r *Repository) ListCredentialSyncStates(ctx context.Context, telegramIDs []int64) (map[int64][]credentialSyncState, error) {
-	out := make(map[int64][]credentialSyncState, len(telegramIDs))
-	if len(telegramIDs) == 0 {
-		return out, nil
-	}
-	rows, err := r.pool.Query(ctx, `
-		SELECT telegram_id, item_key, server_key, node_id, inbound_tag,
-		       email, vless_uuid, access_rev, enabled,
-		       desired_hash, last_sent_at, last_synced_rev, last_synced_at
-		FROM vpn_user_node_credentials
-		WHERE telegram_id = ANY($1::bigint[])
-		ORDER BY telegram_id, item_key
-	`, telegramIDs)
-	if err != nil {
-		return nil, fmt.Errorf("list credential sync states: %w", err)
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var c credentialSyncState
-		if err := rows.Scan(
-			&c.TelegramID, &c.ItemKey, &c.ServerKey, &c.NodeID, &c.InboundTag,
-			&c.Email, &c.VLESSUUID, &c.AccessRev, &c.Enabled,
-			&c.DesiredHash, &c.LastSentAt, &c.LastSyncedRev, &c.LastSyncedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scan credential sync state: %w", err)
-		}
-		out[c.TelegramID] = append(out[c.TelegramID], c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate credential sync states: %w", err)
-	}
-	return out, nil
-}
-
-// MarkCredentialsSentTx запоминает, какие профили отправлены узлу: по этой
-// отметке reconcile понимает, что повторять команду не нужно.
-func (r *Repository) MarkCredentialsSentTx(ctx context.Context, tx pgx.Tx, telegramID int64, nodeID string, itemKeys []string, hash string) error {
-	_, err := tx.Exec(ctx, `
-		UPDATE vpn_user_node_credentials
-		SET desired_hash = $4,
-		    last_sent_at = now(),
-		    updated_at = now()
-		WHERE telegram_id = $1
-		  AND node_id = $2
-		  AND item_key = ANY($3::text[])
-	`, telegramID, nodeID, itemKeys, hash)
-	if err != nil {
-		return fmt.Errorf("mark credentials sent tx tg=%d node=%s: %w", telegramID, nodeID, err)
-	}
-	return nil
-}
-
 // nodeReport — что узел последний раз сообщил о себе в heartbeat.
 type nodeReport struct {
 	HeartbeatAt *time.Time
 	// AppliedProfiles — сколько профилей узел держит; nil — ещё не сообщал.
 	AppliedProfiles *int
+	AgentVersion    string
+}
+
+// keepsConnections — повторно присланный ключ агент оставляет как есть. До
+// версии 1.2.0 он удалял учётку и добавлял её заново, а Xray 26.12 при удалении
+// обрывает все соединения человека; приложение на Hysteria2 после этого не
+// работало, пока человек не переподключится сам.
+func (n nodeReport) keepsConnections() bool {
+	var major, minor int
+	if _, err := fmt.Sscanf(n.AgentVersion, "vpn-node-agent/%d.%d", &major, &minor); err != nil {
+		return false
+	}
+	return major > 1 || major == 1 && minor >= 2
 }
 
 // ListNodeReports возвращает последние heartbeat включённых узлов по node_id.
 func (r *Repository) ListNodeReports(ctx context.Context) (map[string]nodeReport, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT node_id, last_heartbeat_at, applied_profiles
+		SELECT node_id, last_heartbeat_at, applied_profiles, agent_version
 		FROM vpn_servers
 		WHERE enabled = true AND node_id <> ''
 	`)
@@ -106,7 +50,7 @@ func (r *Repository) ListNodeReports(ctx context.Context) (map[string]nodeReport
 	for rows.Next() {
 		var nodeID string
 		var rep nodeReport
-		if err := rows.Scan(&nodeID, &rep.HeartbeatAt, &rep.AppliedProfiles); err != nil {
+		if err := rows.Scan(&nodeID, &rep.HeartbeatAt, &rep.AppliedProfiles, &rep.AgentVersion); err != nil {
 			return nil, fmt.Errorf("scan node report: %w", err)
 		}
 		out[nodeID] = rep
@@ -117,30 +61,26 @@ func (r *Repository) ListNodeReports(ctx context.Context) (map[string]nodeReport
 	return out, nil
 }
 
-// nodeKeyList — последний список людей, чьи ключи узел держит включёнными.
+// nodeKeyList — ключи, которые узел назвал в последнем отчёте: столько он
+// держит включёнными.
 type nodeKeyList struct {
 	ListedAt time.Time
-	Users    map[int64]struct{}
+	Emails   map[string]struct{}
+	// Accounts — скольким людям они принадлежат.
+	Accounts int
 }
 
 // ListNodeKeys возвращает последний список ключей каждого узла.
 //
 // Источник — отчёты о трафике: агент раз в минуту присылает строку на каждый
-// включённый ключ, даже без трафика, и ApplyNodeTraffic записывает весь отчёт
-// одной транзакцией. Поэтому у всех строк последнего списка одно и то же
-// updated_at, а строка с более старым updated_at — ключ, которого в последнем
-// списке уже нет. Списки старше maxAge не возвращаются: по ним нельзя судить,
-// что на узле сейчас.
+// включённый ключ, даже без трафика. Списки старше maxAge не возвращаются: по
+// ним нельзя судить, что на узле сейчас.
 func (r *Repository) ListNodeKeys(ctx context.Context, maxAge time.Duration) (map[string]nodeKeyList, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT t.node_id, t.telegram_id, t.updated_at
-		FROM vpn_user_traffic_node t
-		JOIN (
-			SELECT node_id, max(updated_at) AS listed_at
-			FROM vpn_user_traffic_node
-			GROUP BY node_id
-		) l ON l.node_id = t.node_id AND l.listed_at = t.updated_at
-		WHERE l.listed_at > now() - $1::interval
+		SELECT node_id, reported_at, listed_keys,
+		       (SELECT count(DISTINCT a) FROM unnest(listed_accounts) AS a)
+		FROM vpn_node_telemetry
+		WHERE updated_at > now() - $1::interval AND listed_keys IS NOT NULL
 	`, maxAge.String())
 	if err != nil {
 		return nil, fmt.Errorf("list node keys: %w", err)
@@ -150,16 +90,15 @@ func (r *Repository) ListNodeKeys(ctx context.Context, maxAge time.Duration) (ma
 	out := make(map[string]nodeKeyList)
 	for rows.Next() {
 		var nodeID string
-		var telegramID int64
-		var listedAt time.Time
-		if err := rows.Scan(&nodeID, &telegramID, &listedAt); err != nil {
-			return nil, fmt.Errorf("scan node key: %w", err)
+		var list nodeKeyList
+		var emails []string
+		if err := rows.Scan(&nodeID, &list.ListedAt, &emails, &list.Accounts); err != nil {
+			return nil, fmt.Errorf("scan node keys: %w", err)
 		}
-		list, ok := out[nodeID]
-		if !ok {
-			list = nodeKeyList{ListedAt: listedAt, Users: make(map[int64]struct{})}
+		list.Emails = make(map[string]struct{}, len(emails))
+		for _, email := range emails {
+			list.Emails[email] = struct{}{}
 		}
-		list.Users[telegramID] = struct{}{}
 		out[nodeID] = list
 	}
 	if err := rows.Err(); err != nil {
@@ -221,7 +160,7 @@ func (r *Repository) ListClosedAccessesWithCredentials(ctx context.Context, sett
 		SELECT c.telegram_id, us.telegram_id IS NOT NULL
 		FROM (
 			SELECT telegram_id, max(updated_at) AS updated_at
-			FROM vpn_user_node_credentials
+			FROM vpn_device_credentials
 			WHERE enabled = true
 			GROUP BY telegram_id
 		) c
@@ -261,57 +200,91 @@ const (
 	// strayNodeRetired — узел убран из vpn_servers: подписка на него больше не
 	// ведёт, и отзывать его ключи при окончании доступа некому.
 	strayNodeRetired strayKeyKind = "node_retired"
+	// strayDeviceOff — подписка действует, но устройство отключено.
+	strayDeviceOff strayKeyKind = "device_off"
 )
 
+// strayKey — что снять с узла. Email пуст — всё, что узел держит для человека;
+// заполнен — ключ одного отключённого устройства.
 type strayKey struct {
-	NodeID     string
+	NodeID string
+	// TelegramID — владелец, каким его знает узел: после объединения аккаунтов
+	// это может быть прежний номер.
 	TelegramID int64
+	Email      string
 }
 
 type strayKeyRow struct {
 	strayKey
 	Kind strayKeyKind
+	// Rev — ревизия для команды: узел игнорирует команду с ревизией ниже
+	// применённой.
+	Rev int64
+	// AccountID — действующий аккаунт владельца.
+	AccountID int64
 }
 
 // ListStrayNodeKeys сравнивает последние списки ключей всех узлов, которые
 // выходят на связь (в том числе убранных из vpn_servers), с выданным доступом
 // и возвращает ключи, которых на узле быть не должно.
 //
-// Ключ законен, если для пары (человек, узел) есть включённая учётка. Ключ
-// человека с действующей подпиской на рабочем узле без учётки сюда не входит:
-// его приложение могло ещё не обновить подписку после смены сервера, а при
-// окончании доступа такой ключ станет strayNoAccess и будет снят.
+// Ключ законен, если устройству выдана включённая учётка на этом узле. Ключ
+// действующего устройства на рабочем узле без такой учётки сюда не входит: его
+// приложение могло ещё не обновить подписку после смены сервера, а когда доступ
+// закончится или устройство отключат, ключ станет лишним и будет снят.
 //
 // Пустая vpn_servers — это неполная база, а не вывод всех узлов разом: в таком
 // случае ни один узел убранным не считается.
+//
+// Устройство узнаётся по учётке, а если её уже нет — по имени ключа
+// (deviceEmail); ключи прежней версии (tg-…) принадлежат общему ключу аккаунта.
 func (r *Repository) ListStrayNodeKeys(ctx context.Context, maxAge time.Duration) ([]strayKeyRow, error) {
-	rows, err := r.pool.Query(ctx, `
-		SELECT t.node_id, t.telegram_id,
-		       CASE
-		           WHEN us.telegram_id IS NULL THEN 'unknown'
-		           WHEN us.status IN ('expired', 'none') THEN 'no_access'
-		           ELSE 'node_retired'
-		       END AS kind
-		FROM vpn_user_traffic_node t
-		JOIN (
-			SELECT node_id, max(updated_at) AS listed_at
-			FROM vpn_user_traffic_node
-			GROUP BY node_id
-		) l ON l.node_id = t.node_id AND l.listed_at = t.updated_at
-		LEFT JOIN user_subscriptions us ON us.telegram_id = t.telegram_id
-		WHERE l.listed_at > now() - $1::interval
-		  AND NOT EXISTS (
-		        SELECT 1 FROM vpn_user_node_credentials c
-		        WHERE c.telegram_id = t.telegram_id AND c.node_id = t.node_id AND c.enabled
-		  )
-		  AND (
-		        us.telegram_id IS NULL
-		     OR us.status IN ('expired', 'none')
-		     OR (NOT EXISTS (SELECT 1 FROM vpn_servers s WHERE s.node_id = t.node_id)
-		         AND EXISTS (SELECT 1 FROM vpn_servers))
-		  )
-		ORDER BY t.node_id, t.telegram_id
-	`, maxAge.String())
+	return r.strayKeys(ctx, maxAge, "", 0)
+}
+
+// strayKeys — то же для одного человека на одном узле (nodeID и telegramID) либо
+// для всех (пустые значения).
+func (r *Repository) strayKeys(ctx context.Context, maxAge time.Duration, nodeID string, telegramID int64) ([]strayKeyRow, error) {
+	rows, err := r.q.Query(ctx, `
+		WITH listed AS (
+			SELECT t.node_id, k.telegram_id, regexp_replace(k.email, '-cdn@', '@') AS email,
+			       COALESCE(a.merged_into, k.telegram_id) AS account_id
+			FROM vpn_node_telemetry t
+			CROSS JOIN LATERAL unnest(t.listed_keys, t.listed_accounts) AS k (email, telegram_id)
+			LEFT JOIN accounts a ON a.account_id = k.telegram_id
+			WHERE t.updated_at > now() - $1::interval
+			  AND ($2::text = '' OR t.node_id = $2::text)
+			  AND ($3::bigint = 0 OR k.telegram_id = $3::bigint)
+		), keys AS (
+			SELECT l.node_id, l.telegram_id, l.email, l.account_id, c.access_rev,
+			       COALESCE(c.device_id, substring(l.email FROM '^dev-([0-9]{1,18})-')::bigint) AS device_id
+			FROM listed l
+			LEFT JOIN vpn_device_credentials c ON c.email = l.email
+			WHERE NOT COALESCE(c.enabled AND c.node_id = l.node_id, false)
+		), judged AS (
+			SELECT k.*, us.access_rev AS user_rev,
+			       CASE
+			           WHEN us.telegram_id IS NULL THEN 'unknown'
+			           WHEN us.status IN ('expired', 'none') THEN 'no_access'
+			           WHEN NOT EXISTS (SELECT 1 FROM vpn_servers s WHERE s.node_id = k.node_id)
+			                AND EXISTS (SELECT 1 FROM vpn_servers) THEN 'node_retired'
+			           WHEN NOT EXISTS (
+			               SELECT 1 FROM subscription_devices d
+			               WHERE d.status = 'active'
+			                 AND (d.id = k.device_id OR (k.device_id IS NULL AND d.account_id = k.account_id AND d.kind = 'shared'))
+			           ) THEN 'device_off'
+			           ELSE ''
+			       END AS kind
+			FROM keys k
+			LEFT JOIN user_subscriptions us ON us.telegram_id = k.account_id
+		)
+		SELECT node_id, telegram_id, CASE WHEN kind = 'device_off' THEN email ELSE '' END AS email, kind,
+		       GREATEST(max(user_rev), max(access_rev), 0), max(account_id)
+		FROM judged
+		WHERE kind <> ''
+		GROUP BY 1, 2, 3, 4
+		ORDER BY 1, 2, 3
+	`, maxAge.String(), nodeID, telegramID)
 	if err != nil {
 		return nil, fmt.Errorf("list stray node keys: %w", err)
 	}
@@ -321,7 +294,7 @@ func (r *Repository) ListStrayNodeKeys(ctx context.Context, maxAge time.Duration
 	for rows.Next() {
 		var k strayKeyRow
 		var kind string
-		if err := rows.Scan(&k.NodeID, &k.TelegramID, &kind); err != nil {
+		if err := rows.Scan(&k.NodeID, &k.TelegramID, &k.Email, &kind, &k.Rev, &k.AccountID); err != nil {
 			return nil, fmt.Errorf("scan stray node key: %w", err)
 		}
 		k.Kind = strayKeyKind(kind)
@@ -334,41 +307,46 @@ func (r *Repository) ListStrayNodeKeys(ctx context.Context, maxAge time.Duration
 }
 
 // ClassifyNodeKeyTx повторяет проверку ListStrayNodeKeys для одного ключа —
-// в транзакции, которая отправит отзыв. Пустой kind — ключ уже законен
-// (человек оплатил или получил доступ после выборки).
-//
-// rev — ревизия доступа для команды узлу: узел игнорирует команду с ревизией
-// ниже применённой.
-func (r *Repository) ClassifyNodeKeyTx(ctx context.Context, tx pgx.Tx, key strayKey) (kind strayKeyKind, rev int64, err error) {
-	var status sql.NullString
-	var accessRev sql.NullInt64
-	var assigned, nodeKnown bool
-	err = tx.QueryRow(ctx, `
-		SELECT us.status, us.access_rev,
-		       EXISTS (
-		           SELECT 1 FROM vpn_user_node_credentials c
-		           WHERE c.telegram_id = $1::bigint AND c.node_id = $2::text AND c.enabled
-		       ),
-		       EXISTS (SELECT 1 FROM vpn_servers s WHERE s.node_id = $2::text)
-		           OR NOT EXISTS (SELECT 1 FROM vpn_servers)
-		FROM (SELECT $1::bigint AS telegram_id) q
-		LEFT JOIN user_subscriptions us ON us.telegram_id = q.telegram_id
-	`, key.TelegramID, key.NodeID).Scan(&status, &accessRev, &assigned, &nodeKnown)
+// в транзакции, которая отправит отзыв. false — ключ уже законен (человек
+// оплатил или вернул устройство после выборки).
+func (r *Repository) ClassifyNodeKeyTx(ctx context.Context, tx pgx.Tx, key strayKey, maxAge time.Duration) (strayKeyRow, bool, error) {
+	rows, err := r.in(tx).strayKeys(ctx, maxAge, key.NodeID, key.TelegramID)
 	if err != nil {
-		return "", 0, fmt.Errorf("classify node key tg=%d node=%s: %w", key.TelegramID, key.NodeID, err)
+		return strayKeyRow{}, false, err
 	}
-	switch {
-	case assigned:
-		return "", 0, nil
-	case !status.Valid:
-		return strayUnknown, 0, nil
-	case status.String == "expired" || status.String == "none":
-		return strayNoAccess, accessRev.Int64, nil
-	case !nodeKnown:
-		return strayNodeRetired, accessRev.Int64, nil
-	default:
-		return "", 0, nil
+	for _, row := range rows {
+		if row.strayKey == key {
+			return row, true, nil
+		}
 	}
+	return strayKeyRow{}, false, nil
+}
+
+// ListNodeInbounds — под какими серверами и инбаундами ключ email мог быть
+// заведён на узле: серверы и пул-айтемы узла, в том числе выключенные, и
+// последняя учётка самого ключа.
+func (r *Repository) ListNodeInbounds(ctx context.Context, nodeID, email string) ([]UserCredential, error) {
+	rows, err := r.q.Query(ctx, `
+		SELECT s.server_key, COALESCE(NULLIF(btrim(p.inbound_tag), ''), s.default_inbound_tag)
+		FROM vpn_servers s
+		LEFT JOIN vpn_pool_items p ON p.server_key = s.server_key
+		WHERE s.node_id = $1
+		UNION
+		SELECT server_key, inbound_tag FROM vpn_device_credentials WHERE email = $2 AND node_id = $1
+		ORDER BY 1, 2
+	`, nodeID, email)
+	if err != nil {
+		return nil, fmt.Errorf("list node inbounds: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (UserCredential, error) {
+		c := UserCredential{NodeID: nodeID, Email: email}
+		err := row.Scan(&c.ServerKey, &c.InboundTag)
+		return c, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list node inbounds: %w", err)
+	}
+	return out, nil
 }
 
 // LockUserAccessTx блокирует проекцию доступа пользователя до конца
@@ -425,12 +403,8 @@ func (r *Repository) GetClosedAccessTx(ctx context.Context, tx pgx.Tx, telegramI
 		closed = state.Status == "expired" || state.Status == "none"
 		return state, state.AccessRev, closed, nil
 	}
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(max(access_rev), 0)
-		FROM vpn_user_node_credentials
-		WHERE telegram_id = $1
-	`, telegramID).Scan(&rev); err != nil {
-		return nil, 0, false, fmt.Errorf("get credentials rev tg=%d: %w", telegramID, err)
+	if rev, err = r.AccountCredentialsRevTx(ctx, tx, telegramID); err != nil {
+		return nil, 0, false, err
 	}
 	return nil, rev, true, nil
 }
@@ -439,7 +413,7 @@ func (r *Repository) GetClosedAccessTx(ctx context.Context, tx pgx.Tx, telegramI
 func (r *Repository) CountEnabledCredentialUsers(ctx context.Context) (int, error) {
 	var n int
 	if err := r.pool.QueryRow(ctx, `
-		SELECT count(DISTINCT telegram_id) FROM vpn_user_node_credentials WHERE enabled = true
+		SELECT count(DISTINCT telegram_id) FROM vpn_device_credentials WHERE enabled = true
 	`).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count enabled credential users: %w", err)
 	}

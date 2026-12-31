@@ -50,6 +50,7 @@ var (
 	limitCheckout     = limit{"checkout-account", 20, time.Hour}
 	limitRotate       = limit{"rotate-account", 5, time.Hour}
 	limitRedeem       = limit{"redeem-account", 20, time.Hour}
+	limitDevices      = limit{"devices-account", 60, time.Hour}
 )
 
 // hit учитывает обращение и сообщает, укладывается ли оно в ограничение.

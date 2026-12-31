@@ -156,16 +156,24 @@ func (a *App) send(ctx context.Context, accountID int64, kind, topic, id string,
 	return commandRef{ID: id}, nil
 }
 
+// Виды команд сайта (web_commands.kind).
+const (
+	commandTrial          = "trial"
+	commandCheckout       = "checkout"
+	commandDeviceCheckout = "device_checkout"
+	commandRotate         = "rotate"
+	commandRedeem         = "redeem"
+)
+
 // ownCommand проверяет, что команду отправил этот аккаунт (или поглощённый им).
-func (a *App) ownCommand(ctx context.Context, accountID int64, id string) (time.Time, error) {
-	var at time.Time
-	err := a.pool.QueryRow(ctx, `
-		SELECT created_at FROM web_commands WHERE command_id = $1 AND account_id = ANY($2)
-	`, id, a.ownIDs(ctx, accountID)).Scan(&at)
+func (a *App) ownCommand(ctx context.Context, accountID int64, id string) (at time.Time, kind string, err error) {
+	err = a.pool.QueryRow(ctx, `
+		SELECT created_at, kind FROM web_commands WHERE command_id = $1 AND account_id = ANY($2)
+	`, id, a.ownIDs(ctx, accountID)).Scan(&at, &kind)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return at, errNotFound
+		return at, "", errNotFound
 	}
-	return at, err
+	return at, kind, err
 }
 
 // ownIDs — аккаунт и поглощённые им: их заказы и команды тоже его.
@@ -192,7 +200,7 @@ func (a *App) ownIDs(ctx context.Context, accountID int64) []int64 {
 // различает сам раздел: по состоянию подписки или по списку месяцев.
 func (a *App) handleCommand(r *request) (any, error) {
 	id := r.PathValue("id")
-	at, err := a.ownCommand(r.Context(), r.session.AccountID, id)
+	at, _, err := a.ownCommand(r.Context(), r.session.AccountID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +224,7 @@ func (a *App) handleTrial(r *request) (any, error) {
 		return nil, err
 	}
 	id := uuid.NewString()
-	return a.send(ctx, acc.ID, "trial", commonkafka.TopicSubscriptionCommands, id, &kafkacontracts.StartTrialCommand{
+	return a.send(ctx, acc.ID, commandTrial, commonkafka.TopicSubscriptionCommands, id, &kafkacontracts.StartTrialCommand{
 		Type: kafkacontracts.SubscriptionCommandStartTrial, CommandID: id, TelegramID: acc.ID,
 	})
 }
@@ -239,7 +247,7 @@ func (a *App) handleRotate(r *request) (any, error) {
 		return nil, errNoAccess
 	}
 	id := uuid.NewString()
-	return a.send(ctx, accountID, "rotate", commonkafka.TopicSubscriptionCommands, id, &kafkacontracts.RotateTokenCommand{
+	return a.send(ctx, accountID, commandRotate, commonkafka.TopicSubscriptionCommands, id, &kafkacontracts.RotateTokenCommand{
 		Type: kafkacontracts.SubscriptionCommandRotateToken, CommandID: id, TelegramID: accountID, Reason: "user_request",
 	})
 }
@@ -282,7 +290,7 @@ func (a *App) handleRedeem(r *request) (any, error) {
 		return nil, errTooMany
 	}
 	id := uuid.NewString()
-	return a.send(ctx, accountID, "redeem", commonkafka.TopicSubscriptionCommands, id, &kafkacontracts.ReferralRedeemCommand{
+	return a.send(ctx, accountID, commandRedeem, commonkafka.TopicSubscriptionCommands, id, &kafkacontracts.ReferralRedeemCommand{
 		Type: kafkacontracts.SubscriptionCommandReferralRedeem, CommandID: id, TelegramID: accountID,
 	})
 }

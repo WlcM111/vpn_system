@@ -380,11 +380,11 @@ rules=""
 for _ in $(seq 1 30); do
 	curl -s --noproxy '*' -m 5 -o /dev/null -X POST "$PROM_URL/-/reload" || true
 	rules="$(curl -s --noproxy '*' -m 5 "$PROM_URL/api/v1/rules" || true)"
-	case "$rules" in *'"SubscriptionsNotClosed"'*) break ;; esac
+	case "$rules" in *'"PaymentNotGranted"'*) break ;; esac
 	sleep 2
 done
 case "$rules" in
-*'"SubscriptionsNotClosed"'*) say "  ✓ Prometheus загрузил правила алертов" ;;
+*'"PaymentNotGranted"'*) say "  ✓ Prometheus загрузил правила алертов" ;;
 *) die "Prometheus не загрузил правила алертов. Журнал: docker logs --tail 40 vpn-platform-prometheus" ;;
 esac
 targets="$(curl -s --noproxy '*' -m 5 "$PROM_URL/api/v1/targets?state=active" || true)"
@@ -410,6 +410,15 @@ if [ -n "$silent" ]; then
 	say "  ! нет связи с узлами: $silent — агент переподключается к Kafka сам, проверьте через несколько минут"
 else
 	say "  ✓ все узлы на связи"
+fi
+# Узлам в Kafka разрешено только своё (KAFKA_NODE_ACL). Отказы сразу после
+# запуска обычны: права выдаёт kafka-init, и до этого узлы ждут.
+granted_at="$(docker inspect -f '{{.State.FinishedAt}}' vpn-platform-kafka-init 2>/dev/null || true)"
+denied="$(docker logs --since "${granted_at:-1m}" vpn-platform-kafka 2>&1 |
+	sed -nE 's/.*Principal = User:(.*) is Denied operation = .*/\1/p' | sort -u | tr '\n' ' ' || true)"
+if [ -n "$denied" ]; then
+	say "  ! Kafka отказывает в доступе узлу с сертификатом: ${denied% }. Нужен сертификат CN=vpn-node-agent."
+	say "    Временно вернуть прежние права: KAFKA_NODE_ACL=false в $ENV_FILE и снова bash $SCRIPT_DIR/$SCRIPT_NAME"
 fi
 
 bash "$SCRIPT_DIR/check_subscription_feed.sh" </dev/null

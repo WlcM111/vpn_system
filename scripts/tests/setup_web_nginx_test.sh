@@ -261,7 +261,14 @@ run
 rc=$?
 n11() { [ "$rc" = 1 ] && grep -q "уже описан в /etc/nginx/conf.d/old.conf" "$BOX/out" && [ ! -e /etc/nginx/sites-enabled/house-web ]; }
 check "N11 домен занят другим файлом: отказ" n11
-rm /etc/nginx/conf.d/old.conf
+# То же, когда файл подключён ссылкой из sites-enabled, как принято в Ubuntu.
+mv /etc/nginx/conf.d/old.conf /etc/nginx/sites-available/old
+ln -s /etc/nginx/sites-available/old /etc/nginx/sites-enabled/old
+run
+rc=$?
+n11b() { [ "$rc" = 1 ] && grep -q "уже описан в /etc/nginx/sites-enabled/old" "$BOX/out" && [ ! -e /etc/nginx/sites-enabled/house-web ]; }
+check "N11b домен занят файлом из sites-enabled: отказ" n11b
+rm /etc/nginx/sites-enabled/old /etc/nginx/sites-available/old
 nginx -s reload
 
 # N12: без WEB_PUBLIC_URL скрипт объясняет, что запустить.

@@ -67,6 +67,7 @@ services:
       KAFKA_EXTERNAL_PROTOCOL: ${KAFKA_EXTERNAL_PROTOCOL:-PLAINTEXT}
       KAFKA_SSL_PASSWORD: ${KAFKA_SSL_PASSWORD:-}
       KAFKA_SSL_CLIENT_AUTH: ${KAFKA_SSL_CLIENT_AUTH:-required}
+      KAFKA_NODE_ACL: ${KAFKA_NODE_ACL:-true}
     command:
       - /bin/sh
       - -c
@@ -80,6 +81,17 @@ services:
           export KAFKA_SSL_TRUSTSTORE_LOCATION=/etc/kafka/secrets/kafka.server.truststore.p12
           export KAFKA_SSL_TRUSTSTORE_PASSWORD="$${KAFKA_SSL_PASSWORD}"
           export KAFKA_SSL_CLIENT_AUTH="$${KAFKA_SSL_CLIENT_AUTH:-required}"
+          # Сертификат есть на каждом узле и релее. Без прав доступа взломанный
+          # узел мог бы записать в billing.events «оплату» или прочитать чужие
+          # сообщения. Узлу разрешено только своё (права выдаёт kafka-init), а
+          # сервисы подключаются по внутренней сети без сертификата (ANONYMOUS).
+          # Поэтому снаружи сертификат обязателен: без него ANONYMOUS стал бы
+          # любой. Решение — docs/adr/0010-nodes-may-only-use-their-topics.md.
+          if [ "$${KAFKA_NODE_ACL:-true}/$${KAFKA_SSL_CLIENT_AUTH}" = "true/required" ]; then
+            export KAFKA_AUTHORIZER_CLASS_NAME=org.apache.kafka.metadata.authorizer.StandardAuthorizer
+            export KAFKA_SUPER_USERS="User:ANONYMOUS"
+            export KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND="false"
+          fi
         fi
         exec /etc/kafka/docker/run
     ports:
@@ -106,11 +118,35 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+    environment:
+      KAFKA_EXTERNAL_PROTOCOL: ${KAFKA_EXTERNAL_PROTOCOL:-PLAINTEXT}
+      KAFKA_SSL_CLIENT_AUTH: ${KAFKA_SSL_CLIENT_AUTH:-required}
+      KAFKA_NODE_ACL: ${KAFKA_NODE_ACL:-true}
     command:
       - /bin/sh
       - -c
-      - >
-        for t in subscription.commands subscription.events billing.commands billing.events tg.notifications vpn.commands vpn.events crypto.commands subscription.commands.dlt subscription.events.dlt billing.commands.dlt billing.events.dlt tg.notifications.dlt vpn.commands.dlt vpn.events.dlt crypto.commands.dlt; do /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$t" --partitions 6 --replication-factor 1; done
+      - |
+        cd /opt/kafka/bin
+        # Права узлов — первыми: пока их нет, узлы не получают команд. Имя — из
+        # сертификата, который выпускает scripts/setup_center_security.sh.
+        allow() {
+          for attempt in 1 2 3 4 5; do
+            ./kafka-acls.sh --bootstrap-server kafka:9092 --add --allow-principal "User:CN=vpn-node-agent" "$$@" && return 0
+            sleep 3
+          done
+          echo "node access was not granted: $$*" >&2
+          exit 1
+        }
+        if [ "$${KAFKA_EXTERNAL_PROTOCOL}/$${KAFKA_NODE_ACL}/$${KAFKA_SSL_CLIENT_AUTH}" = "SSL/true/required" ]; then
+          allow --operation Read --operation Describe --topic vpn.commands
+          allow --operation Read --operation Describe --group vpn-node-agent- --resource-pattern-type prefixed
+          allow --operation Write --operation Describe --topic vpn.events --topic vpn.commands.dlt
+        fi
+        have="$$(./kafka-topics.sh --bootstrap-server kafka:9092 --list)"
+        for t in subscription.commands subscription.events billing.commands billing.events tg.notifications vpn.commands vpn.events crypto.commands subscription.commands.dlt subscription.events.dlt billing.commands.dlt billing.events.dlt tg.notifications.dlt vpn.commands.dlt vpn.events.dlt crypto.commands.dlt; do
+          echo "$$have" | grep -qxF "$$t" ||
+            ./kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$t" --partitions 6 --replication-factor 1 || exit 1
+        done
     restart: "no"
 
   migrate:
@@ -166,6 +202,10 @@ services:
         condition: service_completed_successfully
     environment:
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      # Размер пула соединений. Сумма по шести сервисам должна оставаться
+      # меньше max_connections PostgreSQL (100): раньше каждый сервис мог
+      # занять 20, и под нагрузкой базе не хватало мест.
+      PG_MAX_CONNS: ${PG_POOL_SIZE:-14}
       KAFKA_BROKERS: kafka:9092
       REDIS_ADDR: redis:6379
       BILLING_HTTP_ADDR: :8082
@@ -194,6 +234,13 @@ services:
       PLAN_QUARTERLY_PRICE_RUB: ${PLAN_QUARTERLY_PRICE_RUB:-249.00}
       PLAN_SEMIANNUAL_PRICE_RUB: ${PLAN_SEMIANNUAL_PRICE_RUB:-439.00}
       PLAN_ANNUAL_PRICE_RUB: ${PLAN_ANNUAL_PRICE_RUB:-799.00}
+      # Устройства: в тариф входит 5, место сверх этого стоит
+      # EXTRA_DEVICE_PRICE_RUB за каждые 30 дней (monthly) или за каждую оплату
+      # (once). Значения одни у billing, бота и сайта. DEVICE_LIMIT_ENABLED=false
+      # временно снимает предел.
+      EXTRA_DEVICE_PRICE_RUB: ${EXTRA_DEVICE_PRICE_RUB:-29}
+      EXTRA_DEVICE_BILLING: ${EXTRA_DEVICE_BILLING:-monthly}
+      DEVICE_LIMIT_ENABLED: ${DEVICE_LIMIT_ENABLED:-true}
       BILLING_RENEWAL_TICK: ${BILLING_RENEWAL_TICK:-1m}
       BILLING_GRACE_PERIOD: ${BILLING_GRACE_PERIOD:-72h}
       BILLING_RETRY_SCHEDULE: ${BILLING_RETRY_SCHEDULE:-15m,6h,24h}
@@ -237,7 +284,9 @@ services:
       EXPIRY_SWEEP_MARGIN: ${EXPIRY_SWEEP_MARGIN:-15m}
       EXPIRY_SWEEP_AUTORENEW_MARGIN: ${EXPIRY_SWEEP_AUTORENEW_MARGIN:-168h}
       EXPIRY_SWEEP_BATCH_SIZE: ${EXPIRY_SWEEP_BATCH_SIZE:-200}
+      DEVICE_LIMIT_ENABLED: ${DEVICE_LIMIT_ENABLED:-true}
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      PG_MAX_CONNS: ${PG_POOL_SIZE:-14}
       KAFKA_BROKERS: kafka:9092
       REDIS_ADDR: redis:6379
       USER_SUBSCRIPTION_HTTP_ADDR: :8083
@@ -284,7 +333,9 @@ services:
       # Пробная подписка — только каскад США (сервер cas-main-1). Румыния и
       # Эстония выведены: аренда закончилась.
       TRIAL_SERVER: ${TRIAL_SERVER:-cas-main-1}
+      DEVICE_LIMIT_ENABLED: ${DEVICE_LIMIT_ENABLED:-true}
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      PG_MAX_CONNS: ${PG_POOL_SIZE:-14}
       KAFKA_BROKERS: kafka:9092
       REDIS_ADDR: redis:6379
       VPN_ORCHESTRATOR_HTTP_ADDR: :8084
@@ -360,6 +411,7 @@ services:
         condition: service_completed_successfully
     environment:
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      PG_MAX_CONNS: ${PG_POOL_SIZE:-14}
       KAFKA_BROKERS: kafka:9092
       CRYPTO_BILLING_HTTP_ADDR: :8086
       METRICS_ADDR: :9090
@@ -423,6 +475,7 @@ services:
       TG_ALLOW_MOCK_BACKEND: ${TG_ALLOW_MOCK_BACKEND:-false}
       REFERRAL_USERS_PER_MONTH: ${REFERRAL_USERS_PER_MONTH:-1}
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      PG_MAX_CONNS: ${PG_POOL_SIZE:-14}
       KAFKA_BROKERS: kafka:9092
       REDIS_ADDR: redis:6379
       TG_SUBSCRIPTION_PUBLIC_BASE_URL: ${SUBSCRIPTION_PUBLIC_BASE_URL:-http://localhost:8084/sub/}
@@ -444,9 +497,11 @@ services:
       PLAN_QUARTERLY_PRICE_RUB: ${PLAN_QUARTERLY_PRICE_RUB:-249.00}
       PLAN_SEMIANNUAL_PRICE_RUB: ${PLAN_SEMIANNUAL_PRICE_RUB:-439.00}
       PLAN_ANNUAL_PRICE_RUB: ${PLAN_ANNUAL_PRICE_RUB:-799.00}
+      EXTRA_DEVICE_PRICE_RUB: ${EXTRA_DEVICE_PRICE_RUB:-29}
+      EXTRA_DEVICE_BILLING: ${EXTRA_DEVICE_BILLING:-monthly}
+      DEVICE_LIMIT_ENABLED: ${DEVICE_LIMIT_ENABLED:-true}
       APP_LINK_V2RAYTUN: ${APP_LINK_V2RAYTUN:-}
       APP_LINK_HAPP: ${APP_LINK_HAPP:-}
-      APP_LINK_STREISAND: ${APP_LINK_STREISAND:-}
       APP_LINK_INCY: ${APP_LINK_INCY:-}
       APP_ENV: ${APP_ENV:-}
     ports:
@@ -477,6 +532,7 @@ services:
         condition: service_completed_successfully
     environment:
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      PG_MAX_CONNS: ${PG_POOL_SIZE:-14}
       KAFKA_BROKERS: kafka:9092
       WEB_HTTP_ADDR: :8080
       METRICS_ADDR: :9090
@@ -497,9 +553,11 @@ services:
       PLAN_QUARTERLY_PRICE_RUB: ${PLAN_QUARTERLY_PRICE_RUB:-249.00}
       PLAN_SEMIANNUAL_PRICE_RUB: ${PLAN_SEMIANNUAL_PRICE_RUB:-439.00}
       PLAN_ANNUAL_PRICE_RUB: ${PLAN_ANNUAL_PRICE_RUB:-799.00}
+      EXTRA_DEVICE_PRICE_RUB: ${EXTRA_DEVICE_PRICE_RUB:-29}
+      EXTRA_DEVICE_BILLING: ${EXTRA_DEVICE_BILLING:-monthly}
+      DEVICE_LIMIT_ENABLED: ${DEVICE_LIMIT_ENABLED:-true}
       APP_LINK_V2RAYTUN: ${APP_LINK_V2RAYTUN:-}
       APP_LINK_HAPP: ${APP_LINK_HAPP:-}
-      APP_LINK_STREISAND: ${APP_LINK_STREISAND:-}
       APP_LINK_INCY: ${APP_LINK_INCY:-}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz || exit 1"]

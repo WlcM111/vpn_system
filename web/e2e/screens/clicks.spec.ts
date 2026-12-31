@@ -20,7 +20,7 @@ const outside = [
   /^https:\/\/(support|apps|account)\.apple\.com\//,
   // Страница провайдера из данных экрана «Ждём оплаты».
   "https://pay.example.com/primer",
-  /^(v2rage:\/\/import\?url=|happ:\/\/add\/|incy:\/\/add\/|v2raytun:\/\/import\/|streisand:\/\/import\/)https?/,
+  /^(v2rage:\/\/import\?url=|happ:\/\/add\/|incy:\/\/add\/|v2raytun:\/\/import\/)https?/,
 ];
 const known = (href: string) =>
   outside.some((rule) => (typeof rule === "string" ? rule === href.toLowerCase() : rule.test(href)));
@@ -83,6 +83,8 @@ const pressed = new Set<string>();
 async function press(page: Page, screen: Screen, control: Control, origin: string): Promise<string | null> {
   const where = `«${control.name}»`;
   const target = page.locator(controls).nth(control.index);
+  // /go/bot — переадресация в Telegram: её адрес проверяют сценарии.
+  if (control.href === `${origin}/go/bot`) return null;
   if (control.tag === "A" && !control.href.startsWith(origin)) {
     if (!known(control.href)) return `${where}: неизвестный внешний адрес ${control.href}`;
     const [rel, blank] = [await target.getAttribute("rel"), await target.getAttribute("target")];
@@ -160,6 +162,15 @@ for (const [device, viewport] of Object.entries(viewports)) {
           await openScreen(page, screen);
           await settle(page);
         };
+        // Выбранное приложение сайт запоминает: без очистки следующее нажатие
+        // началось бы с другого экрана.
+        await page.addInitScript(() => {
+          try {
+            window.localStorage.clear();
+          } catch {
+            // Пустая страница до перехода: хранилища у неё нет.
+          }
+        });
         await open();
         const origin = new URL(baseURL ?? "").origin;
         const wrong: string[] = [];

@@ -188,12 +188,14 @@ function Steps() {
 }
 
 function Prices() {
-  const { plans } = useConfig();
+  const { plans, device_rule } = useConfig();
   const { me } = useSession();
   return (
     <section className="floor floor-prices" id="prices" aria-labelledby="prices-title">
       <h2 id="prices-title">Сколько стоит</h2>
-      <p className="lead">Каждая оплата разовая. Карта не сохраняется, сам по себе срок не продлевается.</p>
+      <p className="lead">
+        Каждая оплата разовая. Карта не сохраняется, сам по себе срок не продлевается. {device_rule}
+      </p>
       <ul className="plans">
         <li className="plan plan-trial">
           <h3>7&nbsp;дней</h3>

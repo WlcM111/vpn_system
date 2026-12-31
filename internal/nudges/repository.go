@@ -119,14 +119,16 @@ func LoadFactsTx(ctx context.Context, tx pgx.Tx, id int64) (*Facts, error) {
 		       COALESCE((SELECT SUM(t.uplink + t.downlink) FROM vpn_user_traffic_node t WHERE t.telegram_id = n.account_id), 0)
 		           - COALESCE((SELECT f.baseline_bytes FROM access_first_issues f WHERE f.account_id = n.account_id), 0),
 		       EXISTS (SELECT 1 FROM vpn_user_traffic_node t
-		               WHERE t.telegram_id = n.account_id AND t.last_connect_at >= n.anchor_at)
+		               WHERE t.telegram_id = n.account_id AND t.last_connect_at >= n.anchor_at),
+		       NOT EXISTS (SELECT 1 FROM subscription_devices d
+		                   WHERE d.account_id = n.account_id AND d.added_at IS NOT NULL)
 		FROM user_nudges n
 		JOIN accounts a ON a.account_id = n.account_id
 		LEFT JOIN user_subscriptions us ON us.telegram_id = n.account_id
 		WHERE n.id = $1
 	`, id).Scan(&accountID, &kind, &f.AnchorAt, &f.DueAt, &f.ExpiresAt,
 		&f.TelegramID, &f.BotBlocked, &f.TipsEnabled, &f.Merged,
-		&f.Status, &until, &f.TrafficBytes, &f.Connected)
+		&f.Status, &until, &f.TrafficBytes, &f.Connected, &f.NoDevice)
 	if err != nil {
 		return nil, fmt.Errorf("load nudge facts: %w", err)
 	}
@@ -139,19 +141,20 @@ func LoadFactsTx(ctx context.Context, tx pgx.Tx, id int64) (*Facts, error) {
 	}
 
 	// Каждый узел, на котором у человека есть включённый ключ: он мог
-	// подключиться к любому. Отдельный сервер Hysteria2 (inbound_tag пуст)
-	// статистики в Xray не оставляет.
+	// подключиться к любому. Узел отчитался о человеке, только если назвал все
+	// его ключи. Отдельный сервер Hysteria2 (inbound_tag пуст) статистики в Xray
+	// не оставляет.
 	rows, err := tx.Query(ctx, `
-		SELECT DISTINCT ON (c.node_id)
-		       COALESCE(t.reported_at, 'epoch'::timestamptz),
-		       COALESCE(nt.xray_started_at, 'epoch'::timestamptz),
-		       NOT COALESCE(nt.hysteria_accounting, false) AND EXISTS (
+		SELECT CASE WHEN bool_and(COALESCE(c.email = ANY(nt.listed_keys), false))
+		            THEN max(nt.reported_at) ELSE 'epoch'::timestamptz END,
+		       COALESCE(max(nt.xray_started_at), 'epoch'::timestamptz),
+		       NOT COALESCE(bool_or(nt.hysteria_accounting), false) AND bool_or(EXISTS (
 		           SELECT 1 FROM vpn_hysteria_endpoints h
-		           WHERE h.server_key = c.server_key AND h.enabled AND btrim(h.inbound_tag) = '')
-		FROM vpn_user_node_credentials c
-		LEFT JOIN vpn_user_traffic_node t ON t.telegram_id = c.telegram_id AND t.node_id = c.node_id
+		           WHERE h.server_key = c.server_key AND h.enabled AND btrim(h.inbound_tag) = ''))
+		FROM vpn_device_credentials c
 		LEFT JOIN vpn_node_telemetry nt ON nt.node_id = c.node_id
 		WHERE c.telegram_id = $1 AND c.enabled
+		GROUP BY c.node_id
 		ORDER BY c.node_id
 	`, accountID)
 	if err != nil {

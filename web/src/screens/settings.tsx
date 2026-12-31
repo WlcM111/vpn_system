@@ -171,6 +171,7 @@ function Footer() {
       <h2>Помощь и документы</h2>
       <ul className="links">
         {[
+          { to: "/app/devices", title: "Устройства в подписке" },
           { to: "/help", title: "Помощь и поддержка" },
           { to: "/app/history", title: "История операций" },
           ...legal.map((d) => ({ to: `/legal/${d.key}`, title: d.title })),

@@ -175,7 +175,10 @@ func (s *Service) exportQuotaMetrics(ctx context.Context) {
 
 // cdnNodeIDs — узлы, где пользователям сейчас выдаётся CDN-профиль.
 func (s *Service) cdnNodeIDs(ctx context.Context) (map[string]struct{}, error) {
-	endpoints := s.loadCDNEndpoints(ctx)
+	endpoints, err := s.repo.loadCDNEndpoints(ctx)
+	if err != nil {
+		return nil, err
+	}
 	serverKeys := make([]string, 0, len(endpoints))
 	for _, e := range endpoints {
 		if e.ServerKey != "" {

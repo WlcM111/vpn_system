@@ -1,9 +1,11 @@
 package outbox
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -78,6 +80,11 @@ type PendingEvent struct {
 // секунды, поэтому двух минут достаточно с большим запасом.
 const DefaultProcessingLease = 2 * time.Minute
 
+// claimLockKey — advisory-lock на время захвата порции. Публикаторов несколько
+// (по одному в каждом сервисе), и захватывать они обязаны по очереди: иначе один
+// берёт событие, а второй в тот же миг — следующее событие того же ключа.
+const claimLockKey int64 = 776644221102
+
 // LockPending захватывает события к публикации: ожидающие (pending/retry,
 // срок попытки наступил) и брошенные — 'processing' с истёкшей арендой
 // (публикатор упал или был остановлен между захватом и отметкой результата).
@@ -86,16 +93,38 @@ func LockPending(ctx context.Context, pool *pgxpool.Pool, limit int) ([]PendingE
 }
 
 // LockPendingWithLease — LockPending с явной длительностью аренды.
+//
+// ПОРЯДОК. События одного топика и ключа (одного человека, одного узла) уходят
+// в Kafka строго в том порядке, в каком записаны. Поэтому событие не
+// захватывается, пока более раннее событие того же ключа публикует кто-то другой
+// или оно ждёт повтора. Раньше публикаторы разбирали очередь наперегонки, и
+// «доступ отозван» мог обогнать «подписка оплачена».
 func LockPendingWithLease(ctx context.Context, pool *pgxpool.Pool, limit int, lease time.Duration) ([]PendingEvent, error) {
 	if lease <= 0 {
 		lease = DefaultProcessingLease
 	}
-	rows, err := pool.Query(ctx, `
-		WITH picked AS (
-			SELECT id
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// Отдельным запросом: снимок следующего обязан видеть всё, что захватил
+	// предыдущий владелец блокировки.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, claimLockKey); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `
+		WITH busy AS (
+			SELECT DISTINCT topic, message_key
 			FROM event_outbox
-			WHERE (status IN ('pending','retry') AND next_attempt_at <= now())
-			   OR (status = 'processing' AND locked_at IS NOT NULL AND locked_at < now() - $2::interval)
+			WHERE (status IN ('pending','retry') AND next_attempt_at > now())
+			   OR (status = 'processing' AND locked_at >= now() - $2::interval)
+		), picked AS (
+			SELECT id
+			FROM event_outbox e
+			WHERE ((status IN ('pending','retry') AND next_attempt_at <= now())
+			   OR (status = 'processing' AND locked_at IS NOT NULL AND locked_at < now() - $2::interval))
+			  AND NOT EXISTS (SELECT 1 FROM busy b WHERE b.topic = e.topic AND b.message_key = e.message_key)
 			ORDER BY id ASC
 			LIMIT $1
 			FOR UPDATE SKIP LOCKED
@@ -104,6 +133,15 @@ func LockPendingWithLease(ctx context.Context, pool *pgxpool.Pool, limit int, le
 		SET status = 'processing', attempts = attempts + 1, locked_at = now()
 		FROM picked
 		WHERE o.id = picked.id
+		  -- Строку могла держать чужая транзакция, и выборка её пропустила:
+		  -- события после неё ждут.
+		  AND NOT EXISTS (
+			SELECT 1 FROM event_outbox p
+			WHERE p.topic = o.topic AND p.message_key = o.message_key AND p.id < o.id
+			  AND p.status IN ('pending','retry','processing')
+			  AND (p.status <> 'processing' OR p.locked_at IS NOT NULL)
+			  AND p.id NOT IN (SELECT id FROM picked)
+		  )
 		RETURNING o.id, o.topic, o.message_key, o.payload, o.attempts
 	`, limit, strconv.FormatInt(lease.Milliseconds(), 10)+" milliseconds")
 	if err != nil {
@@ -119,53 +157,62 @@ func LockPendingWithLease(ctx context.Context, pool *pgxpool.Pool, limit int, le
 		}
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// UPDATE … RETURNING порядка не обещает.
+	slices.SortFunc(out, func(a, b PendingEvent) int { return cmp.Compare(a.ID, b.ID) })
+	return out, tx.Commit(ctx)
 }
 
-func MarkPublished(ctx context.Context, pool *pgxpool.Pool, id int64) error {
+// MarkPublished отмечает события опубликованными.
+func MarkPublished(ctx context.Context, pool *pgxpool.Pool, ids ...int64) error {
 	_, err := pool.Exec(ctx, `
 		UPDATE event_outbox
 		SET status='published', published_at=now(), last_error='', locked_at=NULL
-		WHERE id=$1
-	`, id)
+		WHERE id = ANY($1)
+	`, ids)
 	return err
 }
 
-// maxPublishAttempts — после стольких неудачных публикаций событие
-// переводится в 'failed' (и копируется в failed_messages).
-const maxPublishAttempts = 20
+// maxRetryPause — предел паузы между попытками. Больше незачем: повтор стоит
+// один запрос, а Kafka после перезапуска должна получить накопленное сразу.
+const maxRetryPause = time.Minute
 
-func MarkRetry(ctx context.Context, pool *pgxpool.Pool, id int64, errText string) error {
-	_, _, err := MarkRetryReturning(ctx, pool, id, errText)
-	return err
+// retryPause — пауза после attempts неудач подряд. Переменная — для тестов.
+var retryPause = func(attempts int) time.Duration {
+	return min(time.Duration(1<<min(max(attempts, 1), 10))*time.Second, maxRetryPause)
 }
 
-// MarkRetryReturning откладывает событие после неудачной публикации и
-// возвращает новый статус ('retry' или 'failed') и время следующей попытки.
-func MarkRetryReturning(ctx context.Context, pool *pgxpool.Pool, id int64, errText string) (string, time.Time, error) {
-	var status string
+// MarkRetry откладывает событие после неудачной публикации и возвращает время
+// следующей попытки. Число попыток не ограничено: пока Kafka недоступна,
+// события ждут. Раньше после двадцатой попытки (около трёх часов простоя) они
+// навсегда становились failed — вместе с подтверждёнными оплатами.
+func MarkRetry(ctx context.Context, pool *pgxpool.Pool, e PendingEvent, errText string) (time.Time, error) {
 	var next time.Time
 	err := pool.QueryRow(ctx, `
 		UPDATE event_outbox
-		SET status = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'retry' END,
-		    next_attempt_at = CASE
-		        WHEN attempts >= $3 THEN next_attempt_at
-		        ELSE now() + (LEAST(3600, POWER(2, LEAST(attempts, 10))::int) || ' seconds')::interval
-		    END,
-		    last_error = $2,
-		    locked_at = NULL
+		SET status = 'retry', next_attempt_at = now() + $3::interval, last_error = $2, locked_at = NULL
 		WHERE id = $1
-		RETURNING status, next_attempt_at
-	`, id, errText, maxPublishAttempts).Scan(&status, &next)
-	return status, next, err
+		RETURNING next_attempt_at
+	`, e.ID, errText, strconv.FormatInt(retryPause(e.Attempts).Milliseconds(), 10)+" milliseconds").Scan(&next)
+	return next, err
+}
+
+// MarkFailed снимает с публикации событие, которое Kafka не примет никогда
+// (например, больше предельного размера): остальные события того же ключа не
+// должны стоять за ним вечно. О нём сообщает алерт OutboxEventsFailed.
+func MarkFailed(ctx context.Context, pool *pgxpool.Pool, id int64, errText string) error {
+	_, err := pool.Exec(ctx, `
+		UPDATE event_outbox SET status = 'failed', last_error = $2, locked_at = NULL WHERE id = $1
+	`, id, errText)
+	return err
 }
 
 // ReleaseBlocked возвращает в очередь событие, которое в этом проходе не
 // публиковалось, потому что раньше по тому же ключу упало другое событие
-// (дефект D2). Попытка не засчитывается: раньше такие события расходовали
-// счётчик попыток и могли уйти в 'failed', ни разу не попробовав
-// опубликоваться и не попав в failed_messages. Следующая попытка — не
-// раньше, чем у упавшего события того же ключа, чтобы сохранить порядок.
+// (дефект D2). Попытка не засчитывается. Следующая попытка — не раньше, чем у
+// упавшего события того же ключа, чтобы сохранить порядок.
 func ReleaseBlocked(ctx context.Context, pool *pgxpool.Pool, id int64, notBefore time.Time, reason string) error {
 	_, err := pool.Exec(ctx, `
 		UPDATE event_outbox

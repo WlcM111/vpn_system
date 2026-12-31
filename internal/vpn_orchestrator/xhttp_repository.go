@@ -51,7 +51,7 @@ func (r *Repository) ListEnabledXHTTPEndpoints(ctx context.Context) ([]XHTTPEndp
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	rows, err := r.pool.Query(queryCtx, `
+	rows, err := r.q.Query(queryCtx, `
 		SELECT
 			xhttp_key, COALESCE(server_key, ''), enabled, sort_order, inbound_tag,
 			address, server_name, host, port, path, mode, fingerprint, alpn, remarks,

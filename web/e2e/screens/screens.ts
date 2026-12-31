@@ -8,6 +8,7 @@ import type { Me, PlatformId } from "../../src/lib/types.ts";
 import {
   access,
   accounts,
+  devices,
   directChallenge,
   emailChallenge,
   friends,
@@ -71,6 +72,7 @@ export const problems = {
   ticket: fail(410, "ticket_expired", "Эта кнопка устарела. Откройте бота и нажмите «Подключиться» ещё раз."),
   noAccess: fail(409, "no_access", "Сейчас доступа нет. Начните пробный период или выберите тариф."),
   notFound: fail(404, "not_found", "Такой страницы или записи нет."),
+  deviceState: fail(409, "device_state", "Список устройств изменился. Обновите страницу и попробуйте ещё раз."),
   trialTelegram: fail(
     403,
     "trial_needs_telegram",
@@ -87,6 +89,11 @@ const personal = (body: Record<string, unknown>): Reply =>
 const cabinet: Api = {
   "POST access/link": personal,
   "POST connect/status": ok({ now: NOW.toISOString() }),
+  "GET devices": ok(devices.usual),
+  "POST devices/disconnect": ok(devices.freed),
+  "POST devices/restore": ok(devices.usual),
+  "POST devices/renewal": ok(devices.places),
+  "POST devices/checkout": ok({ id: "0f6a8c1e-52b7-4b0e-8f39-6f1d2c3b4a59" }),
   "GET history": ok({ items: history }),
   "GET friends": ok(friends),
   "GET sessions": ok({ sessions }),
@@ -146,7 +153,14 @@ const order = "0f6a8c1e-52b7-4b0e-8f39-6f1d2c3b4a59";
 
 const publicScreens: Screen[] = [
   { id: "home", screen: "Главная", state: "гость", path: "/" },
-  { id: "home-member", screen: "Главная", state: "вошедший пользователь", path: "/", me: signedIn(access.active) },
+  {
+    id: "home-member",
+    screen: "Главная",
+    state: "вошедший пользователь",
+    path: "/",
+    me: signedIn(access.active),
+    api: { "GET devices": ok(devices.usual) },
+  },
   {
     id: "home-place",
     screen: "Главная",
@@ -384,6 +398,28 @@ const linkResult = (result: object, text: string) => async (page: Page) => {
   return void result;
 };
 
+const deviceScreen = (
+  id: string,
+  state: string,
+  view: keyof typeof devices,
+  api: Api = {},
+  act?: (page: Page) => Promise<void>,
+): Screen => ({
+  id,
+  screen: "Устройства",
+  state,
+  path: "/app/devices",
+  me: signedIn(view === "trial" ? access.trialUsed : view === "none" ? access.none : access.active),
+  api: { "GET devices": ok(devices[view]), ...api },
+  ...(act ? { act } : {}),
+});
+const askRemove = async (page: Page) => {
+  await click(page, /^Убрать устройство: iPhone 15 Pro/);
+  await page.getByRole("dialog").waitFor();
+};
+const confirmRemove = (page: Page) =>
+  page.getByRole("dialog").getByRole("button", { name: "Убрать устройство" }).click();
+
 const pay = (id: keyof typeof orders, state: string): Screen => ({
   id: `pay-${id}`,
   screen: "Оплата",
@@ -496,12 +532,34 @@ const cabinetScreens: Screen[] = [
     path: "/app/connect",
     me: signedIn(access.trialNew),
     api: {
-      "POST connect/status": (_, call) =>
-        ok({ now: NOW.toISOString(), ...(call > 1 ? { seen: new Date(NOW.getTime() + 60_000).toISOString() } : {}) }),
+      "POST connect/status": () => ok({ now: NOW.toISOString(), seen: new Date(NOW.getTime() + 60_000).toISOString() }),
     },
     act: async (page) => {
       await page.getByRole("link", { name: "Подключить", exact: true }).click();
       await page.getByText("VPN работает").waitFor();
+    },
+  },
+  {
+    id: "connect-refused",
+    screen: "Подключение",
+    state: "для устройства нет места",
+    path: "/app/connect",
+    me: signedIn(access.active),
+    api: {
+      "POST connect/status": () =>
+        ok({
+          now: NOW.toISOString(),
+          device: {
+            name: "Samsung Galaxy S24",
+            status: "waiting",
+            reason: "limit",
+            at: new Date(NOW.getTime() + 60_000).toISOString(),
+          },
+        }),
+    },
+    act: async (page) => {
+      await page.getByRole("link", { name: "Подключить", exact: true }).click();
+      await page.getByText("Для этого устройства нет места").waitFor();
     },
   },
   {
@@ -563,6 +621,42 @@ const cabinetScreens: Screen[] = [
   },
   { id: "plans-active", screen: "Тарифы", state: "продление", path: "/app/plans", me: signedIn(access.active) },
   {
+    id: "plans-places",
+    screen: "Тарифы",
+    state: "с местами сверх тарифа",
+    path: "/app/plans",
+    me: signedIn(access.active),
+    api: { "GET devices": ok(devices.crowded) },
+  },
+  deviceScreen("devices", "три из пяти", "usual"),
+  deviceScreen("devices-full", "мест нет, есть лишнее и убранные", "crowded", {}, async (page) => {
+    await openMore(page, "Убранные");
+  }),
+  deviceScreen("devices-trial", "пробный период", "trial"),
+  deviceScreen("devices-none", "подписки нет", "none"),
+  deviceScreen("devices-remove", "вопрос перед тем, как убрать", "usual", {}, askRemove),
+  deviceScreen("devices-removed", "устройство убрано", "usual", {}, async (page) => {
+    await askRemove(page);
+    await confirmRemove(page);
+    await page.getByText("Место свободно, цена не изменилась").waitFor();
+  }),
+  deviceScreen(
+    "devices-stale",
+    "список успел измениться",
+    "usual",
+    { "POST devices/disconnect": problems.deviceState },
+    async (page) => {
+      await askRemove(page);
+      await confirmRemove(page);
+      await page.getByText("Список устройств изменился").waitFor();
+    },
+  ),
+  deviceScreen("devices-less", "вопрос перед тем, как уменьшить", "crowded", {}, async (page) => {
+    await click(page, "Уменьшить на одно");
+    await page.getByRole("dialog").waitFor();
+  }),
+  deviceScreen("devices-error", "не загрузились", "usual", { "GET devices": problems.busy }),
+  {
     id: "plans-error",
     screen: "Тарифы",
     state: "заказ не создан",
@@ -585,6 +679,10 @@ const cabinetScreens: Screen[] = [
   pay("unavailable", "Platega недоступна"),
   pay("refunded", "возвращён"),
   pay("review", "проверяет поддержка"),
+  pay("withPlaces", "тариф вместе с местами"),
+  pay("place", "место для устройства, ждём подтверждения"),
+  pay("placePaid", "место добавлено"),
+  pay("placeRefused", "место сейчас не купить"),
   {
     id: "pay-not-found",
     screen: "Оплата",
@@ -684,9 +782,27 @@ const cabinetScreens: Screen[] = [
   ),
   linkTelegram(
     "link-telegram-conflict",
-    "два аккаунта с доступом",
-    { "POST auth/verify": ok({ purpose: "link", link: "conflict", conflict_id: 17 }) },
-    linkResult({}, "У вас два аккаунта с доступом"),
+    "платная подписка у обоих аккаунтов",
+    { "POST auth/verify": ok({ purpose: "link", link: "conflict", conflict_id: 17, reason: "both_paid" }) },
+    linkResult({}, "Платная подписка действует у обоих аккаунтов"),
+  ),
+  linkTelegram(
+    "link-telegram-merged",
+    "аккаунты объединены",
+    {
+      "POST auth/verify": ok({
+        purpose: "link",
+        link: "merged",
+        merge: {
+          until: access.active.until,
+          added_days: 23,
+          trial_dropped: true,
+          displaced: ["Samsung Galaxy S24 (Android 15 · INCY 3.1)"],
+          refresh: true,
+        },
+      }),
+    },
+    linkResult({}, "Аккаунты объединены"),
   ),
   linkTelegram(
     "link-telegram-occupied",
@@ -755,13 +871,26 @@ export async function ignoreAppLinks(page: Page, installed = true): Promise<void
   }, installed);
 }
 
+/** Уходит с прошлого экрана. Нажатие могло начать свой переход, и он обрывает наш. */
+async function leave(page: Page): Promise<void> {
+  for (let left = 3; ; left--) {
+    try {
+      await page.evaluate(() => sessionStorage.clear());
+      await page.goto("about:blank");
+      return;
+    } catch (e) {
+      if (left === 0) throw e;
+      await page.waitForTimeout(200);
+    }
+  }
+}
+
 /** Подставляет ответы API и открывает экран в нужном состоянии. */
 export async function openScreen(page: Page, screen: Screen): Promise<void> {
   if (page.url().startsWith("http")) {
     // Повторное открытие в той же вкладке начинается заново: без сохранённого
     // шага и без ожидающих запросов прошлого экрана.
-    await page.evaluate(() => sessionStorage.clear());
-    await page.goto("about:blank");
+    await leave(page);
     await page.unrouteAll({ behavior: "ignoreErrors" });
   }
   await page.clock.setFixedTime(NOW);

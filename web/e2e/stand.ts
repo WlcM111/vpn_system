@@ -1,5 +1,5 @@
 /** Управление сквозным стендом: стаб внешних сервисов, база, пользователи Telegram. */
-import { randomBytes, randomInt } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import { type BrowserContext, test as base, expect, type Page } from "@playwright/test";
 import pg from "pg";
 
@@ -205,6 +205,61 @@ export class TelegramUser {
   }
 }
 
+/**
+ * Оплачивает счёт из бота. Возврат с такой оплаты ведёт в Telegram, поэтому
+ * нажатие отправляется запросом: проверки не должны ходить на настоящий t.me.
+ */
+export async function payFromBot(url: string): Promise<void> {
+  const r = await fetch(url, { method: "POST", body: new URLSearchParams({ result: "paid" }), redirect: "manual" });
+  if (r.status !== 303) throw new Error(`оплата не принята: ${r.status}`);
+}
+
+/** Ответ на обновление подписки: ключи и названия серверов. */
+export interface Feed {
+  status: number;
+  body: string;
+  /** Разные ключи; у заглушек с пояснением ключей нет. */
+  keys: string[];
+  headers: Headers;
+}
+
+/** Приложение на устройстве: обновляет подписку, называя номер устройства, как настоящее. */
+export class Device {
+  readonly hwid = unique() + unique();
+
+  constructor(
+    readonly model = "iPhone 15",
+    readonly os = "iOS",
+    readonly agent = "Happ/4.5.0/ios",
+  ) {}
+
+  /** Четыре знака, по которым человек отличает одинаковые телефоны. */
+  get code(): string {
+    return createHash("sha256").update(this.hwid).digest("hex").slice(0, 4).toUpperCase();
+  }
+
+  async refresh(url: string): Promise<Feed> {
+    const headers = {
+      "User-Agent": this.agent,
+      "X-HWID": this.hwid,
+      "X-Device-OS": this.os,
+      "X-Device-Model": this.model,
+    };
+    const r = await fetch(url, { headers });
+    const raw = await r.text();
+    const body = /^[A-Za-z0-9+/=\s]+$/.test(raw) ? Buffer.from(raw, "base64").toString() : raw;
+    const keys = [...body.matchAll(/:\/\/([0-9a-f-]{36})@/g)].map((m) => m[1] ?? "").filter((k) => !/^[0-]+$/.test(k));
+    return { status: r.status, body, keys: [...new Set(keys)], headers: r.headers };
+  }
+}
+
+/** Личная ссылка аккаунта — та же, что в боте и в кабинете. */
+export async function linkOf(account: number | string): Promise<string> {
+  const [row] = await sql<{ token: string }>("SELECT token FROM subscription_tokens WHERE telegram_id = $1", account);
+  if (!row) throw new Error("у аккаунта нет личной ссылки");
+  return `${ORCHESTRATOR}/sub/${row.token}`;
+}
+
 /** Сообщения, которые настоящий Telegram отклонил бы: ошибки разметки, длины, кнопок. */
 export async function rejectedMessages(): Promise<{ method: string; chat_id: string; reason: string; text: string }[]> {
   return await (await fetch(`${STUB}/stub/telegram/rejected`)).json();
@@ -246,7 +301,7 @@ const expectedNoise = new RegExp(
     // Firefox: шрифты уже в памяти от прошлой страницы той же вкладки.
     "woff2” preloaded with link preload was not used",
     // Firefox сообщает, что приложения из ссылки на устройстве нет.
-    "Prevented navigation to “(v2rage|happ|incy|v2raytun|streisand)://",
+    "Prevented navigation to “(v2rage|happ|incy|v2raytun)://",
     // WebKit напоминает о SharedArrayBuffer, который сайту не нужен.
     "not cross-origin isolated because the Cross-Origin-Embedder-Policy",
   ].join("|"),

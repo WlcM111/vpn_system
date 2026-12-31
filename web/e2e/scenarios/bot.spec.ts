@@ -2,7 +2,10 @@
 import {
   BILLING,
   type BotMessage,
+  Device,
   expect,
+  linkOf,
+  payFromBot,
   rejectedMessages,
   setChatMode,
   setPayment,
@@ -97,12 +100,11 @@ test("ЮKassa в боте: тариф → «Способ 2» → оплата �
     await sql("SELECT 1 FROM user_subscriptions WHERE telegram_id = $1 AND status = 'active'", user.id),
   ).toHaveLength(0);
 
-  // Покупатель оплачивает. Возврат ведёт в бота, поэтому переход не нужен.
+  // Покупатель оплачивает.
   await page.goto(url);
+  await expect(page.getByRole("button", { name: "Оплатить" })).toBeVisible();
   const before = (await user.messages()).length;
-  await page.route("https://t.me/**", (r) => r.fulfill({ body: "ok" }));
-  await page.route("https://example.invalid/**", (r) => r.fulfill({ body: "ok" }));
-  await page.getByRole("button", { name: "Оплатить" }).click();
+  await payFromBot(url);
   await user.waitFor("подтверждение оплаты", /оплат|подписк/i, before);
   await until(
     "подписка активна",
@@ -170,19 +172,23 @@ test("подсказка 3-го дня приходит один раз, с ра
 });
 
 test("помощь через час: нет показаний — ждём, трафика нет — сообщение, бот заблокирован — ничего", async () => {
-  const [silent, idle, blocked, active] = [await withTrial(), await withTrial(), await withTrial(), await withTrial()];
+  const [fresh, silent, idle, blocked, active] = [
+    await withTrial(),
+    await withTrial(),
+    await withTrial(),
+    await withTrial(),
+    await withTrial(),
+  ];
   const users = [idle, blocked, active];
-  await until("учётки на узле", async () => {
-    const rows = await sql(
-      "SELECT 1 FROM vpn_user_node_credentials WHERE telegram_id = ANY($1) AND enabled",
-      [...users, silent].map((u) => u.id),
-    );
-    return rows.length >= 4 ? rows : null;
-  });
+  // Четверо добавили подписку в приложение, fresh — ещё нет.
+  for (const u of [silent, ...users]) expect((await new Device().refresh(await linkOf(u.id))).keys).toHaveLength(1);
   await sql(
-    `INSERT INTO vpn_node_telemetry (node_id, reported_at, xray_started_at, hysteria_accounting)
-     VALUES ('e2e-node-1', now() + interval '2 minutes', now() - interval '3 days', true)
-     ON CONFLICT (node_id) DO UPDATE SET reported_at = excluded.reported_at, xray_started_at = excluded.xray_started_at, hysteria_accounting = true`,
+    `INSERT INTO vpn_node_telemetry (node_id, reported_at, xray_started_at, hysteria_accounting, listed_keys, listed_accounts)
+     SELECT 'e2e-node-1', now() + interval '2 minutes', now() - interval '3 days', true, array_agg(email), array_agg(telegram_id)
+     FROM vpn_device_credentials WHERE telegram_id = ANY($1)
+     ON CONFLICT (node_id) DO UPDATE SET reported_at = excluded.reported_at, xray_started_at = excluded.xray_started_at,
+       hysteria_accounting = true, listed_keys = excluded.listed_keys, listed_accounts = excluded.listed_accounts`,
+    users.map((u) => u.id),
   );
   for (const u of users) {
     await sql(
@@ -194,8 +200,10 @@ test("помощь через час: нет показаний — ждём, т
     );
   }
   await setChatMode(blocked.id, "blocked");
-  for (const u of [silent, ...users]) await hoursPassed(u, 1.02);
+  for (const u of [fresh, silent, ...users]) await hoursPassed(u, 1.02);
 
+  // Подписку не добавляли — подключиться человек не мог, и показания узла не нужны.
+  await fresh.waitFor("помощь", /VPN пока не подключён/, 0, 60_000);
   const help = await idle.waitFor("помощь", /VPN пока не подключён/, 0, 60_000);
   expect(labels(help)).toEqual(["📲 Открыть инструкцию", "💬 Написать в поддержку", "🔕 Не присылать подсказки"]);
   const status = async (u: TelegramUser) =>

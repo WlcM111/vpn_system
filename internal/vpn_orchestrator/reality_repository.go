@@ -42,7 +42,7 @@ func (r *Repository) ListEnabledRealityEndpoints(ctx context.Context) ([]Reality
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	rows, err := r.pool.Query(queryCtx, `
+	rows, err := r.q.Query(queryCtx, `
 		SELECT
 			reality_key, COALESCE(server_key, ''), enabled, sort_order, inbound_tag,
 			address, port, server_name, public_key, short_id, spider_x, flow, fingerprint, remarks,

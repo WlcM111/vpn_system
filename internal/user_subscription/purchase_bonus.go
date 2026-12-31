@@ -8,6 +8,7 @@ import (
 	"time"
 
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/devices"
 	"vpn-platform/internal/promo"
 
 	"github.com/jackc/pgx/v5"
@@ -44,7 +45,7 @@ func (r *Repository) GrantPurchaseBonusTx(ctx context.Context, tx pgx.Tx, event 
 	}
 	days := terms.Days(event.PlanCode)
 
-	var until time.Time
+	var from, until time.Time
 	err = tx.QueryRow(ctx, `
 		INSERT INTO subscription_grants (
 			telegram_id, source, business_key, duration_days, effective_from, effective_until, granted_at
@@ -53,8 +54,8 @@ func (r *Repository) GrantPurchaseBonusTx(ctx context.Context, tx pgx.Tx, event 
 		FROM user_subscriptions
 		WHERE telegram_id = $1
 		ON CONFLICT (telegram_id, source, business_key) DO NOTHING
-		RETURNING effective_until
-	`, event.TelegramID, promo.GrantSource, terms.GrantKey(event.PaymentID), days).Scan(&until)
+		RETURNING effective_from, effective_until
+	`, event.TelegramID, promo.GrantSource, terms.GrantKey(event.PaymentID), days).Scan(&from, &until)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -67,6 +68,10 @@ func (r *Repository) GrantPurchaseBonusTx(ctx context.Context, tx pgx.Tx, event 
 		UPDATE user_subscriptions SET expires_at = $2, updated_at = now() WHERE telegram_id = $1
 	`, event.TelegramID, until); err != nil {
 		return nil, fmt.Errorf("extend subscription for purchase bonus: %w", err)
+	}
+	// Места под устройства оплачены в этом же заказе: бонус удлиняет и их.
+	if err := devices.FollowTx(ctx, tx, event.TelegramID, from, until); err != nil {
+		return nil, err
 	}
 	if _, err := r.ensureTokenTx(ctx, tx, event.TelegramID, &until); err != nil {
 		return nil, err

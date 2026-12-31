@@ -26,6 +26,8 @@ const (
 	TgActionBuy TgAction = "buy"
 	// TgActionFriends — реферальная программа.
 	TgActionFriends TgAction = "friends"
+	// TgActionDevices — управление устройствами.
+	TgActionDevices TgAction = "devices"
 	// TgActionTipsOff — больше не присылать подсказки.
 	TgActionTipsOff TgAction = "tips_off"
 )
@@ -35,6 +37,9 @@ type TgInlineButton struct {
 	Text   string   `json:"text"`
 	Action TgAction `json:"action"`
 }
+
+// DevicesButton открывает раздел «Управление устройствами».
+var DevicesButton = TgInlineButton{Text: "📱 Управление устройствами", Action: TgActionDevices}
 
 type TgNotification struct {
 	// TelegramID — номер аккаунта (accounts.account_id). Адрес чата бот

@@ -354,7 +354,7 @@ func TestMarkRetryIncrementsAttempts(t *testing.T) {
 		t.Fatalf("получено событий %d, ожидалось 1", len(events))
 	}
 
-	if err := MarkRetry(ctx, pool, events[0].ID, "kafka недоступна"); err != nil {
+	if _, err := MarkRetry(ctx, pool, events[0], "kafka недоступна"); err != nil {
 		t.Fatal(err)
 	}
 

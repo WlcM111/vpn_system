@@ -139,6 +139,69 @@ func (r *Repository) GetInvoiceByInvoiceIDTx(ctx context.Context, tx pgx.Tx, inv
 	return &inv, nil
 }
 
+// AdoptInvoiceTx находит заказ по нашему номеру, если номер счёта CryptoBot у него
+// ещё не записан, и записывает его. Заказ с другим счётом не трогает.
+func (r *Repository) AdoptInvoiceTx(ctx context.Context, tx pgx.Tx, orderID, invoiceID string) (*CryptoInvoice, error) {
+	if orderID == "" {
+		return nil, pgx.ErrNoRows
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE crypto_invoices SET invoice_id = $2, updated_at = now() WHERE order_id = $1 AND invoice_id = ''
+	`, orderID, invoiceID)
+	if err != nil {
+		return nil, fmt.Errorf("adopt crypto invoice: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, pgx.ErrNoRows
+	}
+	return r.GetInvoiceByInvoiceIDTx(ctx, tx, invoiceID)
+}
+
+// MarkInvoiceReviewTx — оплачено не то, что в заказе: решает оператор.
+func (r *Repository) MarkInvoiceReviewTx(ctx context.Context, tx pgx.Tx, orderID string, raw json.RawMessage) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE crypto_invoices
+		SET status = 'review_required', raw_last_webhook = $2::jsonb, updated_at = now()
+		WHERE order_id = $1 AND status <> 'paid'
+	`, orderID, string(raw)); err != nil {
+		return fmt.Errorf("mark crypto invoice for review: %w", err)
+	}
+	return nil
+}
+
+// MarkInvoiceExpiredTx закрывает неоплаченный счёт.
+func (r *Repository) MarkInvoiceExpiredTx(ctx context.Context, tx pgx.Tx, orderID string) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE crypto_invoices SET status = 'expired', updated_at = now() WHERE order_id = $1 AND status = 'active'
+	`, orderID); err != nil {
+		return fmt.Errorf("mark crypto invoice expired: %w", err)
+	}
+	return nil
+}
+
+// OpenInvoiceIDs — номера счетов, итог которых ещё не известен. Первыми — те, что
+// дольше не проверялись.
+func (r *Repository) OpenInvoiceIDs(ctx context.Context, limit int) ([]string, error) {
+	rows, err := r.pool.Query(ctx, `
+		UPDATE crypto_invoices SET updated_at = now()
+		WHERE id IN (
+			SELECT id FROM crypto_invoices
+			WHERE status = 'active' AND invoice_id <> '' AND created_at < now() - interval '5 minutes'
+			ORDER BY updated_at LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING invoice_id
+	`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("find open crypto invoices: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("find open crypto invoices: %w", err)
+	}
+	return ids, nil
+}
+
 // MarkInvoicePaidTx переводит инвойс в 'paid'. Защищён условием status <> 'paid',
 // поэтому второй вызов вернёт RowsAffected=0 — это сигнал "уже обработано, не публикуй
 // событие повторно". Так мы получаем идемпотентность даже на уровне SQL.

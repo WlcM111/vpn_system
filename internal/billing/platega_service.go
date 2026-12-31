@@ -96,52 +96,47 @@ func (s *Service) plategaReturnURLs(cmdReturnURL, channel string) (string, strin
 }
 
 // handleCreatePlategaCheckout создаёт (или переиспользует) счёт Platega.
-func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacontracts.CreateSubscriptionCheckoutCommand, plan Plan, commandID, channel string) error {
+func (s *Service) handleCreatePlategaCheckout(ctx context.Context, req checkoutRequest, o offer) error {
+	commandID, channel := req.commandID, req.channel
 	unavailable := func() error {
 		if channel == channelWeb {
-			return s.repo.RecordCheckoutOutcome(ctx, commandID, cmd.TelegramID, "", checkoutUnavailable)
+			return s.repo.RecordCheckoutOutcome(ctx, commandID, req.accountID, "", checkoutUnavailable)
 		}
-		return s.notifyMethodUnavailable(ctx, cmd.TelegramID, kafkacontracts.BillingPaymentProviderPlatega)
+		return s.notifyMethodUnavailable(ctx, req.accountID, kafkacontracts.BillingPaymentProviderPlatega)
 	}
 	if s.platega == nil {
 		commonmetrics.BillingPlategaRequestsTotal.WithLabelValues("create", "disabled").Inc()
-		slog.Warn("platega checkout requested but platega is not configured", "telegram_id", cmd.TelegramID, "channel", channel)
+		slog.Warn("platega checkout requested but platega is not configured", "telegram_id", req.accountID, "channel", channel)
 		return unavailable()
 	}
-	amountMinor, err := platega.ParseDecimalMinor(plan.AmountValue)
+	amountMinor, err := platega.ParseDecimalMinor(o.amount)
 	if err != nil || amountMinor <= 0 {
-		slog.Error("platega checkout: invalid plan price", "plan", plan.Code, "err", err)
+		slog.Error("platega checkout: invalid price", "plan", o.planCode, "err", err)
 		return unavailable()
 	}
-	buyerEmail, err := s.plategaBuyerEmail(ctx, cmd.TelegramID)
+	buyerEmail, err := s.plategaBuyerEmail(ctx, req.accountID)
 	if err != nil {
 		// До обращения к Platega — повтор команды безопасен.
 		return err
 	}
 
 	orderID := commandID
+	metadata := o.metadata(orderID, req.accountID)
+	metadata["payment_provider"] = providerPlatega
 	record := &PaymentRecord{
 		OrderID:        orderID,
-		TelegramID:     cmd.TelegramID,
-		CheckoutType:   string(kafkacontracts.BillingCheckoutTypeSubscription),
-		PlanCode:       string(plan.Code),
-		DurationDays:   plan.DurationDays,
+		TelegramID:     req.accountID,
+		CheckoutType:   string(o.checkout),
+		PlanCode:       string(o.planCode),
+		DurationDays:   o.days,
 		AmountValue:    platega.FormatMinor(amountMinor),
-		Currency:       plan.Currency,
-		Description:    plan.Title,
+		Currency:       o.currency,
+		Description:    o.title,
 		IdempotenceKey: "platega:" + commandID,
 		CommandID:      commandID,
 		Channel:        channel,
-		Metadata: map[string]string{
-			"order_id":         orderID,
-			"telegram_id":      strconv.FormatInt(cmd.TelegramID, 10),
-			"plan_code":        string(plan.Code),
-			"duration_days":    strconv.Itoa(plan.DurationDays),
-			"checkout_type":    string(kafkacontracts.BillingCheckoutTypeSubscription),
-			"charge_source":    string(kafkacontracts.BillingChargeSourceInitial),
-			"attempt_no":       "0",
-			"payment_provider": providerPlatega,
-		},
+		Metadata:       metadata,
+		Places:         o.places,
 	}
 
 	res, err := s.repo.ReservePlategaCheckout(ctx, record, s.plategaCfg.ReuseMinRemaining)
@@ -151,7 +146,7 @@ func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacon
 	}
 	if channel == channelWeb {
 		// Сайт ждёт ответа в открытой странице: сообщаем, какой заказ показать.
-		if err := s.recordReserveOutcome(ctx, commandID, cmd.TelegramID, orderID, res); err != nil {
+		if err := s.recordReserveOutcome(ctx, commandID, req.accountID, orderID, res); err != nil {
 			return err
 		}
 	}
@@ -160,19 +155,19 @@ func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacon
 		slog.Info("platega checkout: command already handled", "order_id", orderID)
 		return nil
 	case reserveReused:
-		slog.Info("platega checkout: reusing open invoice", "order_id", res.Existing.OrderID, "telegram_id", cmd.TelegramID)
+		slog.Info("platega checkout: reusing open invoice", "order_id", res.Existing.OrderID, "telegram_id", req.accountID)
 		commonmetrics.BillingPlategaRequestsTotal.WithLabelValues("create", "reused").Inc()
 		if channel == channelWeb {
 			return nil
 		}
 		return s.publishNotification(ctx, s.plategaLinkNotification(res.Existing, res.Existing.ConfirmationURL, res.Existing.ExpiresAt, true))
 	case reserveInFlight:
-		slog.Info("platega checkout: another invoice is being created", "order_id", res.Existing.OrderID, "telegram_id", cmd.TelegramID)
+		slog.Info("platega checkout: another invoice is being created", "order_id", res.Existing.OrderID, "telegram_id", req.accountID)
 		if channel == channelWeb {
 			return nil
 		}
 		return s.publishNotification(ctx, &kafkacontracts.TgNotification{
-			TelegramID: cmd.TelegramID,
+			TelegramID: req.accountID,
 			Message: "⏳ Счёт на оплату уже создаётся — ссылка придёт отдельным сообщением в течение минуты.\n\n" +
 				"Если она не придёт, выберите способ оплаты ещё раз.",
 		})
@@ -188,17 +183,17 @@ func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacon
 		return nil
 	}
 
-	returnURL, failedURL := s.plategaReturnURLs(cmd.ReturnURL, channel)
+	returnURL, failedURL := s.plategaReturnURLs(req.returnURL, channel)
 	created, cerr := s.platega.CreateTransaction(ctx, platega.CreateRequest{
 		AmountMinor: amountMinor,
-		Currency:    plan.Currency,
-		Description: plan.Title,
+		Currency:    o.currency,
+		Description: o.title,
 		ReturnURL:   returnURL,
 		FailedURL:   failedURL,
 		Payload:     orderID,
 		OrderID:     orderID,
 		UserEmail:   buyerEmail,
-		UserID:      strconv.FormatInt(cmd.TelegramID, 10),
+		UserID:      strconv.FormatInt(req.accountID, 10),
 	})
 
 	// Результат обращения к Platega обязан попасть в БД, даже если контекст
@@ -214,13 +209,13 @@ func (s *Service) handleCreatePlategaCheckout(ctx context.Context, cmd *kafkacon
 		}
 		commonmetrics.BillingPlategaRequestsTotal.WithLabelValues("create", result).Inc()
 		slog.Error("platega create transaction failed",
-			"order_id", orderID, "telegram_id", cmd.TelegramID, "ambiguous", ambiguous, "err", cerr)
+			"order_id", orderID, "telegram_id", req.accountID, "ambiguous", ambiguous, "err", cerr)
 		return s.withSaveRetry(saveCtx, func(c context.Context) error {
 			return s.finishPlategaCreateError(c, orderID, ambiguous, cerr)
 		})
 	}
 	commonmetrics.BillingPlategaRequestsTotal.WithLabelValues("create", "ok").Inc()
-	slog.Info("platega transaction created", "order_id", orderID, "payment_id", created.TransactionID, "telegram_id", cmd.TelegramID)
+	slog.Info("platega transaction created", "order_id", orderID, "payment_id", created.TransactionID, "telegram_id", req.accountID)
 	return s.withSaveRetry(saveCtx, func(c context.Context) error {
 		return s.finishPlategaCreated(c, orderID, created)
 	})
@@ -360,15 +355,15 @@ func plategaCreateFailedNotification(telegramID int64, ambiguous, yooKassaAvaila
 func (s *Service) plategaLinkNotification(o *plategaOrder, url string, expiresAt *time.Time, reused bool) *kafkacontracts.TgNotification {
 	var b strings.Builder
 	if reused {
-		b.WriteString("💳 У вас уже есть неоплаченный счёт на этот тариф — новый не создавался, вот та же ссылка.\n\n")
+		b.WriteString("💳 У вас уже есть такой же неоплаченный счёт — новый не создавался, вот та же ссылка.\n\n")
 	} else {
 		b.WriteString("💳 Счёт на оплату готов — " + methodLabelPlatega + ".\n\n")
 	}
-	b.WriteString("Тариф: " + planSummary(o.DurationDays, o.AmountValue) + ".\n")
+	b.WriteString(orderSummary(o.Metadata, o.DurationDays, o.AmountValue) + ".\n")
 	if m := minutesLeft(expiresAt, time.Now()); m > 0 {
 		fmt.Fprintf(&b, "Ссылка действует ещё примерно %d мин.\n", m)
 	}
-	b.WriteString("\nПодписка активируется автоматически, как только платёж подтвердится. Нажмите кнопку ниже 👇")
+	b.WriteString("\n" + applyPromise(kafkacontracts.BillingCheckoutType(o.CheckoutType)) + " Нажмите кнопку ниже 👇")
 	return &kafkacontracts.TgNotification{
 		TelegramID: o.TelegramID,
 		Message:    b.String(),
@@ -575,7 +570,7 @@ func (s *Service) applyPlategaTransaction(ctx context.Context, orderID string, p
 	if d.Grant {
 		if err := s.publishBillingEventTx(ctx, tx, &kafkacontracts.BillingPaymentSucceededEvent{
 			Type:             kafkacontracts.BillingEventPaymentSucceeded,
-			CheckoutType:     kafkacontracts.BillingCheckoutTypeSubscription,
+			CheckoutType:     kafkacontracts.BillingCheckoutType(o.CheckoutType),
 			ChargeSource:     kafkacontracts.BillingChargeSourceInitial,
 			TelegramID:       o.TelegramID,
 			OrderID:          o.OrderID,
@@ -588,19 +583,20 @@ func (s *Service) applyPlategaTransaction(ctx context.Context, orderID string, p
 			PaidAt:           now,
 			PaymentProvider:  providerPlatega,
 			OrderedAt:        o.CreatedAt,
+			Places:           o.Places,
 		}); err != nil {
 			return err
 		}
 	}
 
 	if d.NotifyCanceled {
-		newer, err := s.repo.HasNewerSubscriptionOrderTx(ctx, tx, o.TelegramID, o.OrderID, o.CreatedAt)
+		newer, err := s.repo.HasNewerOrderTx(ctx, tx, o.TelegramID, o.OrderID, o.CreatedAt)
 		if err != nil {
 			return err
 		}
 		if err := s.publishBillingEventTx(ctx, tx, &kafkacontracts.BillingPaymentCanceledEvent{
 			Type:            kafkacontracts.BillingEventPaymentCanceled,
-			CheckoutType:    kafkacontracts.BillingCheckoutTypeSubscription,
+			CheckoutType:    kafkacontracts.BillingCheckoutType(o.CheckoutType),
 			ChargeSource:    kafkacontracts.BillingChargeSourceInitial,
 			TelegramID:      o.TelegramID,
 			OrderID:         o.OrderID,
@@ -612,14 +608,7 @@ func (s *Service) applyPlategaTransaction(ctx context.Context, orderID string, p
 			return err
 		}
 		if !newer {
-			if err := s.notifyOrderTx(ctx, tx, o.Channel, &kafkacontracts.TgNotification{
-				TelegramID: o.TelegramID,
-				Message: "Счёт " + methodLabelPlatega + " на тариф " + planSummary(o.DurationDays, o.AmountValue) +
-					" отменён или истёк — оплата по нему не поступила.\n\n" +
-					"Если деньги всё же списались, ничего делать не нужно: подписка активируется автоматически, как только платёж подтвердится.\n\n" +
-					"Чтобы оплатить заново, выберите тариф 👇",
-				Keyboard: kafkacontracts.TgKeyboardBuyMenu,
-			}); err != nil {
+			if err := s.notifyOrderTx(ctx, tx, o.Channel, plategaCanceledNotification(o)); err != nil {
 				return err
 			}
 		}
@@ -648,6 +637,24 @@ func (s *Service) applyPlategaTransaction(ctx context.Context, orderID string, p
 		slog.Warn("platega order needs manual review", "order_id", orderID, "reason", d.Reason)
 	}
 	return nil
+}
+
+func plategaCanceledNotification(o *plategaOrder) *kafkacontracts.TgNotification {
+	n := &kafkacontracts.TgNotification{
+		TelegramID: o.TelegramID,
+		Message: "Счёт " + methodLabelPlatega + " на тариф " + planSummary(o.DurationDays, o.AmountValue) +
+			" отменён или истёк — оплата по нему не поступила.\n\n" +
+			"Если деньги всё же списались, ничего делать не нужно: подписка активируется автоматически, как только платёж подтвердится.\n\n" +
+			"Чтобы оплатить заново, выберите тариф 👇",
+		Keyboard: kafkacontracts.TgKeyboardBuyMenu,
+	}
+	if o.CheckoutType == string(kafkacontracts.BillingCheckoutTypeExtraDevice) {
+		n.Message = "Счёт " + methodLabelPlatega + " за место для устройства отменён или истёк — оплата по нему не поступила.\n\n" +
+			"Если деньги всё же списались, ничего делать не нужно: место появится автоматически, как только платёж подтвердится."
+		n.Keyboard = ""
+		n.Buttons = []kafkacontracts.TgInlineButton{kafkacontracts.DevicesButton}
+	}
+	return n
 }
 
 // ReconcilePlatega — один проход воркера сверки: закрыть зависшие создания,
@@ -745,11 +752,11 @@ func (s *Service) exportPlategaMetrics(ctx context.Context) {
 
 // rejectUnknownProvider — команда с неизвестным провайдером: сообщаем
 // пользователю и уводим команду в DLT для разбора (без повторов).
-func (s *Service) rejectUnknownProvider(ctx context.Context, cmd *kafkacontracts.CreateSubscriptionCheckoutCommand) error {
+func (s *Service) rejectUnknownProvider(ctx context.Context, req checkoutRequest) error {
 	slog.Error("billing: unsupported payment provider in checkout command",
-		"telegram_id", cmd.TelegramID, "provider", truncateText(string(cmd.PaymentProvider), 32))
+		"telegram_id", req.accountID, "provider", truncateText(string(req.provider), 32))
 	if err := s.publishNotification(ctx, &kafkacontracts.TgNotification{
-		TelegramID: cmd.TelegramID,
+		TelegramID: req.accountID,
 		Message:    "Не удалось начать оплату. Выберите способ оплаты ещё раз 👇",
 		Keyboard:   kafkacontracts.TgKeyboardPaymentMethod,
 	}); err != nil {

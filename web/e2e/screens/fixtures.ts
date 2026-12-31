@@ -6,6 +6,8 @@ import type {
   Challenge,
   Checkout,
   ConnectLink,
+  Device,
+  DevicesView,
   Friends,
   HistoryItem,
   Me,
@@ -147,7 +149,6 @@ const schemes: Record<string, string> = {
   happ: "happ://add/",
   incy: "incy://add/",
   v2raytun: "v2raytun://import/",
-  streisand: "streisand://import/",
 };
 /** Ссылки, которые открывают приложения этого устройства; Happ на Linux так не умеет. */
 const importUrls = (platform: PlatformId) =>
@@ -168,6 +169,7 @@ export const link = (platform: PlatformId, app: string): ConnectLink => ({
 
 const order: Checkout = {
   state: "awaiting",
+  kind: "plan",
   pay_url: "https://pay.example.com/primer",
   plan_code: "quarterly_90d",
   days: 90,
@@ -176,21 +178,114 @@ const order: Checkout = {
   applied: false,
   slow: false,
 };
+const placeOrder: Checkout = {
+  state: "awaiting",
+  kind: "devices",
+  places: 1,
+  places_until: at(64),
+  pay_url: "https://pay.example.com/primer",
+  days: 64,
+  amount_rub: "62",
+  expires_at: at(0, 14),
+  applied: false,
+  slow: false,
+};
 export const orders = {
-  preparing: { state: "preparing", applied: false, slow: false },
-  slow: { state: "preparing", applied: false, slow: true },
+  preparing: { state: "preparing", kind: "plan", applied: false, slow: false },
+  slow: { state: "preparing", kind: "plan", applied: false, slow: true },
   awaiting: order,
   received: { ...order, state: "paid" },
   paid: { ...order, state: "paid", applied: true },
   canceled: { ...order, state: "canceled" },
   expired: { ...order, state: "expired" },
   failed: { ...order, state: "failed" },
-  unavailable: { state: "unavailable", applied: false, slow: false },
+  unavailable: { state: "unavailable", kind: "plan", applied: false, slow: false },
+  withPlaces: { ...order, amount_rub: "423", places: 2 },
+  place: placeOrder,
+  placePaid: { ...placeOrder, state: "paid", applied: true },
+  placeRefused: { state: "unavailable", kind: "devices", applied: false, slow: false },
   refunded: { ...order, state: "refunded" },
   review: { ...order, state: "review" },
 } satisfies Record<string, Checkout>;
 
+const phone = (id: number, name: string, code: string, more: Partial<Device> = {}): Device => ({
+  id,
+  status: "active",
+  name,
+  phone: true,
+  details: "iOS 18.2 · v2RAGE 2.4",
+  code,
+  added: at(-30 + id),
+  used: at(0, -8 * id),
+  ...more,
+});
+const three = [
+  phone(1, "iPhone 15 Pro", "A1B2"),
+  phone(2, "Pixel 8", "77C0", { details: "Android 15 · v2RayTun 2.3.5" }),
+  phone(3, "Windows 11", "5D3E", { phone: false, details: "Windows 11 · Happ 3.18.3", used: at(-1, -90) }),
+];
+const usual: DevicesView = {
+  enforced: true,
+  included: 5,
+  limit: 5,
+  free: 2,
+  live: true,
+  devices: three,
+  extra: 0,
+  renewing: 0,
+  leaving: 0,
+  rate: "29 ₽ за 30 дней",
+  add: { rub: 62, count: 1, until: at(64) },
+};
+/** Всё сразу: места сверх тарифа, лишнее устройство, убранные, прежний общий ключ. */
+const crowded: DevicesView = {
+  ...usual,
+  limit: 7,
+  free: 0,
+  devices: [
+    ...three,
+    phone(4, "iPad Air (5-го поколения)", "0C1D", { details: "iPadOS 18.2 · INCY 3.1" }),
+    phone(5, "iPhone 15 Pro", "E9F4"),
+    phone(6, "Redmi Note 13 Pro+ 5G «Полуночный чёрный», вторая SIM-карта", "2A2A", {
+      details: "Android 14 · Happ 3.18.3",
+    }),
+    phone(7, "MacBook Pro", "B0B0", { phone: false, details: "macOS 15.2 · INCY 3.1" }),
+    phone(8, "Samsung Galaxy S24", "4F4F", { status: "waiting", reason: "limit", details: "Android 15 · INCY 3.1" }),
+    phone(9, "Старый телефон", "9C9C", { status: "blocked", reason: "owner", used: at(-12) }),
+  ],
+  shared: { id: 40, until: at(26) },
+  extra: 2,
+  extra_until: at(20),
+  renewing: 1,
+  leaving: 1,
+  extend: { rub: 43, count: 1, until: at(64) },
+  plan_extra: { monthly_30d: 29, quarterly_90d: 58, semiannual_180d: 145, annual_360d: 319 },
+};
+export const devices = {
+  usual,
+  crowded,
+  /** Место освободилось: первое устройство убрано. */
+  freed: {
+    ...usual,
+    free: 3,
+    devices: three.map((d) => (d.id === 1 ? { ...d, status: "blocked", reason: "owner" } : d)),
+  },
+  trial: { ...usual, add: undefined, add_refusal: "trial" },
+  none: { ...usual, live: false, devices: [], free: 5, add: undefined, add_refusal: "no_subscription" },
+  places: { ...usual, limit: 7, free: 4, extra: 2, extra_until: at(64), renewing: 2, plan_extra: crowded.plan_extra },
+} satisfies Record<string, DevicesView | object> as unknown as Record<string, DevicesView>;
+
 export const history: HistoryItem[] = [
+  {
+    kind: "devices",
+    state: "paid",
+    at: at(-1),
+    days: 64,
+    places: 1,
+    amount_rub: "62",
+    provider: "platega",
+    channel: "web",
+  },
   {
     kind: "payment",
     state: "awaiting",

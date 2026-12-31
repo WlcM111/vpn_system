@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/devices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -45,6 +47,31 @@ type PaymentRecord struct {
 	// Channel — откуда начата оплата (bot | web). Заполняется для Platega;
 	// у YooKassa заказы бывают только из бота (значение столбца по умолчанию).
 	Channel string
+	// Places — места под устройства, вошедшие в заказ; nil — их нет.
+	Places *kafkacontracts.PlacesOrder
+}
+
+// placesJSON — значение payments.places: nil превращается в NULL.
+func placesJSON(o *kafkacontracts.PlacesOrder) (any, error) {
+	if o == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(o)
+	if err != nil {
+		return nil, fmt.Errorf("encode device places: %w", err)
+	}
+	return string(raw), nil
+}
+
+func parsePlaces(raw []byte) (*kafkacontracts.PlacesOrder, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var o kafkacontracts.PlacesOrder
+	if err := json.Unmarshal(raw, &o); err != nil {
+		return nil, fmt.Errorf("decode device places: %w", err)
+	}
+	return &o, nil
 }
 
 type RecurringProfile struct {
@@ -70,26 +97,30 @@ func (r *Repository) InsertPayment(ctx context.Context, p *PaymentRecord) error 
 	if len(p.RawResponse) > 0 {
 		raw = p.RawResponse
 	}
+	places, err := placesJSON(p.Places)
+	if err != nil {
+		return err
+	}
 
-	_, err := r.pool.Exec(ctx, `
+	_, err = r.pool.Exec(ctx, `
 		INSERT INTO payments (
 			order_id, command_id, telegram_id, checkout_type, plan_code, duration_days,
 			payment_id, status, amount_value, currency, description,
 			confirmation_url, idempotence_key, save_payment_method,
-			payment_method_id, cancellation_reason, metadata, raw_response
+			payment_method_id, cancellation_reason, metadata, raw_response, places
 		)
 		VALUES (
 			$1,$2,$3,$4,$5,$6,
 			$7,$8,$9,$10,$11,
 			$12,$13,$14,
-			$15,$16,$17::jsonb,$18::jsonb
+			$15,$16,$17::jsonb,$18::jsonb,$19::jsonb
 		)
 		ON CONFLICT (order_id) DO NOTHING
 	`,
 		p.OrderID, p.CommandID, p.TelegramID, p.CheckoutType, p.PlanCode, p.DurationDays,
 		p.PaymentID, p.Status, p.AmountValue, p.Currency, p.Description,
 		p.ConfirmationURL, p.IdempotenceKey, p.SavePaymentMethod,
-		p.PaymentMethodID, p.CancellationReason, string(meta), string(raw),
+		p.PaymentMethodID, p.CancellationReason, string(meta), string(raw), places,
 	)
 	if err != nil {
 		return fmt.Errorf("insert payment: %w", err)
@@ -121,7 +152,9 @@ func (r *Repository) UpdatePaymentCreated(
 			-- Первая сверка — через минуту: уведомление могло не дойти.
 			next_check_at = CASE WHEN $3 IN ('canceled') THEN NULL ELSE now() + interval '1 minute' END,
 			updated_at = now()
-		WHERE order_id = $1
+		-- Уведомление об оплате могло прийти раньше этого ответа: оплаченный
+		-- заказ в «ожидает оплаты» не возвращается.
+		WHERE order_id = $1 AND paid_at IS NULL AND payment_id IN ('', $2)
 	`, orderID, paymentID, status, confirmationURL, paymentMethodID, rawStr)
 	if err != nil {
 		return fmt.Errorf("update payment created: %w", err)
@@ -131,31 +164,74 @@ func (r *Repository) UpdatePaymentCreated(
 
 func (r *Repository) GetPaymentByPaymentID(ctx context.Context, paymentID string) (*PaymentRecord, error) {
 	row := r.pool.QueryRow(ctx, `
-		SELECT
-			order_id, telegram_id, checkout_type, plan_code, duration_days,
-			payment_id, status, amount_value::text, currency, description,
-			confirmation_url, idempotence_key, save_payment_method,
-			COALESCE(payment_method_id, ''),
-			COALESCE(cancellation_reason, ''),
-			metadata, raw_response, created_at, updated_at
-		FROM payments
-		WHERE payment_id = $1 AND provider = 'yookassa'
+		SELECT `+paymentColumns+`
+		FROM payments p
+		WHERE p.payment_id = $1 AND p.provider = 'yookassa'
 	`, paymentID)
 
 	return r.scanPayment(row, "get payment by payment_id")
 }
 
+// GetPaymentByOrderID читает заказ YooKassa по нашему номеру.
+func (r *Repository) GetPaymentByOrderID(ctx context.Context, orderID string) (*PaymentRecord, error) {
+	return r.scanPayment(r.pool.QueryRow(ctx, `
+		SELECT `+paymentColumns+` FROM payments p WHERE p.order_id = $1 AND p.provider = 'yookassa'
+	`, orderID), "get payment by order_id")
+}
+
+// AttachYooKassaPayment записывает номер платежа в заказ, где его ещё нет.
+// false — такого заказа нет или к нему привязан другой платёж.
+func (r *Repository) AttachYooKassaPayment(ctx context.Context, orderID, paymentID string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE payments
+		SET payment_id = $2,
+			status = CASE WHEN status IN ('local_creating', 'create_unknown', 'create_failed') THEN 'pending' ELSE status END,
+			next_check_at = now() + interval '1 minute',
+			updated_at = now()
+		WHERE order_id = $1 AND provider = 'yookassa' AND payment_id = '' AND paid_at IS NULL
+	`, orderID, paymentID)
+	if err != nil {
+		return false, fmt.Errorf("attach yookassa payment: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// DevicePlaces — срок подписки и места под устройства. Аккаунт мог быть
+// объединён с другим: тогда права уже у того.
+func (r *Repository) DevicePlaces(ctx context.Context, accountID int64) (devices.Subscription, []devices.Place, error) {
+	owner := accountID
+	err := r.pool.QueryRow(ctx, `SELECT COALESCE(merged_into, account_id) FROM accounts WHERE account_id = $1`, accountID).Scan(&owner)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return devices.Subscription{}, nil, fmt.Errorf("resolve account: %w", err)
+	}
+	sub, err := devices.LoadSubscription(ctx, r.pool, owner)
+	if err != nil {
+		return sub, nil, err
+	}
+	places, err := devices.LoadPlaces(ctx, r.pool, owner, time.Now().UTC())
+	return sub, places, err
+}
+
+// paymentColumns — столбцы, которые читает scanPayment.
+const paymentColumns = `p.order_id, p.telegram_id, p.checkout_type, p.plan_code, p.duration_days,
+	p.payment_id, p.status, p.amount_value::text, p.currency, p.description,
+	p.confirmation_url, p.idempotence_key, p.save_payment_method,
+	COALESCE(p.payment_method_id, ''),
+	COALESCE(p.cancellation_reason, ''),
+	p.metadata, p.raw_response, p.created_at, p.updated_at, p.places`
+
 func (r *Repository) scanPayment(row pgx.Row, op string) (*PaymentRecord, error) {
 	var p PaymentRecord
 	var metaRaw []byte
 	var rawResp []byte
+	var places []byte
 
 	if err := row.Scan(
 		&p.OrderID, &p.TelegramID, &p.CheckoutType, &p.PlanCode, &p.DurationDays,
 		&p.PaymentID, &p.Status, &p.AmountValue, &p.Currency, &p.Description,
 		&p.ConfirmationURL, &p.IdempotenceKey, &p.SavePaymentMethod,
 		&p.PaymentMethodID, &p.CancellationReason,
-		&metaRaw, &rawResp, &p.CreatedAt, &p.UpdatedAt,
+		&metaRaw, &rawResp, &p.CreatedAt, &p.UpdatedAt, &places,
 	); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -163,17 +239,31 @@ func (r *Repository) scanPayment(row pgx.Row, op string) (*PaymentRecord, error)
 	_ = json.Unmarshal(metaRaw, &p.Metadata)
 	p.RawResponse = rawResp
 
+	var err error
+	if p.Places, err = parsePlaces(places); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
 	return &p, nil
 }
 
+// UpdateNextChargeAt переносит автосписание на новый конец подписки, чем бы её
+// ни продлили: Platega, криптовалютой, бесплатным месяцем. Повторы и льготный
+// период закрываются — платить больше не за что. Раньше после оплаты другим
+// способом льготный период шёл своим чередом и через три дня обрезал
+// оплаченный срок.
 func (r *Repository) UpdateNextChargeAt(ctx context.Context, telegramID int64, activeUntil time.Time) error {
 	_, err := r.pool.Exec(ctx, `
 		UPDATE billing_recurring_profiles
 		SET next_charge_at = $2,
-			status = CASE WHEN auto_renew_enabled THEN 'active' ELSE status END,
+			status = 'active',
+			retry_count = 0,
+			grace_until = NULL,
+			last_failure_reason = '',
 			updated_at = now()
 		WHERE telegram_id = $1
 		  AND auto_renew_enabled = true
+		  AND status IN ('active', 'retry', 'grace')
+		  AND $2 > now()
 	`, telegramID, activeUntil.UTC())
 	if err != nil {
 		return fmt.Errorf("update next charge at: %w", err)
@@ -356,8 +446,7 @@ func (r *Repository) LockDueRefunds(ctx context.Context, now time.Time, limit in
 		WITH picked AS (
 			SELECT payment_id
 			FROM billing_pending_refunds
-			WHERE attempts < 10
-			  AND next_attempt_at <= $1
+			WHERE next_attempt_at <= $1
 			ORDER BY next_attempt_at ASC
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED
@@ -473,20 +562,30 @@ func (r *Repository) UpsertRecurringProfileTx(ctx context.Context, tx pgx.Tx, p 
 	return nil
 }
 
-func (r *Repository) DisableAutoRenewTx(ctx context.Context, tx pgx.Tx, telegramID int64, reason string) error {
-	_, err := tx.Exec(ctx, `
-		UPDATE billing_recurring_profiles
+// DisableAutoRenewTx выключает автосписание. true — до этого оно было включено.
+func (r *Repository) DisableAutoRenewTx(ctx context.Context, tx pgx.Tx, telegramID int64, reason string) (bool, error) {
+	var was bool
+	err := tx.QueryRow(ctx, `
+		WITH before AS (
+			SELECT telegram_id, auto_renew_enabled FROM billing_recurring_profiles WHERE telegram_id = $1 FOR UPDATE
+		)
+		UPDATE billing_recurring_profiles p
 		SET auto_renew_enabled = false,
 			locked_at = NULL,
 			status = 'disabled',
 			last_failure_reason = $2,
 			updated_at = now()
-		WHERE telegram_id = $1
-	`, telegramID, reason)
-	if err != nil {
-		return fmt.Errorf("disable auto-renew tx: %w", err)
+		FROM before b
+		WHERE p.telegram_id = b.telegram_id
+		RETURNING b.auto_renew_enabled
+	`, telegramID, reason).Scan(&was)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
 	}
-	return nil
+	if err != nil {
+		return false, fmt.Errorf("disable auto-renew tx: %w", err)
+	}
+	return was, nil
 }
 
 func (r *Repository) ScheduleRenewalRetryTx(ctx context.Context, tx pgx.Tx, telegramID int64, nextRetryAt time.Time, retryCount int, reason, paymentID string) error {
@@ -525,10 +624,13 @@ func (r *Repository) StartGracePeriodTx(ctx context.Context, tx pgx.Tx, telegram
 	return nil
 }
 
-func (r *Repository) MarkRecurringSuccessTx(ctx context.Context, tx pgx.Tx, telegramID int64, paymentID string, fallbackNextChargeAt time.Time) error {
-	_, err := tx.Exec(ctx, `
+// MarkRecurringSuccessTx отмечает удачное списание. Возвращает, включено ли
+// автопродление: его могли выключить, пока списание шло.
+func (r *Repository) MarkRecurringSuccessTx(ctx context.Context, tx pgx.Tx, telegramID int64, paymentID string, fallbackNextChargeAt time.Time) (bool, error) {
+	var enabled bool
+	err := tx.QueryRow(ctx, `
 		UPDATE billing_recurring_profiles
-		SET status = 'active',
+		SET status = CASE WHEN auto_renew_enabled THEN 'active' ELSE status END,
 			locked_at = NULL,
 			retry_count = 0,
 			grace_until = NULL,
@@ -537,15 +639,21 @@ func (r *Repository) MarkRecurringSuccessTx(ctx context.Context, tx pgx.Tx, tele
 			next_charge_at = $3,
 			updated_at = now()
 		WHERE telegram_id = $1
-	`, telegramID, paymentID, fallbackNextChargeAt.UTC())
-	if err != nil {
-		return fmt.Errorf("mark recurring success tx: %w", err)
+		RETURNING auto_renew_enabled
+	`, telegramID, paymentID, fallbackNextChargeAt.UTC()).Scan(&enabled)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
 	}
-	return nil
+	if err != nil {
+		return false, fmt.Errorf("mark recurring success tx: %w", err)
+	}
+	return enabled, nil
 }
 
-func (r *Repository) SuspendExpiredGraceTx(ctx context.Context, tx pgx.Tx, telegramID int64, reason string) error {
-	_, err := tx.Exec(ctx, `
+// SuspendExpiredGraceTx закрывает профиль, льготный период которого вышел.
+// false — профиль уже в другом состоянии: закрывать нечего.
+func (r *Repository) SuspendExpiredGraceTx(ctx context.Context, tx pgx.Tx, telegramID int64, reason string) (bool, error) {
+	tag, err := tx.Exec(ctx, `
 		UPDATE billing_recurring_profiles
 		SET auto_renew_enabled = false,
 			locked_at = NULL,
@@ -553,10 +661,23 @@ func (r *Repository) SuspendExpiredGraceTx(ctx context.Context, tx pgx.Tx, teleg
 			next_charge_at = NULL,
 			last_failure_reason = $2,
 			updated_at = now()
-		WHERE telegram_id = $1
+		WHERE telegram_id = $1 AND status = 'expiring'
 	`, telegramID, reason)
 	if err != nil {
-		return fmt.Errorf("suspend expired grace tx: %w", err)
+		return false, fmt.Errorf("suspend expired grace tx: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// PostponeRenewal возвращает профиль, взятый для списания, если подписка уже
+// оплачена другим способом: списание переносится на её конец.
+func (r *Repository) PostponeRenewal(ctx context.Context, telegramID int64, until time.Time) error {
+	if _, err := r.pool.Exec(ctx, `
+		UPDATE billing_recurring_profiles
+		SET status = 'active', locked_at = NULL, next_charge_at = $2, retry_count = 0, grace_until = NULL, updated_at = now()
+		WHERE telegram_id = $1 AND status = 'processing'
+	`, telegramID, until.UTC()); err != nil {
+		return fmt.Errorf("postpone renewal: %w", err)
 	}
 	return nil
 }

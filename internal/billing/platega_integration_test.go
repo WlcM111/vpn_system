@@ -300,15 +300,21 @@ type yooStub struct {
 	srv     *httptest.Server
 	creates atomic.Int32
 	fail    atomic.Int32 // HTTP-код ошибки создания; 0 — успех
+	// lose — платёж создаётся, но ответ до нас не доходит.
+	lose atomic.Bool
+	// auto — платёж по сохранённой карте проходит сразу.
+	auto atomic.Bool
 
 	mu       sync.Mutex
 	payments map[string]map[string]any
+	keys     map[string]string // ключ идемпотентности → платёж
+	last     map[string]any    // последний запрос создания
 }
 
 // newYooStub — YooKassa по документированному контракту: платёж создаётся в
 // pending с суммой и metadata запроса, GET отдаёт его текущее состояние.
 func newYooStub(t *testing.T) *yooStub {
-	ys := &yooStub{payments: map[string]map[string]any{}}
+	ys := &yooStub{payments: map[string]map[string]any{}, keys: map[string]string{}}
 	ys.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if user, pass, ok := r.BasicAuth(); !ok || user != "shop" || pass != "yoo-secret" {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -326,12 +332,26 @@ func newYooStub(t *testing.T) *yooStub {
 			}
 			var req map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			id := newUUID()
-			ys.payments[id] = map[string]any{
-				"id": id, "status": "pending", "paid": false,
-				"amount": req["amount"], "metadata": req["metadata"],
-				"confirmation":   map[string]any{"type": "redirect", "confirmation_url": "https://yoomoney.test/" + id},
-				"payment_method": map[string]any{"id": id, "type": "bank_card", "saved": false},
+			ys.last = req
+			// Повтор с тем же ключом возвращает тот же платёж.
+			key := r.Header.Get("Idempotence-Key")
+			id := ys.keys[key]
+			if id == "" {
+				id = newUUID()
+				ys.keys[key] = id
+				ys.payments[id] = map[string]any{
+					"id": id, "status": "pending", "paid": false,
+					"amount": req["amount"], "metadata": req["metadata"],
+					"confirmation":   map[string]any{"type": "redirect", "confirmation_url": "https://yoomoney.test/" + id},
+					"payment_method": map[string]any{"id": id, "type": "bank_card", "saved": false},
+				}
+				if ys.auto.Load() && req["payment_method_id"] != nil {
+					ys.payments[id]["status"], ys.payments[id]["paid"] = "succeeded", true
+				}
+			}
+			if ys.lose.Load() {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				return
 			}
 			_ = json.NewEncoder(w).Encode(ys.payments[id])
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/payments/"):
@@ -1178,11 +1198,22 @@ func TestPlategaWebhookCannotTouchPlategaOrdersViaYooKassaPath(t *testing.T) {
 	}
 	o := e.order(cmd.CommandID)
 	n := &yooKassaWebhookNotification{Type: "notification", Event: "payment.succeeded", Object: yooKassaWebhookObject{ID: o.PaymentID, Status: "succeeded", Paid: true}}
-	if err := e.svc.ProcessWebhook(ctx, n, json.RawMessage(`{}`), "fp-x"); err == nil {
-		t.Fatal("yookassa webhook must not resolve a platega order")
+	if err := e.svc.ProcessWebhook(ctx, n, json.RawMessage(`{}`), "fp-x"); err != nil {
+		t.Fatalf("a payment YooKassa does not know must be ignored: %v", err)
+	}
+	// Даже если YooKassa назовёт в metadata номер заказа Platega.
+	foreign := newUUID()
+	e.yoo.set(foreign, map[string]any{"status": "succeeded", "paid": true, "metadata": map[string]any{"order_id": cmd.CommandID},
+		"amount": map[string]any{"value": "89.00", "currency": "RUB"}})
+	n.Object.ID = foreign
+	if err := e.svc.ProcessWebhook(ctx, n, json.RawMessage(`{}`), "fp-y"); err != nil {
+		t.Fatalf("a foreign payment must be ignored: %v", err)
 	}
 	if st := e.order(cmd.CommandID).Status; st != "pending" {
 		t.Fatalf("platega order modified by yookassa path: %s", st)
+	}
+	if evs := e.events("billing.payment_succeeded"); len(evs) != 0 {
+		t.Fatalf("yookassa webhook must not pay a platega order: %v", evs)
 	}
 }
 
@@ -1261,6 +1292,7 @@ func TestMigrationKeepsOldYooKassaPayments(t *testing.T) {
 		t.Fatalf("provider after migration: %q %v", provider, err)
 	}
 	applyFile(t, pool, filepath.Join("..", "..", "migrations", "billing-service", "0007_checkout_channel.sql"))
+	applyFile(t, pool, filepath.Join("..", "..", "migrations", "billing-service", "0008_device_places.sql"))
 	e := newEnvWithPool(t, pool)
 	e.yoo.set(paymentID, map[string]any{"status": "succeeded", "paid": true, "amount": map[string]any{"value": "89.00", "currency": "RUB"}})
 	n := &yooKassaWebhookNotification{Type: "notification", Event: "payment.succeeded", Object: yooKassaWebhookObject{ID: paymentID, Status: "succeeded", Paid: true}}

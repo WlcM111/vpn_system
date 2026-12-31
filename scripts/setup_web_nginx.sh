@@ -175,7 +175,7 @@ if getent ahostsv6 "$DOMAIN" 2>/dev/null | awk '{ print $1 }' | grep -v '^::ffff
 	say "  ! у $DOMAIN есть IPv6-адрес, а сайты этого сервера слушают только IPv4: уберите AAAA-запись, иначе у части людей сайт не откроется"
 fi
 
-taken="$(grep -rlE "server_name[^;]*[[:space:]]${DOMAIN//./\\.}[[:space:];]" "$NGINX_DIR/sites-enabled" "$NGINX_DIR/conf.d" 2>/dev/null | grep -vxF "$LINK" || true)"
+taken="$(grep -RlE "server_name[^;]*[[:space:]]${DOMAIN//./\\.}[[:space:];]" "$NGINX_DIR/sites-enabled" "$NGINX_DIR/conf.d" 2>/dev/null | grep -vxF "$LINK" || true)"
 [ -z "$taken" ] || die "домен $DOMAIN уже описан в $taken — уберите его оттуда и запустите скрипт снова"
 before="$(other_domains)"
 

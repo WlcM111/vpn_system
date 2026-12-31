@@ -3,6 +3,7 @@ package tg_bot_gateway
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,14 +11,18 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"vpn-platform/internal/accounts"
+	"vpn-platform/internal/common/background"
 	commonkafka "vpn-platform/internal/common/kafka"
+	"vpn-platform/internal/common/outbox"
 	"vpn-platform/internal/common/postgres"
+	"vpn-platform/internal/devices"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,73 +34,36 @@ type App struct {
 	stateStore StateStore
 	backend    Backend
 
-	kafkaProducer     *commonkafka.Producer
-	notificationsRead *kafkago.Reader
-	// commandPublisher — подмена отправки команд сервисам (тесты); nil —
-	// отправка через kafkaProducer.
+	kafkaProducer *commonkafka.Producer
+	// notificationReader создаёт читателя tg.notifications; nil — без Kafka.
+	notificationReader func() *kafkago.Reader
+	// commandPublisher отправляет команды сервисам. С базой это outbox.Commands:
+	// нажатие не пропадёт, если Kafka не отвечает. nil — через kafkaProducer.
 	commandPublisher jsonPublisher
-	chatLocks        sync.Map
+	gates            *chatGates
 	stopOnce         sync.Once
+	webhook          *http.Server // nil — режим опроса
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	pgPool    *pgxpool.Pool
-	accounts  *accounts.Repository // nil — без базы (mock-режим)
-	site      *siteConfig          // nil — сайт не настроен
-	stopCh    chan struct{}
-	documents *documentsStore
+	ctx    context.Context
+	cancel context.CancelFunc
+	// work — то, чего дожидается Stop, stopReading прекращает чтение Kafka.
+	work        background.Group
+	reading     context.Context
+	stopReading context.CancelFunc
+	pgPool      *pgxpool.Pool
+	accounts    *accounts.Repository // nil — без базы (mock-режим)
+	site        *siteConfig          // nil — сайт не настроен
+	stopCh      chan struct{}
+	documents   *documentsStore
 
 	referralUsersPerMonth int // N приглашённых на 1 месяц (для показа на экране)
+	// placePricing — цена места под устройство: та же, что у billing.
+	placePricing devices.Pricing
 }
 
 // jsonPublisher — отправка JSON-сообщения в топик Kafka.
 type jsonPublisher interface {
 	PublishJSON(ctx context.Context, topic, key string, v any) error
-}
-
-type chatLock struct {
-	mu       sync.Mutex
-	lastUsed time.Time
-}
-
-func (a *App) lockChat(chatID int64) func() {
-	now := time.Now()
-	v, _ := a.chatLocks.LoadOrStore(chatID, &chatLock{lastUsed: now})
-	lock := v.(*chatLock)
-
-	lock.mu.Lock()
-	lock.lastUsed = now
-
-	return func() {
-		lock.lastUsed = time.Now()
-		lock.mu.Unlock()
-	}
-}
-
-func (a *App) cleanupChatLocks(ctx context.Context) {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			deadline := time.Now().Add(-10 * time.Minute)
-			a.chatLocks.Range(func(key, value any) bool {
-				lock, ok := value.(*chatLock)
-				if !ok {
-					a.chatLocks.Delete(key)
-					return true
-				}
-
-				if lock.lastUsed.Before(deadline) {
-					a.chatLocks.Delete(key)
-				}
-				return true
-			})
-		}
-	}
 }
 
 func (a *App) kafkaEnabled() bool {
@@ -108,7 +76,11 @@ func NewApp() (*App, error) {
 		return nil, ErrMissingToken
 	}
 
-	bot, err := tgbotapi.NewBotAPIWithAPIEndpoint(token, telegramAPIBase()+"/bot%s/%s")
+	placePricing, err := devices.LoadPricing()
+	if err != nil {
+		return nil, err
+	}
+	bot, err := tgbotapi.NewBotAPIWithClient(token, telegramAPIBase()+"/bot%s/%s", newTelegramHTTP())
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +103,7 @@ func NewApp() (*App, error) {
 	}
 
 	var kafkaProducer *commonkafka.Producer
-	var notificationsReader *kafkago.Reader
+	var notificationReader func() *kafkago.Reader
 
 	brokersEnv := strings.TrimSpace(os.Getenv("KAFKA_BROKERS"))
 	if brokersEnv != "" {
@@ -141,11 +113,9 @@ func NewApp() (*App, error) {
 		}
 
 		kafkaProducer = commonkafka.NewProducer(brokers)
-		notificationsReader = commonkafka.NewReader(
-			brokers,
-			commonkafka.TopicTgNotifications,
-			"tg-bot-gateway",
-		)
+		notificationReader = func() *kafkago.Reader {
+			return commonkafka.NewReader(brokers, commonkafka.TopicTgNotifications, "tg-bot-gateway")
+		}
 	} else {
 		log.Println("[tg-bot] KAFKA_BROKERS not set, work in pure local/mock mode")
 	}
@@ -168,6 +138,7 @@ func NewApp() (*App, error) {
 	}
 
 	appCtx, appCancel := context.WithCancel(context.Background())
+	reading, stopReading := context.WithCancel(appCtx)
 
 	referralUsersPerMonth := 1
 	if raw := strings.TrimSpace(os.Getenv("REFERRAL_USERS_PER_MONTH")); raw != "" {
@@ -181,10 +152,14 @@ func NewApp() (*App, error) {
 		stateStore:            stateStore,
 		backend:               backend,
 		kafkaProducer:         kafkaProducer,
-		notificationsRead:     notificationsReader,
+		notificationReader:    notificationReader,
+		gates:                 newChatGates(),
+		placePricing:          placePricing,
 		stopCh:                make(chan struct{}),
 		ctx:                   appCtx,
 		cancel:                appCancel,
+		reading:               reading,
+		stopReading:           stopReading,
 		pgPool:                pgPool,
 		documents:             newDocumentsStore(),
 		referralUsersPerMonth: referralUsersPerMonth,
@@ -192,7 +167,15 @@ func NewApp() (*App, error) {
 	if pgPool != nil {
 		app.accounts = accounts.NewRepository(pgPool)
 	}
+	if pgPool != nil && kafkaProducer != nil {
+		app.commandPublisher = outbox.NewCommands(kafkaProducer, pgPool)
+	}
 	app.site = app.newSiteConfig()
+	if strings.TrimSpace(os.Getenv("TG_WEBHOOK_URL")) != "" {
+		// ReadTimeout и IdleTimeout закрывают забытые соединения. Ограничения на
+		// ответ нет: он уходит, когда сообщение обработано.
+		app.webhook = &http.Server{ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute}
+	}
 	return app, nil
 }
 
@@ -210,11 +193,11 @@ var ErrMissingToken = tgbotapi.Error{Message: "TELEGRAM_BOT_TOKEN is not set"}
 func (a *App) Run() error {
 	log.Printf("[tg-bot] authorized on account @%s", a.bot.Self.UserName)
 
-	if a.notificationsRead != nil {
-		go a.consumeNotifications(a.ctx)
+	if a.notificationReader != nil {
+		a.work.Go(func() { a.consumeNotifications(a.reading) })
 	}
 
-	go a.cleanupChatLocks(a.ctx)
+	go a.gates.cleanLoop(a.ctx)
 	go a.checkNamesLoop(a.ctx)
 	go a.broadcastLoop(a.ctx)
 
@@ -226,7 +209,7 @@ func (a *App) Run() error {
 	// В фоне, чтобы не задерживать запуск бота. Если не удастся — меню документов
 	// сообщит о временной недоступности.
 	if a.documents != nil {
-		go a.documents.publishAll(a.ctx, newTelegraphClient())
+		go a.documents.publishUntilDone(a.ctx, newTelegraphClient())
 	}
 
 	if webhookURL := strings.TrimSpace(os.Getenv("TG_WEBHOOK_URL")); webhookURL != "" {
@@ -242,14 +225,7 @@ func (a *App) Run() error {
 	for {
 		select {
 		case update := <-updates:
-			if update.CallbackQuery != nil {
-				a.handleCallbackQuery(a.ctx, update.CallbackQuery)
-				continue
-			}
-			if update.Message == nil {
-				continue
-			}
-			a.handleUpdate(a.ctx, update)
+			a.dispatch(update)
 
 		case <-a.stopCh:
 			return nil
@@ -260,10 +236,47 @@ func (a *App) Run() error {
 	}
 }
 
+// dispatch выполняет одно событие Telegram. Событие, на которое бот уже отвечал,
+// пропускается: Telegram присылает его снова, если не дождался ответа.
+func (a *App) dispatch(update tgbotapi.Update) {
+	defer func() {
+		// Сбой на одном сообщении не должен останавливать бота. В режиме webhook
+		// Telegram к тому же присылал бы это сообщение снова и снова.
+		if v := recover(); v != nil {
+			log.Printf("[tg-bot] update %d failed: %v\n%s", update.UpdateID, v, debug.Stack())
+		}
+	}()
+	if a.gates.repeated(update.UpdateID) {
+		return
+	}
+	if update.CallbackQuery != nil {
+		a.handleCallbackQuery(a.ctx, update.CallbackQuery)
+	}
+	if update.Message != nil {
+		a.handleUpdate(a.ctx, update)
+	}
+}
+
+// Stop сначала перестаёт принимать сообщения и даёт закончить начатые, и только
+// потом закрывает базу и Kafka. Не принятое Telegram и Kafka отдадут после
+// запуска.
 func (a *App) Stop() {
+	// Через 10 секунд Docker завершит контейнер сам, поэтому запас — две.
+	stopCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	if a.stopReading != nil {
+		a.stopReading()
+	}
+	if a.webhook != nil {
+		if err := a.webhook.Shutdown(stopCtx); err != nil {
+			log.Printf("[tg-bot] webhook shutdown: %v", err)
+		}
+	}
 	a.stopOnce.Do(func() {
 		close(a.stopCh)
 	})
+	a.work.Wait(stopCtx)
 
 	if a.cancel != nil {
 		a.cancel()
@@ -278,16 +291,10 @@ func (a *App) Stop() {
 			log.Printf("[tg-bot] kafka producer close error: %v", err)
 		}
 	}
-
-	if a.notificationsRead != nil {
-		if err := a.notificationsRead.Close(); err != nil {
-			log.Printf("[tg-bot] kafka notifications reader close error: %v", err)
-		}
-	}
 }
 
 func (a *App) runWebhookMode(webhookURL string) error {
-	secret := strings.TrimSpace(os.Getenv("TG_WEBHOOK_SECRET"))
+	secret := webhookSecret(strings.TrimSpace(os.Getenv("TG_WEBHOOK_SECRET")), a.bot.Token)
 
 	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 	defer cancel()
@@ -303,7 +310,7 @@ func (a *App) runWebhookMode(webhookURL string) error {
 			return
 		}
 
-		if secret != "" && r.Header.Get("X-Telegram-Bot-Api-Secret-Token") != secret {
+		if !hmac.Equal([]byte(r.Header.Get("X-Telegram-Bot-Api-Secret-Token")), []byte(secret)) {
 			http.NotFound(w, r)
 			return
 		}
@@ -316,12 +323,7 @@ func (a *App) runWebhookMode(webhookURL string) error {
 			return
 		}
 
-		if update.CallbackQuery != nil {
-			a.handleCallbackQuery(a.ctx, update.CallbackQuery)
-		}
-		if update.Message != nil {
-			a.handleUpdate(a.ctx, update)
-		}
+		a.dispatch(update)
 
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -332,20 +334,8 @@ func (a *App) runWebhookMode(webhookURL string) error {
 		addr = ":8085"
 	}
 
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
-	go func() {
-		<-a.ctx.Done()
-
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		_ = srv.Shutdown(shutdownCtx)
-	}()
+	srv := a.webhook
+	srv.Addr, srv.Handler = addr, mux
 
 	log.Printf("[tg-bot] webhook mode enabled url=%s addr=%s", webhookURL, addr)
 
@@ -358,13 +348,13 @@ func (a *App) runWebhookMode(webhookURL string) error {
 
 func (a *App) setTelegramWebhook(ctx context.Context, webhookURL string, secret string) error {
 	payload := map[string]any{
-		"url":                  webhookURL,
-		"drop_pending_updates": true,
+		"url": webhookURL,
+		// Сообщения, которые пришли, пока бот перезапускался, — чьи-то нажатия и
+		// переходы по ссылкам друзей: Telegram хранит их до суток, и бот
+		// выполняет их после запуска.
+		"drop_pending_updates": false,
 		"allowed_updates":      []string{"message", "callback_query"},
-	}
-
-	if secret != "" {
-		payload["secret_token"] = secret
+		"secret_token":         secret,
 	}
 
 	body, err := json.Marshal(payload)
@@ -380,7 +370,7 @@ func (a *App) setTelegramWebhook(ctx context.Context, webhookURL string, secret 
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := a.bot.Client.Do(req)
 	if err != nil {
 		return fmt.Errorf("telegram setWebhook request failed: %w", err)
 	}

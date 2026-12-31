@@ -25,6 +25,8 @@ ENV_FILE="$REPO_ROOT/.env"
 WEB="vpn-platform-web-gateway"
 BOT="vpn-platform-tg-bot-gateway"
 BILLING="vpn-platform-billing-service"
+USERS="vpn-platform-user-subscription-service"
+ORCH="vpn-platform-vpn-orchestrator-service"
 PG="vpn-platform-postgres"
 CURL_EXTRA=()
 # Для проверки на стенде: свой сертификат и другой порт.
@@ -129,7 +131,7 @@ if [ -z "$missing" ]; then good "миграции применены"; else bad 
 title "Сайт $SITE"
 # ---------------------------------------------------------------------------
 # Адрес и слово из заголовка страницы.
-pages=(/=House /login=Вход /help=Помощь /help/apple-region=Store /legal/offer=оферта /app/connect=Кабинет /connect=Подключение)
+pages=(/=House /login=Вход /help=Помощь /help/apple-region=Store /legal/offer=оферта /app/connect=Кабинет /app/devices=Кабинет /connect=Подключение)
 opened=0
 for page in "${pages[@]}"; do
 	path="${page%=*}"
@@ -155,6 +157,11 @@ done
 if [ -z "$absent" ]; then good "защитные заголовки на месте"; else bad "нет заголовков:$absent"; fi
 redirect="$(get -o /dev/null -w '%{http_code} %{redirect_url}' "http://$DOMAIN/login")"
 if [ "$redirect" = "301 $SITE/login" ]; then good "http ведёт на https"; else bad "http отвечает «$redirect»"; fi
+to_bot="$(get -o /dev/null -w '%{http_code} %{redirect_url}' "$SITE/go/bot")"
+case "$to_bot" in
+"302 https://t.me/$(container_env "$WEB" WEB_BOT_USERNAME)?start="?*) good "ссылка на бота ведёт в Telegram и называет источник" ;;
+*) bad "ссылка на бота /go/bot отвечает «$to_bot»" ;;
+esac
 for path in /metrics /readyz /livez; do
 	inner="$(code "$SITE$path")"
 	[ "$inner" = 404 ] || bad "служебный адрес $path отвечает снаружи «$inner», ожидался 404"
@@ -181,6 +188,32 @@ foreign="$(code "${own[@]}" -H 'Origin: https://example.com' --data '{"email":"x
 if [ "$foreign" = 403 ]; then good "запрос с чужого сайта отклонён"; else bad "запрос с чужого сайта получил «$foreign», ожидался 403"; fi
 guest="$(code "${own[@]}" -H "Origin: $SITE" --data '{"plan_code":"monthly_30d"}' "$SITE/api/checkout")"
 if [ "$guest" = 401 ]; then good "без входа заказ не создаётся"; else bad "заказ без входа получил «$guest», ожидался 401"; fi
+
+# ---------------------------------------------------------------------------
+title "Устройства"
+# ---------------------------------------------------------------------------
+# Цену места показывают бот и сайт, а счёт выставляет биллинг: у всех одно и то
+# же, иначе человек увидит одну цену, а заплатит другую.
+place_terms() { # контейнер
+	printf '%s ₽, %s' "$(container_env "$1" EXTRA_DEVICE_PRICE_RUB)" "$(container_env "$1" EXTRA_DEVICE_BILLING)"
+}
+terms="$(place_terms "$BILLING")"
+if [ "$(place_terms "$BOT")" = "$terms" ] && [ "$(place_terms "$WEB")" = "$terms" ] && [ "$terms" != " ₽, " ]; then
+	good "цена места одна в боте, на сайте и в биллинге: $terms"
+else
+	bad "цена места различается: биллинг — $terms, бот — $(place_terms "$BOT"), сайт — $(place_terms "$WEB"). Пересоздайте сервисы: scripts/center_rollout.sh"
+fi
+limits="$(for c in "$BILLING" "$BOT" "$WEB" "$USERS" "$ORCH"; do container_env "$c" DEVICE_LIMIT_ENABLED; done | sort -u)"
+case "$limits" in
+true) good "предел устройств действует" ;;
+false) warn "предел устройств выключен (DEVICE_LIMIT_ENABLED=false)" ;;
+*) bad "предел устройств включён не во всех сервисах: пересоздайте их через scripts/center_rollout.sh" ;;
+esac
+if [ -f "${HV_NGINX_DIR:-/etc/nginx}/snippets/house-vpn-links.conf" ]; then
+	good "личные ссылки не пишутся в журналы nginx"
+else
+	warn "личные ссылки попадают в журналы nginx: запустите scripts/setup_sub_nginx.sh"
+fi
 
 # ---------------------------------------------------------------------------
 title "Почта smtp.bz"
@@ -279,6 +312,19 @@ if [ -z "$old" ]; then
 	good "все узлы присылают полные данные о подключениях"
 else
 	warn "прежний агент или нет свежих данных: $old. Обновите vpn_node_agent: до этого подсказка «VPN пока не подключён» не отправляется"
+fi
+# До 1.2.0 агент пересоздаёт повторно присланный ключ, а Xray 26.12 при этом
+# обрывает все соединения человека.
+stale="$(docker exec -i "$PG" sh -c 'exec psql -X -q -v ON_ERROR_STOP=1 -At -U "$POSTGRES_USER" -d "$POSTGRES_DB"' 2>/dev/null <<'SQL' || echo '(нет данных)'
+SELECT COALESCE(string_agg(server_key, ' ' ORDER BY server_key), '') FROM vpn_servers
+WHERE enabled AND node_id <> ''
+  AND (string_to_array(substring(agent_version FROM '^vpn-node-agent/([0-9]{1,4}[.][0-9]{1,4})'), '.')::int[] >= ARRAY[1, 2]) IS NOT TRUE;
+SQL
+)"
+if [ -z "$stale" ]; then
+	good "агенты на узлах — 1.2.0 или новее"
+else
+	warn "агент старше 1.2.0: $stale. Обновите vpn_node_agent: до этого продление подписки и перезапуск агента обрывают людям соединения"
 fi
 
 say ""

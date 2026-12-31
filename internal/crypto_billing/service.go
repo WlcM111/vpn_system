@@ -263,23 +263,10 @@ func (s *Service) ProcessWebhook(ctx context.Context, raw []byte, fingerprint st
 		return fmt.Errorf("decode webhook: %w", err)
 	}
 
-	// Replay-защита: CryptoBot рекомендует проверять request_date и отбрасывать
-	// устаревшие вебхуки. HMAC защищает подлинность, но не повторное проигрывание.
-	// Окно 15 минут — с запасом на легитимные задержки и расхождение часов.
-	if update.RequestDate != "" {
-		if reqTime, err := time.Parse(time.RFC3339, update.RequestDate); err == nil {
-			if age := time.Since(reqTime); age > 15*time.Minute || age < -15*time.Minute {
-				slog.Warn("crypto-billing webhook rejected: stale request_date",
-					"request_date", update.RequestDate, "age_seconds", age.Seconds())
-				// Возвращаем nil (а не ошибку), чтобы CryptoBot не ретраил бесконечно
-				// заведомо устаревший запрос. Это не наша ошибка обработки.
-				return nil
-			}
-		} else {
-			slog.Warn("crypto-billing webhook: cannot parse request_date, proceeding",
-				"request_date", update.RequestDate, "err", err)
-		}
-	}
+	// Возраст запроса не проверяется: CryptoBot повторяет недоставленное до трёх
+	// суток, и отброшенный «старый» запрос — это деньги без подписки. Повторно
+	// проигранный запрос ничего не даст: отпечаток тела уже записан, а оплаченный
+	// счёт второй раз не засчитывается.
 
 	// На v1 нас интересует только "invoice_paid". Другие типы (invoice_expired, и т.д.)
 	// можно будет добавить позже.
@@ -318,40 +305,45 @@ func (s *Service) ProcessWebhook(ctx context.Context, raw []byte, fingerprint st
 	}
 
 	inv, err := s.repo.GetInvoiceByInvoiceIDTx(ctx, tx, invoiceIDStr)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Номер счёта не сохранился: сервис остановился сразу после его создания.
+		// Наш номер заказа CryptoBot возвращает в payload.
+		inv, err = s.repo.AdoptInvoiceTx(ctx, tx, ip.Payload, invoiceIDStr)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: invoice_id=%s err=%w", ErrInvoiceNotFound, invoiceIDStr, err)
 	}
-
-	// Валидация содержимого подписанного payload: статус должен быть paid, актив и сумма
-	// должны совпадать с тем, что мы создавали. HMAC защищает от подделки источника,
-	// эта проверка — от логических расхождений. Если не совпало — фиксируем вебхук как
-	// обработанный (fingerprint уже записан), но НЕ активируем подписку.
-	if ip.Status != "" && ip.Status != "paid" {
-		slog.Warn("crypto-billing webhook with non-paid status, skipping activation",
-			"invoice_id", invoiceIDStr, "order_id", inv.OrderID, "status", ip.Status)
-		return tx.Commit(ctx)
+	if err := s.applyPaidTx(ctx, tx, inv, ip, raw); err != nil {
+		return err
 	}
-	// Сверка суммы/актива. Для крипто-инвойса (currency_type != "fiat") сверяем
-	// строго, как и раньше: asset и amount в вебхуке должны совпасть с тем, что
-	// мы создавали. Для фиат-инвойса крипто-значения определяются только при
-	// оплате (paid_asset/paid_amount), а в БД у нас лежит фиат — поэтому строгую
-	// крипто-сверку пропускаем (целостность источника уже гарантирована HMAC).
-	isFiatInvoice := strings.EqualFold(ip.CurrencyType, "fiat") || ip.Fiat != "" || ip.PaidAsset != ""
-	if !isFiatInvoice {
-		if ip.Asset != "" && !strings.EqualFold(ip.Asset, inv.Asset) {
-			slog.Error("crypto-billing webhook asset mismatch",
-				"invoice_id", invoiceIDStr, "expected", inv.Asset, "got", ip.Asset)
-			return tx.Commit(ctx)
-		}
-		if ip.Amount != "" && !amountsEqual(ip.Amount, inv.AmountValue) {
-			slog.Error("crypto-billing webhook amount mismatch",
-				"invoice_id", invoiceIDStr, "expected", inv.AmountValue, "got", ip.Amount)
-			return tx.Commit(ctx)
-		}
-	} else {
-		slog.Info("crypto-billing fiat invoice paid",
-			"invoice_id", invoiceIDStr, "fiat", ip.Fiat, "fiat_amount", ip.Amount,
-			"paid_asset", ip.PaidAsset, "paid_amount", ip.PaidAmount)
+	return tx.Commit(ctx)
+}
+
+// applyPaidTx засчитывает оплаченный счёт — один раз, откуда бы ни пришла весть:
+// из webhook или из сверки.
+func (s *Service) applyPaidTx(ctx context.Context, tx pgx.Tx, inv *CryptoInvoice, ip CryptoBotInvoicePayload, raw json.RawMessage) error {
+	invoiceIDStr := fmt.Sprint(ip.InvoiceID)
+	// Валидация содержимого: статус должен быть paid, валюта и сумма счёта должны
+	// совпадать с тем, что мы создавали. HMAC защищает от подделки источника, эта
+	// проверка — от логических расхождений.
+	if ip.Status != "" && ip.Status != "paid" {
+		slog.Warn("crypto-billing invoice is not paid, skipping activation",
+			"invoice_id", invoiceIDStr, "order_id", inv.OrderID, "status", ip.Status)
+		return nil
+	}
+	// У счёта в фиате сумма и валюта — фиатные; чем именно заплатили
+	// (paid_asset/paid_amount), решает плательщик.
+	currency := ip.Asset
+	if strings.EqualFold(ip.CurrencyType, "fiat") || ip.Fiat != "" {
+		currency = ip.Fiat
+	}
+	if (currency != "" && !strings.EqualFold(currency, inv.Asset)) || (ip.Amount != "" && !amountsEqual(ip.Amount, inv.AmountValue)) {
+		// Деньги получены, но не те, что в заказе. Решает человек: заказ остаётся
+		// на проверке, и о нём сообщает алерт CryptoPaymentNeedsReview.
+		slog.Error("crypto-billing payment does not match the order",
+			"invoice_id", invoiceIDStr, "order_id", inv.OrderID,
+			"expected", inv.AmountValue+" "+inv.Asset, "got", ip.Amount+" "+currency)
+		return s.repo.MarkInvoiceReviewTx(ctx, tx, inv.OrderID, raw)
 	}
 
 	// Шаг 3: пометить как paid. Если уже был paid — UPDATE не сработает (RowsAffected=0).
@@ -366,7 +358,7 @@ func (s *Service) ProcessWebhook(ctx context.Context, raw []byte, fingerprint st
 		slog.Info("crypto-billing invoice already paid, skipping event publish",
 			"invoice_id", invoiceIDStr, "order_id", inv.OrderID,
 		)
-		return tx.Commit(ctx)
+		return nil
 	}
 
 	// Шаг 4: опубликовать в billing.events событие совместимого с YooKassa формата.
@@ -398,17 +390,63 @@ func (s *Service) ProcessWebhook(ctx context.Context, raw []byte, fingerprint st
 	// Шаг 5: дополнительная нотификация пользователю "оплата получена".
 	// user-subscription пришлёт своё сообщение "подписка активна" чуть позже, но мы хотим,
 	// чтобы пользователь сразу видел подтверждение факта оплаты. Это улучшает UX.
-	if err := s.notifyTx(ctx, tx, kafkacontracts.TgNotification{
+	return s.notifyTx(ctx, tx, kafkacontracts.TgNotification{
 		TelegramID: inv.TelegramID,
 		Message: fmt.Sprintf(
 			"✅ Оплата %s %s получена. Активирую подписку...",
 			inv.AmountValue, inv.Asset,
 		),
 		Keyboard: kafkacontracts.TgKeyboardMainMenuWithBack,
-	}); err != nil {
+	})
+}
+
+// ReconcileInvoices спрашивает CryptoBot о счетах, которые у нас ещё не
+// оплачены: webhook мог не дойти вовсе — после нескольких дней неудач CryptoBot
+// перестаёт их присылать.
+func (s *Service) ReconcileInvoices(ctx context.Context, limit int) error {
+	ids, err := s.repo.OpenInvoiceIDs(ctx, limit)
+	if err != nil || len(ids) == 0 {
 		return err
 	}
+	states, err := s.client.GetInvoices(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		st, ok := states[id]
+		if !ok || (st.Payload.Status != "paid" && st.Payload.Status != "expired") {
+			continue
+		}
+		if err := s.reconcileInvoice(ctx, id, st); err != nil {
+			slog.Error("crypto-billing reconcile invoice failed", "invoice_id", id, "err", err)
+		}
+	}
+	return nil
+}
 
+func (s *Service) reconcileInvoice(ctx context.Context, id string, st InvoiceState) error {
+	tx, err := s.repo.BeginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	inv, err := s.repo.GetInvoiceByInvoiceIDTx(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if inv.Status != "active" {
+		return nil // webhook успел раньше
+	}
+	if st.Payload.Status == "expired" {
+		if err := s.repo.MarkInvoiceExpiredTx(ctx, tx, inv.OrderID); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	slog.Warn("crypto-billing paid invoice found by reconciliation", "invoice_id", id, "order_id", inv.OrderID)
+	if err := s.applyPaidTx(ctx, tx, inv, st.Payload, st.Raw); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 

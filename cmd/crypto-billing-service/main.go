@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"vpn-platform/internal/common/background"
 	"vpn-platform/internal/common/httpserver"
 	commonkafka "vpn-platform/internal/common/kafka"
 	"vpn-platform/internal/common/logger"
@@ -103,28 +104,33 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
+	// Чего дожидаться при остановке: чтение Kafka и публикация событий.
+	var work background.Group
+
 	// Запуск Kafka consumer'а в отдельной горутине.
 	// S1: пул воркеров на партиции.
 	if len(brokers) > 0 {
 		for i := 0; i < consumerWorkers; i++ {
-			go func() {
+			work.Go(func() {
 				r := commonkafka.NewReader(brokers, commonkafka.TopicCryptoCommands, "crypto-billing-service")
 				if err := crypto_billing.RunCommandConsumer(ctx, r, svc); err != nil {
 					slog.Error("crypto-billing command consumer stopped", "err", err)
 				}
-			}()
+			})
 		}
 	}
 
 	// Запуск outbox-worker'а, который читает event_outbox и публикует в Kafka.
 	// Если producer == nil (Kafka выключен) — worker корректно делает no-op.
-	go outbox.RunPublisher(ctx, pool, producer, "crypto-billing-service")
+	work.Go(func() { outbox.RunPublisher(ctx, pool, producer, "crypto-billing-service") })
 
 	// Запуск recovery-воркера, который чистит застрявшие в статусе 'creating' инвойсы.
 	// Покрывает крайний случай: процесс упал между CryptoBot.CreateInvoice и
 	// MarkInvoiceActiveTx, в БД остался инвойс с пустым invoice_id и pay_url.
 	// Воркер помечает такие записи failed и шлёт пользователю TG-уведомление.
 	go crypto_billing.RunStuckInvoicesWorker(ctx, svc)
+	// Сверка с CryptoBot: webhook мог не дойти.
+	go crypto_billing.RunReconcileWorker(ctx, svc)
 
 	// Запуск HTTP-сервера.
 	go func() {
@@ -140,14 +146,16 @@ func main() {
 	slog.Info("crypto-billing shutting down")
 	appCancel()
 
-	// Graceful shutdown: даём 10 секунд, чтобы текущие запросы и Kafka-сообщения
-	// доехали до завершения.
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Graceful shutdown: текущие запросы и Kafka-сообщения доезжают до завершения.
+	// Через 10 секунд Docker завершит контейнер сам, поэтому запас — две.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+
+	_ = server.Shutdown(shutdownCtx)
+	work.Wait(shutdownCtx)
 	if producer != nil {
 		_ = producer.Close()
 	}
-	_ = server.Shutdown(shutdownCtx)
 }
 
 func parseIntEnv(key string, fallback int) int {

@@ -20,6 +20,7 @@ import (
 	commonmetrics "vpn-platform/internal/common/metrics"
 	"vpn-platform/internal/common/outbox"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/devices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -36,6 +37,9 @@ type Service struct {
 	// platega — клиент Platega; nil, если Platega не настроена.
 	platega    *platega.Client
 	plategaCfg PlategaSettings
+
+	// placePricing — цена места под устройство сверх тарифа.
+	placePricing devices.Pricing
 }
 
 // yooKassaReuseWindow — повторное нажатие «Способ 2» в течение этого времени
@@ -154,6 +158,11 @@ func NewService(repo *Repository, producer *commonkafka.Producer) *Service {
 	} else if err == nil {
 		log.Println("[billing] Platega is not configured (PLATEGA_MERCHANT_ID / PLATEGA_SECRET are empty); payment method 1 will report unavailability")
 	}
+	placePricing, err := devices.LoadPricing()
+	if err != nil {
+		slog.Error("billing: the price of a device place is invalid, the default is used", "err", err)
+		placePricing = devices.DefaultPricing
+	}
 	for code, price := range map[string]string{
 		string(kafkacontracts.PlanCodeMonthly):    monthlyPrice,
 		string(kafkacontracts.PlanCodeQuarterly):  quarterlyPrice,
@@ -166,10 +175,11 @@ func NewService(repo *Repository, producer *commonkafka.Producer) *Service {
 	}
 
 	return &Service{
-		platega:    plategaClient,
-		plategaCfg: plategaCfg,
-		repo:       repo,
-		producer:   producer,
+		platega:      plategaClient,
+		plategaCfg:   plategaCfg,
+		placePricing: placePricing,
+		repo:         repo,
+		producer:     producer,
 		client: &http.Client{
 			Timeout: 15 * time.Second,
 		},
@@ -228,95 +238,67 @@ func (s *Service) HandleCreateSubscriptionCheckout(
 
 	plan, ok := s.plans[cmd.PlanCode]
 	if !ok {
-		return fmt.Errorf("unsupported plan code: %s", cmd.PlanCode)
+		return fmt.Errorf("%w: unsupported plan code %q", commonkafka.ErrSkip, truncateText(string(cmd.PlanCode), 32))
 	}
-
-	commandID := strings.TrimSpace(cmd.CommandID)
-	if commandID == "" {
-		commandID = uuid.NewString()
-	}
-
-	channel, ok := normalizeChannel(cmd.Channel)
-	if !ok {
-		slog.Error("billing: unsupported checkout channel", "telegram_id", cmd.TelegramID, "channel", truncateText(string(cmd.Channel), 32))
-		return fmt.Errorf("%w: unsupported checkout channel", commonkafka.ErrSkip)
-	}
-
-	// Способ оплаты выбирает пользователь; провайдер не подменяется молча.
-	provider, ok := normalizeProvider(cmd.PaymentProvider)
-	if channel == channelWeb && provider != kafkacontracts.BillingPaymentProviderPlatega {
-		return s.rejectWebProvider(ctx, cmd, commandID)
-	}
-	if !ok {
-		return s.rejectUnknownProvider(ctx, cmd)
-	}
-	if provider == kafkacontracts.BillingPaymentProviderPlatega {
-		return s.handleCreatePlategaCheckout(ctx, cmd, plan, commandID, channel)
-	}
-	return s.handleCreateYooKassaCheckout(ctx, cmd, plan, commandID)
+	return s.createCheckout(ctx, checkoutRequest{
+		commandID: strings.TrimSpace(cmd.CommandID),
+		accountID: cmd.TelegramID,
+		returnURL: cmd.ReturnURL,
+		channel:   string(cmd.Channel),
+		provider:  cmd.PaymentProvider,
+		saveCard:  cmd.SavePaymentMethod,
+	}, func(ctx context.Context) (offer, error) {
+		return s.planOffer(ctx, cmd.TelegramID, plan)
+	})
 }
 
 // handleCreateYooKassaCheckout — оплата «Способ 2» (YooKassa). Логика создания
 // платежа прежняя; добавлены переиспользование открытого платежа при
 // повторном нажатии и уведомление пользователя при ошибке создания.
-func (s *Service) handleCreateYooKassaCheckout(
-	ctx context.Context,
-	cmd *kafkacontracts.CreateSubscriptionCheckoutCommand,
-	plan Plan,
-	commandID string,
-) error {
+func (s *Service) handleCreateYooKassaCheckout(ctx context.Context, req checkoutRequest, o offer) error {
 	if s.cfg.YooKassaCheckoutDisabled {
 		// Команда могла прийти от старой клавиатуры или быть отправлена до
 		// выключения способа: счёт не создаётся, пользователь получает ответ.
-		slog.Info("yookassa checkout requested but disabled by YOOKASSA_CHECKOUT_ENABLED", "telegram_id", cmd.TelegramID)
-		return s.notifyMethodUnavailable(ctx, cmd.TelegramID, kafkacontracts.BillingPaymentProviderYooKassa)
+		slog.Info("yookassa checkout requested but disabled by YOOKASSA_CHECKOUT_ENABLED", "telegram_id", req.accountID)
+		return s.notifyMethodUnavailable(ctx, req.accountID, kafkacontracts.BillingPaymentProviderYooKassa)
 	}
 	if s.cfg.ShopID == "" || s.cfg.SecretKey == "" {
-		slog.Warn("yookassa checkout requested but YooKassa is not configured", "telegram_id", cmd.TelegramID)
-		return s.notifyMethodUnavailable(ctx, cmd.TelegramID, kafkacontracts.BillingPaymentProviderYooKassa)
+		slog.Warn("yookassa checkout requested but YooKassa is not configured", "telegram_id", req.accountID)
+		return s.notifyMethodUnavailable(ctx, req.accountID, kafkacontracts.BillingPaymentProviderYooKassa)
 	}
 
-	reusedOrder, reusedURL, err := s.repo.FindReusableYooKassaPayment(ctx, cmd.TelegramID, string(plan.Code), plan.AmountValue, yooKassaReuseWindow)
+	reusedOrder, reusedURL, err := s.repo.FindReusableYooKassaPayment(ctx, req.accountID, o, yooKassaReuseWindow)
 	if err != nil {
 		return err
 	}
 	if reusedURL != "" {
-		slog.Info("yookassa checkout: reusing open payment", "order_id", reusedOrder, "telegram_id", cmd.TelegramID)
+		slog.Info("yookassa checkout: reusing open payment", "order_id", reusedOrder, "telegram_id", req.accountID)
 		return s.publishNotification(ctx, &kafkacontracts.TgNotification{
-			TelegramID: cmd.TelegramID,
-			Message: "💳 У вас уже есть неоплаченный платёж " + methodLabelYooKassa + " на этот тариф — новый не создавался, вот та же ссылка.\n\n" +
-				"Тариф: " + planSummary(plan.DurationDays, plan.AmountValue) + ".\n\n" +
-				"Подписка активируется автоматически, как только платёж подтвердится. Нажмите кнопку ниже 👇",
+			TelegramID: req.accountID,
+			Message: "💳 У вас уже есть такой же неоплаченный платёж " + methodLabelYooKassa + " — новый не создавался, вот та же ссылка.\n\n" +
+				o.summary + ".\n\n" + applyPromise(o.checkout) + " Нажмите кнопку ниже 👇",
 			PayURL: reusedURL,
 		})
 	}
 
-	orderID := commandID
-	idempotenceKey := "checkout:" + commandID
-	savePaymentMethod := cmd.SavePaymentMethod
+	orderID := req.commandID
+	idempotenceKey := "checkout:" + req.commandID
 
 	record := &PaymentRecord{
 		OrderID:           orderID,
-		TelegramID:        cmd.TelegramID,
-		CheckoutType:      string(kafkacontracts.BillingCheckoutTypeSubscription),
-		PlanCode:          string(cmd.PlanCode),
-		DurationDays:      plan.DurationDays,
+		TelegramID:        req.accountID,
+		CheckoutType:      string(o.checkout),
+		PlanCode:          string(o.planCode),
+		DurationDays:      o.days,
 		Status:            "local_creating",
-		AmountValue:       plan.AmountValue,
-		Currency:          plan.Currency,
-		Description:       plan.Title,
+		AmountValue:       o.amount,
+		Currency:          o.currency,
+		Description:       o.title,
 		IdempotenceKey:    idempotenceKey,
-		SavePaymentMethod: savePaymentMethod,
-		CommandID:         commandID,
-		Metadata: map[string]string{
-			"order_id":      orderID,
-			"telegram_id":   strconv.FormatInt(cmd.TelegramID, 10),
-			"plan_code":     string(cmd.PlanCode),
-			"duration_days": strconv.Itoa(plan.DurationDays),
-			"checkout_type": string(kafkacontracts.BillingCheckoutTypeSubscription),
-			"charge_source": string(kafkacontracts.BillingChargeSourceInitial),
-			"attempt_no":    "0",
-		},
+		SavePaymentMethod: req.saveCard,
+		CommandID:         req.commandID,
+		Metadata:          o.metadata(orderID, req.accountID),
+		Places:            o.places,
 	}
 
 	if err := s.repo.InsertPayment(ctx, record); err != nil {
@@ -325,24 +307,24 @@ func (s *Service) handleCreateYooKassaCheckout(
 
 	resp, raw, err := s.createYooKassaPayment(ctx, &yooKassaCreatePaymentRequest{
 		Amount: yooKassaAmount{
-			Value:    plan.AmountValue,
-			Currency: plan.Currency,
+			Value:    o.amount,
+			Currency: o.currency,
 		},
 		Capture: true,
 		Confirmation: &yooKassaConfirmation{
 			Type:      "redirect",
-			ReturnURL: firstNotEmpty(cmd.ReturnURL, s.cfg.ReturnURL),
+			ReturnURL: firstNotEmpty(req.returnURL, s.cfg.ReturnURL),
 		},
-		Description:       plan.Title,
-		SavePaymentMethod: savePaymentMethod,
-		Metadata:          record.Metadata,
+		Description:       o.title,
+		SavePaymentMethod: req.saveCard,
+		Metadata:          providerMetadata(record.Metadata),
 	}, idempotenceKey)
 	if err != nil {
 		// Платёж не создан (или исход неизвестен, но ссылки у пользователя нет —
 		// оплатить его нельзя). Фиксируем это в строке заказа и сообщаем
 		// пользователю вместе с явным выбором другого способа. Повторов
 		// consumer'а нет: их заменяет осознанное повторное нажатие.
-		return s.finishYooKassaCreateError(ctx, orderID, cmd.TelegramID, err)
+		return s.finishYooKassaCreateError(ctx, orderID, req.accountID, err)
 	}
 
 	if err := s.repo.UpdatePaymentCreated(
@@ -364,12 +346,19 @@ func (s *Service) handleCreateYooKassaCheckout(
 	}
 
 	return s.publishNotification(ctx, &kafkacontracts.TgNotification{
-		TelegramID: cmd.TelegramID,
+		TelegramID: req.accountID,
 		Message: "💳 Ссылка на оплату готова — " + methodLabelYooKassa + ".\n\n" +
-			"Тариф: " + planSummary(plan.DurationDays, plan.AmountValue) + ".\n\n" +
-			"Подписка активируется автоматически, как только платёж подтвердится. Нажмите кнопку ниже, чтобы перейти к оплате 👇",
+			o.summary + ".\n\n" + applyPromise(o.checkout) + " Нажмите кнопку ниже, чтобы перейти к оплате 👇",
 		PayURL: resp.Confirmation.ConfirmationURL,
 	})
+}
+
+// applyPromise — что произойдёт после оплаты.
+func applyPromise(checkout kafkacontracts.BillingCheckoutType) string {
+	if checkout == kafkacontracts.BillingCheckoutTypeExtraDevice {
+		return "Место появится автоматически, как только платёж подтвердится."
+	}
+	return "Подписка активируется автоматически, как только платёж подтвердится."
 }
 
 // finishYooKassaCreateError — платёж YooKassa создать не удалось: статус
@@ -523,7 +512,7 @@ func (s *Service) HandleUnbindCard(
 	if err := s.repo.ClearCustomerBindingTx(ctx, tx, cmd.TelegramID); err != nil {
 		return err
 	}
-	if err := s.repo.DisableAutoRenewTx(ctx, tx, cmd.TelegramID, "payment_method_unbound"); err != nil {
+	if _, err := s.repo.DisableAutoRenewTx(ctx, tx, cmd.TelegramID, "payment_method_unbound"); err != nil {
 		return err
 	}
 	if err := s.publishBillingEventTx(ctx, tx, &kafkacontracts.BillingPaymentMethodUnboundEvent{
@@ -562,7 +551,7 @@ func (s *Service) HandleDisableAutoRenew(ctx context.Context, cmd *kafkacontract
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := s.repo.DisableAutoRenewTx(ctx, tx, cmd.TelegramID, reason); err != nil {
+	if _, err := s.repo.DisableAutoRenewTx(ctx, tx, cmd.TelegramID, reason); err != nil {
 		return err
 	}
 	if err := s.publishBillingEventTx(ctx, tx, &kafkacontracts.BillingAutoRenewDisabledEvent{
@@ -621,17 +610,51 @@ func (s *Service) processWebhookPayload(ctx context.Context, n *yooKassaWebhookN
 		return nil
 	}
 	record, err := s.repo.GetPaymentByPaymentID(ctx, n.Object.ID)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
+		record, err = s.adoptYooKassaPayment(ctx, n.Object.ID)
+	}
+	if err != nil || record == nil {
 		return err
 	}
 	return s.syncYooKassaPayment(ctx, record)
+}
+
+// adoptYooKassaPayment находит заказ платежа, номера которого в базе нет: ответ
+// YooKassa на создание потерялся (обрыв связи, перезапуск), а платёж прошёл.
+// Заказ называет сама YooKassa в metadata — по авторизованному запросу, а не по
+// содержимому уведомления. nil — платёж не наш.
+func (s *Service) adoptYooKassaPayment(ctx context.Context, paymentID string) (*PaymentRecord, error) {
+	p, _, err := s.fetchYooKassaPayment(ctx, paymentID)
+	if err != nil {
+		var httpErr *yooKassaHTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+			slog.Warn("yookassa webhook about a payment YooKassa does not know", "payment_id", truncateText(paymentID, 64))
+			return nil, nil
+		}
+		return nil, err
+	}
+	orderID := p.Metadata["order_id"]
+	if orderID == "" {
+		slog.Warn("yookassa webhook: the payment is not ours", "payment_id", paymentID)
+		return nil, nil
+	}
+	adopted, err := s.repo.AttachYooKassaPayment(ctx, orderID, paymentID)
+	if err != nil {
+		return nil, err
+	}
+	if !adopted {
+		slog.Error("yookassa webhook: no order for the payment", "payment_id", paymentID, "order_id", truncateText(orderID, 100))
+		return nil, nil
+	}
+	slog.Warn("yookassa payment attached to its order by metadata", "payment_id", paymentID, "order_id", orderID)
+	return s.repo.GetPaymentByPaymentID(ctx, paymentID)
 }
 
 // handlePaymentSucceeded применяет оплату, подтверждённую YooKassa (p — ответ
 // GET /payments/{id}, уже сверенный с заказом).
 func (s *Service) handlePaymentSucceeded(ctx context.Context, record *PaymentRecord, p *yooKassaPaymentResponse, raw json.RawMessage) error {
 	switch record.CheckoutType {
-	case string(kafkacontracts.BillingCheckoutTypeSubscription):
+	case string(kafkacontracts.BillingCheckoutTypeSubscription), string(kafkacontracts.BillingCheckoutTypeExtraDevice):
 		return s.handleSubscriptionPaymentSucceeded(ctx, record, p, raw)
 
 	case string(kafkacontracts.BillingCheckoutTypeBindCard):
@@ -651,7 +674,9 @@ func (s *Service) handleSubscriptionPaymentSucceeded(ctx context.Context, record
 	// YooKassa всегда присылает payment_method.id, но при save_payment_method=false
 	// метод не сохранён и повторное списание по нему невозможно — иначе получим
 	// recurring-профиль, который гарантированно упадёт при следующем списании.
-	autoRenewEnabled := paymentMethodID != "" && p.PaymentMethod.Saved
+	forPlan := record.CheckoutType == string(kafkacontracts.BillingCheckoutTypeSubscription)
+	recurring := chargeSource == kafkacontracts.BillingChargeSourceRecurring
+	autoRenewEnabled := forPlan && paymentMethodID != "" && p.PaymentMethod.Saved
 	fallbackNextChargeAt := paidAt.Add(time.Duration(record.DurationDays) * 24 * time.Hour)
 
 	tx, err := s.repo.BeginTx(ctx)
@@ -669,7 +694,16 @@ func (s *Service) handleSubscriptionPaymentSucceeded(ctx context.Context, record
 		return nil
 	}
 
-	if autoRenewEnabled {
+	renewalStopped := false
+	switch {
+	case recurring:
+		// Списание по сохранённой карте: профиль уже есть, автопродление идёт
+		// дальше, если его не выключили, пока шло списание. Дату уточнит событие
+		// активации.
+		if autoRenewEnabled, err = s.repo.MarkRecurringSuccessTx(ctx, tx, record.TelegramID, record.PaymentID, fallbackNextChargeAt); err != nil {
+			return err
+		}
+	case autoRenewEnabled:
 		if err := s.repo.SaveCustomerBindingTx(ctx, tx, record.TelegramID, paymentMethodID,
 			p.PaymentMethod.Type,
 			p.PaymentMethod.Card.Last4,
@@ -678,12 +712,11 @@ func (s *Service) handleSubscriptionPaymentSucceeded(ctx context.Context, record
 		); err != nil {
 			return err
 		}
-
 		if err := s.repo.UpsertRecurringProfileTx(ctx, tx, &RecurringProfile{
 			TelegramID:       record.TelegramID,
 			PlanCode:         kafkacontracts.PlanCode(record.PlanCode),
 			DurationDays:     record.DurationDays,
-			AmountValue:      record.AmountValue,
+			AmountValue:      s.plans[kafkacontracts.PlanCode(record.PlanCode)].AmountValue,
 			Currency:         record.Currency,
 			PaymentMethodID:  paymentMethodID,
 			AutoRenewEnabled: true,
@@ -693,21 +726,18 @@ func (s *Service) handleSubscriptionPaymentSucceeded(ctx context.Context, record
 		}); err != nil {
 			return err
 		}
-
-		if chargeSource == kafkacontracts.BillingChargeSourceRecurring {
-			if err := s.repo.MarkRecurringSuccessTx(ctx, tx, record.TelegramID, record.PaymentID, fallbackNextChargeAt); err != nil {
-				return err
-			}
-		}
-	} else {
-		if err := s.repo.DisableAutoRenewTx(ctx, tx, record.TelegramID, "payment_method_id_missing"); err != nil {
+	case forPlan:
+		// Разовая оплата без сохранения карты: прежнее автосписание больше не
+		// нужно. Подписка обязана узнать об этом — иначе она считала бы, что
+		// биллинг её продлит, и закрылась бы на неделю позже.
+		if renewalStopped, err = s.repo.DisableAutoRenewTx(ctx, tx, record.TelegramID, "payment_method_id_missing"); err != nil {
 			return err
 		}
 	}
 
 	if err := s.publishBillingEventTx(ctx, tx, &kafkacontracts.BillingPaymentSucceededEvent{
 		Type:             kafkacontracts.BillingEventPaymentSucceeded,
-		CheckoutType:     kafkacontracts.BillingCheckoutTypeSubscription,
+		CheckoutType:     kafkacontracts.BillingCheckoutType(record.CheckoutType),
 		ChargeSource:     chargeSource,
 		TelegramID:       record.TelegramID,
 		OrderID:          record.OrderID,
@@ -722,8 +752,19 @@ func (s *Service) handleSubscriptionPaymentSucceeded(ctx context.Context, record
 		PaidAt:           paidAt,
 		PaymentProvider:  string(kafkacontracts.BillingPaymentProviderYooKassa),
 		OrderedAt:        record.CreatedAt,
+		Places:           record.Places,
 	}); err != nil {
 		return err
+	}
+	if renewalStopped {
+		if err := s.publishBillingEventTx(ctx, tx, &kafkacontracts.BillingAutoRenewDisabledEvent{
+			Type:       kafkacontracts.BillingEventAutoRenewDisabled,
+			TelegramID: record.TelegramID,
+			Reason:     "payment_method_id_missing",
+			DisabledAt: paidAt,
+		}); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
@@ -841,12 +882,20 @@ func (s *Service) handlePaymentCanceled(ctx context.Context, record *PaymentReco
 	}
 
 	if chargeSource != kafkacontracts.BillingChargeSourceRecurring {
-		if err := s.publishNotificationTx(ctx, tx, &kafkacontracts.TgNotification{
-			TelegramID: record.TelegramID,
-			Message:    "Платеж был отменен или не завершен. Вернись в бота и попробуй еще раз.",
-			Keyboard:   kafkacontracts.TgKeyboardBuyMenu,
-		}); err != nil {
+		// Брошенный счёт отменяется через час, когда человек уже мог оплатить
+		// другой: сообщение «платёж отменён» его только напугает.
+		newer, err := s.repo.HasNewerOrderTx(ctx, tx, record.TelegramID, record.OrderID, record.CreatedAt)
+		if err != nil {
 			return err
+		}
+		if !newer {
+			if err := s.publishNotificationTx(ctx, tx, &kafkacontracts.TgNotification{
+				TelegramID: record.TelegramID,
+				Message:    "Платёж отменён или не завершён. Деньги не списывались.\n\nЧтобы оплатить заново, выберите тариф 👇",
+				Keyboard:   kafkacontracts.TgKeyboardBuyMenu,
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -893,8 +942,11 @@ func (s *Service) ProcessExpiredGrace(ctx context.Context, limit int) error {
 			slog.Error("billing begin tx for suspend failed", "telegram_id", p.TelegramID, "err", err)
 			continue
 		}
-		if err := s.repo.SuspendExpiredGraceTx(ctx, tx, p.TelegramID, reason); err != nil {
-			slog.Error("billing suspend grace profile failed", "telegram_id", p.TelegramID, "err", err)
+		closed, err := s.repo.SuspendExpiredGraceTx(ctx, tx, p.TelegramID, reason)
+		if err != nil || !closed {
+			if err != nil {
+				slog.Error("billing suspend grace profile failed", "telegram_id", p.TelegramID, "err", err)
+			}
 			_ = tx.Rollback(ctx)
 			continue
 		}
@@ -917,9 +969,11 @@ func (s *Service) ProcessExpiredGrace(ctx context.Context, limit int) error {
 }
 
 func (s *Service) HandleSubscriptionActivated(ctx context.Context, event *kafkacontracts.SubscriptionActivatedEvent) error {
-	if event == nil || !event.AutoRenewEnabled {
+	if event == nil {
 		return nil
 	}
+	// Срок мог сдвинуть любой источник: оплата другим способом, бонус,
+	// бесплатный месяц. Без профиля автосписания запрос ничего не меняет.
 	return s.repo.UpdateNextChargeAt(ctx, event.TelegramID, event.ActiveUntil)
 }
 
@@ -931,10 +985,33 @@ func (s *Service) chargeRecurringProfile(ctx context.Context, p *RecurringProfil
 		return nil
 	}
 
+	now := time.Now().UTC()
+	sub, places, err := s.repo.DevicePlaces(ctx, p.TelegramID)
+	if err != nil {
+		return err
+	}
+	if sub.Status == "active" && sub.ExpiresAt.After(now.Add(time.Hour)) {
+		// Пока профиль ждал очереди, подписку продлили иначе: списывать не за что.
+		return s.repo.PostponeRenewal(ctx, p.TelegramID, sub.ExpiresAt)
+	}
+
 	attemptNo := p.RetryCount + 1
-	orderID := fmt.Sprintf("renewal:%d:%s:%d", p.TelegramID, p.PlanCode, attemptNo)
+	// Номер заказа — он же ключ идемпотентности — свой у каждого списания:
+	// дата входит в него. Раньше он повторялся каждый месяц, и оплата второго
+	// месяца считалась уже применённой: деньги списаны, подписка не продлена.
+	due := now
+	if p.NextChargeAt != nil {
+		due = *p.NextChargeAt
+	}
+	orderID := fmt.Sprintf("renewal:%d:%s:%d:%d", p.TelegramID, p.PlanCode, due.Unix(), attemptNo)
 	idempotenceKey := orderID
 	description := fmt.Sprintf("Автопродление подписки на сервис защищённого соединения (%s)", p.PlanCode)
+
+	amount := p.AmountValue
+	quote := s.placePricing.PlanQuote(sub, places, p.DurationDays, now)
+	if base, err := platega.ParseDecimalMinor(amount); err == nil && !quote.Empty() {
+		amount = platega.FormatMinor(base + quote.Minor)
+	}
 
 	record := &PaymentRecord{
 		OrderID:           orderID,
@@ -943,7 +1020,7 @@ func (s *Service) chargeRecurringProfile(ctx context.Context, p *RecurringProfil
 		PlanCode:          string(p.PlanCode),
 		DurationDays:      p.DurationDays,
 		Status:            "local_creating",
-		AmountValue:       p.AmountValue,
+		AmountValue:       amount,
 		Currency:          p.Currency,
 		Description:       description,
 		IdempotenceKey:    idempotenceKey,
@@ -958,23 +1035,36 @@ func (s *Service) chargeRecurringProfile(ctx context.Context, p *RecurringProfil
 			"charge_source": string(kafkacontracts.BillingChargeSourceRecurring),
 			"attempt_no":    strconv.Itoa(attemptNo),
 		},
+		Places: quote.Order(),
 	}
 
 	if err := s.repo.InsertPayment(ctx, record); err != nil {
 		return err
 	}
+	// Повтор той же попытки: сумма и состав — из уже созданного заказа. С тем же
+	// ключом YooKassa ждёт тот же запрос.
+	if record, err = s.repo.GetPaymentByOrderID(ctx, orderID); err != nil {
+		return err
+	}
 
 	resp, raw, err := s.createYooKassaPayment(ctx, &yooKassaCreatePaymentRequest{
 		Amount: yooKassaAmount{
-			Value:    p.AmountValue,
-			Currency: p.Currency,
+			Value:    record.AmountValue,
+			Currency: record.Currency,
 		},
 		Capture:         true,
 		PaymentMethodID: p.PaymentMethodID,
 		Description:     description,
-		Metadata:        record.Metadata,
+		Metadata:        providerMetadata(record.Metadata),
 	}, idempotenceKey)
 	if err != nil {
+		var httpErr *yooKassaHTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode >= 500 {
+			// Дошёл ли запрос, неизвестно. Новая попытка с новым ключом списала бы
+			// деньги второй раз, поэтому профиль остаётся в обработке и через
+			// полчаса берётся снова — с тем же ключом (LockDueRenewals).
+			return fmt.Errorf("renewal outcome is unknown, the same attempt will be repeated: %w", err)
+		}
 		_, _, failErr := s.handleRecurringPaymentFailed(ctx, p.TelegramID, p.PlanCode, "", attemptNo, err.Error())
 		if failErr != nil {
 			return failErr
@@ -1081,6 +1171,9 @@ func (s *Service) ProcessPendingRefunds(ctx context.Context, limit int) error {
 		err := s.createRefund(opCtx, item.PaymentID, item.AmountValue, item.Currency)
 		cancel()
 		if err != nil {
+			// Возврат обещан человеку, поэтому попытки не прекращаются: пауза
+			// растёт до четырёх часов, а в журнале остаётся ошибка.
+			slog.Error("yookassa refund failed", "payment_id", item.PaymentID, "attempt", item.Attempts, "err", err)
 			_ = s.repo.MarkRefundRetry(ctx, item.PaymentID, err.Error(), item.Attempts)
 			continue
 		}

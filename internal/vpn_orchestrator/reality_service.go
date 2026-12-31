@@ -2,7 +2,6 @@ package vpn_orchestrator
 
 import (
 	"context"
-	"log/slog"
 	"os"
 	"strings"
 )
@@ -28,19 +27,11 @@ func realityConfigEnabled() bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
-// loadRealityEndpoints отдаёт включённые Reality-эндпоинты.
-//
-// Ошибка чтения не критична: возвращается пустой список, и фид собирается без
-// Reality-строк. Остальные транспорты при этом работают — принцип тот же, что
-// у XHTTP и CDN.
-func (s *Service) loadRealityEndpoints(ctx context.Context) []RealityEndpoint {
+// loadRealityEndpoints отдаёт включённые Reality-эндпоинты (см.
+// loadTransportEndpoints).
+func (r *Repository) loadRealityEndpoints(ctx context.Context) ([]RealityEndpoint, error) {
 	if !realityConfigEnabled() {
-		return nil
+		return nil, nil
 	}
-	endpoints, err := s.repo.ListEnabledRealityEndpoints(ctx)
-	if err != nil {
-		slog.Error("load reality endpoints failed", "err", err)
-		return nil
-	}
-	return endpoints
+	return r.ListEnabledRealityEndpoints(ctx)
 }

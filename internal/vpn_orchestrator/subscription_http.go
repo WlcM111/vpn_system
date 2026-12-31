@@ -14,6 +14,7 @@ import (
 
 	"vpn-platform/internal/common/ratelimit"
 	commonredis "vpn-platform/internal/common/redis"
+	"vpn-platform/internal/devices"
 )
 
 // ============================================================================
@@ -134,36 +135,55 @@ func (h *HTTPHandlers) handleSubscriptionFeed(w http.ResponseWriter, r *http.Req
 	}
 
 	if !h.allowSubscriptionRequest(r.Context(), token) {
+		w.Header().Set("Retry-After", "60")
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), subscriptionTimeout)
 	defer cancel()
 
-	group := detectClientGroup(r)
-	family := detectClientFamily(r)
-	res, err := h.service.RenderSubscriptionFeedForClient(ctx, token, group, family)
+	res, err := h.service.RenderSubscriptionFeed(ctx, token, feedClient{
+		group:  detectClientGroup(r),
+		family: detectClientFamily(r),
+		device: devices.IdentityFromRequest(r.Header),
+	})
 	if err != nil {
-		switch {
-		case errors.Is(err, ErrAccessDenied):
-			// Подписка истекла или отозвана: отдаём пустой список серверов и
-			// вежливое объяснение со ссылкой на бота вместо сухой ошибки 403.
-			// Статус 200 обязателен — иначе клиент сочтёт обновление неудачным
-			// и оставит у пользователя старые нерабочие конфиги.
-			writeExpiredSubscription(w, h.service.cfg.FeedFormat)
-		case errors.Is(err, ErrNoPoolItems):
-			http.Error(w, "no vpn pool items configured", http.StatusServiceUnavailable)
-		default:
-			slog.Error("render subscription feed failed", "err", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-		}
+		h.writeFeedError(w, err)
 		return
 	}
 
 	writeSubscriptionHeaders(w, res)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(res.Body)
+}
+
+// subscriptionTimeout — на весь ответ, вместе с ожиданием узлов (KeyWait).
+const subscriptionTimeout = 10 * time.Second
+
+// writeFeedError объясняет отказ. Подписка закончилась, ссылка сменилась,
+// устройству не положен доступ — ответ со статусом 200 и заглушками вместо
+// серверов: на 4xx приложение сочло бы обновление неудачным и оставило бы у
+// человека старые нерабочие серверы без объяснения.
+//
+// Сбой на нашей стороне — наоборот: 503, чтобы приложение оставило рабочие
+// серверы и повторило позже. Раньше любая ошибка базы превращалась в «подписка
+// закончилась», и серверы пропадали у всех, кто обновился в эту минуту.
+func (h *HTTPHandlers) writeFeedError(w http.ResponseWriter, err error) {
+	format := h.service.cfg.FeedFormat
+	var refusal *deviceRefusal
+	switch {
+	case errors.Is(err, ErrAccessNotFound):
+		writeNotice(w, format, unknownLinkNotice())
+	case errors.Is(err, ErrAccessDenied):
+		writeExpiredSubscription(w, format)
+	case errors.As(err, &refusal):
+		writeNotice(w, format, refusalNotice(refusal))
+	default:
+		slog.Error("render subscription feed failed", "err", err)
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+	}
 }
 
 // writeSubscriptionHeaders выставляет все заголовки успешного ответа подписки.
@@ -214,8 +234,12 @@ func writeSubscriptionHeaders(w http.ResponseWriter, res *SubscriptionFeedResult
 	if res.RoutingB64 != "" {
 		w.Header().Set("routing", res.RoutingB64)
 	}
+	w.Header().Set("X-Hwid-Active", "true")
 	switch res.ClientFamily {
 	case clientFamilyHapp:
+		// Номер устройства в Happ можно выключить, и тогда устройство не
+		// распознаётся. Заголовок держит его включённым.
+		w.Header().Set("subscription-always-hwid-enable", "1")
 		// По документации Happ заголовок no-limit-xhttp-enabled нельзя
 		// комбинировать с no-limit-enabled — отдаём строго профильный набор.
 		w.Header().Set("no-limit-xhttp-enabled", "1")
@@ -267,12 +291,9 @@ func (h *HTTPHandlers) allowSubscriptionRequest(ctx context.Context, token strin
 		return h.localLimiter.Allow(token, limit)
 	}
 	key := "ratelimit:subscription:" + token
-	count, err := h.redis.Incr(ctx, key)
+	count, err := h.redis.IncrWithin(ctx, key, time.Minute)
 	if err != nil {
 		return h.localLimiter.Allow(token, limit)
-	}
-	if count == 1 {
-		_ = h.redis.Expire(ctx, key, time.Minute)
 	}
 	return count <= int64(limit)
 }

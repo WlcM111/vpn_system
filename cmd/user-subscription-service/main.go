@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"vpn-platform/internal/common/background"
 	"vpn-platform/internal/common/httpserver"
 	commonkafka "vpn-platform/internal/common/kafka"
 	"vpn-platform/internal/common/logger"
@@ -93,21 +94,24 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
+	// Чего дожидаться при остановке: чтение Kafka и публикация событий.
+	var work background.Group
+
 	// S1: пул воркеров на партиции.
 	if len(brokers) > 0 {
 		for i := 0; i < consumerWorkers; i++ {
-			go func() {
+			work.Go(func() {
 				r := commonkafka.NewReader(brokers, commonkafka.TopicSubscriptionCommands, "user-subscription-service")
 				if err := user_subscription.RunSubscriptionCommandsConsumer(ctx, r, svc); err != nil {
 					slog.Error("user-subscription commands consumer stopped", "err", err)
 				}
-			}()
-			go func() {
+			})
+			work.Go(func() {
 				r := commonkafka.NewReader(brokers, commonkafka.TopicBillingEvents, "user-subscription-service")
 				if err := user_subscription.RunBillingEventsConsumer(ctx, r, svc); err != nil {
 					slog.Error("user-subscription billing consumer stopped", "err", err)
 				}
-			}()
+			})
 		}
 	}
 
@@ -118,7 +122,7 @@ func main() {
 		}
 	}()
 
-	go outbox.RunPublisher(ctx, pool, producer, "user-subscription-service")
+	work.Go(func() { outbox.RunPublisher(ctx, pool, producer, "user-subscription-service") })
 
 	// Воркер напоминаний об истечении подписки (7/3/1 день + окончание для
 	// платных; 1 день + окончание для триала). Шлёт через outbox, поэтому нужен
@@ -142,6 +146,7 @@ func main() {
 		// Помощь с подключением через час после первой выдачи доступа и
 		// подсказки 3-го и 5-го дня пробного периода.
 		go user_subscription.RunNudgeWorker(ctx, svc)
+		go user_subscription.RunDeviceWorker(ctx, svc)
 	}
 
 	<-stop
@@ -149,13 +154,15 @@ func main() {
 
 	appCancel()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Через 10 секунд Docker завершит контейнер сам, поэтому запас — две.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
+	_ = httpServer.Shutdown(shutdownCtx)
+	work.Wait(shutdownCtx)
 	if producer != nil {
 		_ = producer.Close()
 	}
-	_ = httpServer.Shutdown(shutdownCtx)
 }
 
 func parseIntEnv(key string, fallback int) int {

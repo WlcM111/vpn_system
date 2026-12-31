@@ -55,10 +55,10 @@ func normalizeChannel(c kafkacontracts.CheckoutChannel) (string, bool) {
 
 // rejectWebProvider — команда с сайта на оплату не через Platega. Штатный код
 // такую не создаёт, поэтому она уходит в DLT на разбор, а сайт получает отказ.
-func (s *Service) rejectWebProvider(ctx context.Context, cmd *kafkacontracts.CreateSubscriptionCheckoutCommand, commandID string) error {
+func (s *Service) rejectWebProvider(ctx context.Context, req checkoutRequest) error {
 	slog.Error("billing: web checkout with a forbidden payment provider rejected",
-		"telegram_id", cmd.TelegramID, "provider", truncateText(string(cmd.PaymentProvider), 32))
-	if err := s.repo.RecordCheckoutOutcome(ctx, commandID, cmd.TelegramID, "", checkoutRejected); err != nil {
+		"telegram_id", req.accountID, "provider", truncateText(string(req.provider), 32))
+	if err := s.repo.RecordCheckoutOutcome(ctx, req.commandID, req.accountID, "", checkoutRejected); err != nil {
 		return err
 	}
 	return fmt.Errorf("%w: web checkout accepts platega only", commonkafka.ErrSkip)

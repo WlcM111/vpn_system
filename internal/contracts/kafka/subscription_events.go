@@ -11,6 +11,11 @@ const (
 	SubscriptionEventLinksIssued  SubscriptionEventType = "subscription.links_issued"
 	SubscriptionEventGraceStarted SubscriptionEventType = "subscription.grace_started"
 	SubscriptionEventSuspended    SubscriptionEventType = "subscription.suspended"
+	// SubscriptionEventDevicesChanged — изменился состав устройств: отключено,
+	// лишилось места, перевыпущена ссылка.
+	SubscriptionEventDevicesChanged SubscriptionEventType = "subscription.devices_changed"
+	// SubscriptionEventMerged — два аккаунта одного человека объединены.
+	SubscriptionEventMerged SubscriptionEventType = "subscription.merged"
 )
 
 type SubscriptionAccessLink struct {
@@ -26,6 +31,10 @@ type SubscriptionTrialStartedEvent struct {
 	DaysLeft   int                   `json:"days_left"`
 	Country    string                `json:"country"`
 	AccessRev  int64                 `json:"access_rev,omitempty"`
+	// Status — состояние подписки после начисления. «active» — пробные дни
+	// прибавились к оплаченному сроку, и доступ остаётся полным. Пусто — событие
+	// прежней версии.
+	Status string `json:"status,omitempty"`
 }
 
 type SubscriptionActivatedEvent struct {
@@ -65,6 +74,25 @@ type SubscriptionSuspendedEvent struct {
 	SuspendedAt time.Time             `json:"suspended_at"`
 	Reason      string                `json:"reason,omitempty"`
 	AccessRev   int64                 `json:"access_rev,omitempty"`
+}
+
+// SubscriptionDevicesChangedEvent сообщает только о самом факте. Какие ключи
+// снять, оркестратор решает по таблице устройств: повтор и опоздание события
+// поэтому безопасны.
+type SubscriptionDevicesChangedEvent struct {
+	Type       SubscriptionEventType `json:"type"`
+	TelegramID int64                 `json:"telegram_id"`
+	Reason     string                `json:"reason,omitempty"`
+	ChangedAt  time.Time             `json:"changed_at"`
+}
+
+// SubscriptionMergedEvent — права аккаунта FromTelegramID перешли к TelegramID.
+type SubscriptionMergedEvent struct {
+	Type           SubscriptionEventType `json:"type"`
+	TelegramID     int64                 `json:"telegram_id"`
+	FromTelegramID int64                 `json:"from_telegram_id"`
+	AccessRev      int64                 `json:"access_rev,omitempty"`
+	MergedAt       time.Time             `json:"merged_at"`
 }
 
 type SubscriptionLinksIssuedEvent struct {

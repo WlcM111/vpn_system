@@ -200,6 +200,39 @@ func (r *Repository) ApplyObservationTx(
 	return &st, nil
 }
 
+// EnsureQuotaRowsTx заводит квоту людям, чей CDN-трафик на узле встретился
+// впервые. totals — накопленное, deltas — сколько из этого пришлось на текущий
+// отчёт: база — накопленное до него.
+func (r *Repository) EnsureQuotaRowsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	nodeID string,
+	totals, deltas map[int64][2]int64,
+	limitBytes int64,
+	periodKey string,
+	at time.Time,
+) error {
+	var ids, base, baseUp []int64
+	for id, total := range totals {
+		up := total[0] - deltas[id][0]
+		ids = append(ids, id)
+		base, baseUp = append(base, up+total[1]-deltas[id][1]), append(baseUp, up)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO vpn_user_cdn_quota (
+			telegram_id, node_id, period_key, period_started_at,
+			baseline_bytes, observed_bytes, baseline_uplink_bytes, observed_uplink_bytes,
+			limit_bytes, state, revision, last_report_at
+		)
+		SELECT i.telegram_id, $1, $5, $6, i.base, i.base, i.base_up, i.base_up, $7, 'active', 0, $6
+		FROM unnest($2::bigint[], $3::bigint[], $4::bigint[]) AS i (telegram_id, base, base_up)
+		ON CONFLICT (telegram_id, node_id) DO NOTHING
+	`, nodeID, ids, base, baseUp, periodKey, at.UTC(), limitBytes); err != nil {
+		return fmt.Errorf("ensure cdn quota rows node=%s: %w", nodeID, err)
+	}
+	return nil
+}
+
 // ResetQuotaTx открывает новый период для пары (пользователь, нода).
 //
 // Идемпотентность обеспечена сравнением period_key: если ключ совпадает с
@@ -207,8 +240,9 @@ func (r *Repository) ApplyObservationTx(
 // события об оплате, replay старого подтверждения и повторный прогон месячного
 // job'а дают ровно один период.
 //
-// baseline переносится на текущий observed: потребление нового периода
-// начинается с нуля, а история кумулятива не теряется.
+// baseline переносится на текущий observed — и для суммы, и для восходящей
+// части: потребление нового периода начинается с нуля, а история кумулятива не
+// теряется.
 func (r *Repository) ResetQuotaTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -226,6 +260,7 @@ func (r *Repository) ResetQuotaTx(
 		SET period_key = $3,
 		    period_started_at = $5,
 		    baseline_bytes = observed_bytes,
+		    baseline_uplink_bytes = observed_uplink_bytes,
 		    limit_bytes = $4,
 		    state = 'active',
 		    exhausted_at = NULL,
@@ -262,6 +297,7 @@ func (r *Repository) ResetQuotaForUserTx(
 		SET period_key = $2,
 		    period_started_at = $4,
 		    baseline_bytes = observed_bytes,
+		    baseline_uplink_bytes = observed_uplink_bytes,
 		    limit_bytes = $3,
 		    state = 'active',
 		    exhausted_at = NULL,
@@ -298,7 +334,7 @@ func (r *Repository) ExhaustedNodesForUser(ctx context.Context, telegramID int64
 	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	rows, err := r.pool.Query(queryCtx, `
+	rows, err := r.q.Query(queryCtx, `
 		SELECT node_id
 		FROM vpn_user_cdn_quota
 		WHERE telegram_id = $1 AND state = 'exhausted'
@@ -375,17 +411,20 @@ func (r *Repository) SummarizeQuotas(ctx context.Context, staleAfter time.Durati
 	if staleAfter < 0 {
 		staleAfter = 0
 	}
+	// Свежесть — это когда узел отчитался последний раз: у того, кто CDN не
+	// пользуется, строка квоты не меняется, и сбоем это не является.
 	rows, err := r.pool.Query(queryCtx, `
-		SELECT node_id,
+		SELECT q.node_id,
 		       count(*),
-		       count(*) FILTER (WHERE state = 'exhausted'),
-		       COALESCE(SUM(GREATEST(observed_bytes - baseline_bytes, 0)), 0),
+		       count(*) FILTER (WHERE q.state = 'exhausted'),
+		       COALESCE(SUM(GREATEST(q.observed_bytes - q.baseline_bytes, 0)), 0),
 		       count(*) FILTER (
 		           WHERE $1::interval > interval '0'
-		             AND (last_report_at IS NULL OR last_report_at < now() - $1::interval)
+		             AND COALESCE(GREATEST(q.last_report_at, nt.reported_at) < now() - $1::interval, true)
 		       )
-		FROM vpn_user_cdn_quota
-		GROUP BY node_id
+		FROM vpn_user_cdn_quota q
+		LEFT JOIN vpn_node_telemetry nt ON nt.node_id = q.node_id
+		GROUP BY q.node_id
 	`, staleAfter.String())
 	if err != nil {
 		return nil, fmt.Errorf("summarize cdn quotas: %w", err)

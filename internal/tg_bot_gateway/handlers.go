@@ -34,8 +34,14 @@ func (a *App) handleUpdate(ctx context.Context, update tgbotapi.Update) {
 	chatID := msg.Chat.ID
 	text := strings.TrimSpace(msg.Text)
 
-	unlock := a.lockChat(chatID)
-	defer unlock()
+	leave, verdict := a.gates.enter(chatID)
+	if verdict != gatePass {
+		if verdict == gateWarn {
+			a.sendText(chatID, tooFastText, tgbotapi.ReplyKeyboardMarkup{})
+		}
+		return
+	}
+	defer leave()
 
 	// Переход с сайта: до ввода кода на сайте бот не создаёт ни профиль, ни
 	// аккаунт (см. handleSiteRequest).
@@ -56,7 +62,8 @@ func (a *App) handleUpdate(ctx context.Context, update tgbotapi.Update) {
 		username = msg.From.UserName
 		// Сохраняем ник и имя: без этого связаться с человеком можно только
 		// через запрос к API Telegram по каждому пользователю отдельно.
-		a.rememberUserProfile(ctx, msg.From)
+		created := a.rememberUserProfile(ctx, msg.From)
+		a.recordSource(ctx, chatID, text, created)
 	}
 
 	log.Printf("[tg-bot] update chat=%d user=%s step=%s text=%q msg_id=%d",
@@ -155,7 +162,7 @@ func (a *App) sendMainMenu(chatID int64, withText bool) {
 func isMenuAction(text string) bool {
 	switch text {
 	case btnBuySubscription, btnMySubscription, btnTrial, btnConnect, btnDownloadVPN, btnSupport,
-		btnGetConfig, btnRotateToken, btnServicesInfo, btnReferral, btnClientHapp, btnClientXray:
+		btnDevices, btnGetConfig, btnRotateToken, btnServicesInfo, btnReferral, btnClientHapp, btnClientXray:
 		return true
 	}
 	return false
@@ -178,6 +185,9 @@ func (a *App) handleMainMenuChoice(ctx context.Context, chatID int64, state *Cha
 	// старых клавиатурах.
 	case btnConnect, btnDownloadVPN:
 		a.handleConnect(ctx, chatID, state)
+
+	case btnDevices:
+		a.handleDevices(ctx, chatID, state)
 
 	case btnSupport:
 		a.handleSupport(ctx, chatID, state)

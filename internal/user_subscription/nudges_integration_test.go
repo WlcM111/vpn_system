@@ -15,6 +15,7 @@ import (
 	"vpn-platform/internal/accounts"
 	"vpn-platform/internal/common/testdb"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/merge"
 	"vpn-platform/internal/nudges"
 )
 
@@ -63,8 +64,11 @@ func (e *nudgeEnv) trial() {
 
 func (e *nudgeEnv) key(node, server string) {
 	e.exec(`INSERT INTO vpn_servers (server_key, country_code, title) VALUES ($1, 'XX', $1) ON CONFLICT DO NOTHING`, server)
-	e.exec(`INSERT INTO vpn_user_node_credentials (telegram_id, item_key, server_key, node_id, inbound_tag, email, vless_uuid, enabled)
-	        VALUES ($1, $2, $2, $3, 'in', $4, gen_random_uuid()::text, true)`, e.acc, server, node, "u@"+node)
+	e.exec(`INSERT INTO subscription_devices (account_id, hwid_hash, status, added_at)
+	        VALUES ($1, repeat('a', 64), 'active', now()) ON CONFLICT DO NOTHING`, e.acc)
+	e.exec(`INSERT INTO vpn_device_credentials (device_id, telegram_id, item_key, server_key, node_id, inbound_tag, email, vless_uuid, enabled)
+	        SELECT id, account_id, $2, $2, $3, 'in', $4, gen_random_uuid()::text, true
+	        FROM subscription_devices WHERE account_id = $1`, e.acc, server, node, "u@"+node)
 }
 
 // report — отчёт узла: показания сняты в at, Xray запущен в started.
@@ -73,8 +77,8 @@ func (e *nudgeEnv) report(node string, bytes int64, at, started time.Time) {
 	        VALUES ($1, $2, 0, $3, $4)
 	        ON CONFLICT (telegram_id, node_id) DO UPDATE SET downlink = EXCLUDED.downlink, reported_at = EXCLUDED.reported_at`,
 		e.acc, node, bytes, at)
-	e.exec(`INSERT INTO vpn_node_telemetry (node_id, reported_at, xray_started_at, hysteria_accounting)
-	        VALUES ($1, $2, $3, true)
+	e.exec(`INSERT INTO vpn_node_telemetry (node_id, reported_at, xray_started_at, hysteria_accounting, listed_keys)
+	        VALUES ($1, $2, $3, true, ARRAY['u@' || $1::text])
 	        ON CONFLICT (node_id) DO UPDATE SET reported_at = EXCLUDED.reported_at, xray_started_at = EXCLUDED.xray_started_at`,
 		node, at, started)
 }
@@ -332,7 +336,7 @@ func TestNudgesNeverInventARecipient(t *testing.T) {
 	e.process(e.t0.Add(61 * time.Minute))
 	e.want(nudges.NoTraffic, "skipped", "no_telegram")
 	// Telegram привязан позже — следующая подсказка приходит владельцу.
-	if _, err := accounts.LinkTelegram(context.Background(), e.pool, e.acc, accounts.Profile{TelegramID: 777}); err != nil {
+	if _, err := accounts.LinkTelegram(context.Background(), e.pool, e.acc, accounts.Profile{TelegramID: 777}, merge.Accounts); err != nil {
 		t.Fatal(err)
 	}
 	if n := e.process(e.t0.Add(49 * time.Hour)); n != 1 {
@@ -464,7 +468,7 @@ func TestTrialIsGrantedOncePerPerson(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res, err := accounts.LinkEmail(ctx, pool, 808, email); err != nil || res.Outcome != accounts.OutcomeLinked {
+	if res, err := accounts.LinkEmail(ctx, pool, 808, email, merge.Accounts); err != nil || res.Outcome != accounts.OutcomeLinked {
 		t.Fatalf("link: %+v %v", res, err)
 	}
 	if st := start(web("masha+new@ya.ru")); st != "none" {
@@ -497,7 +501,7 @@ func TestPaymentOfMergedAccountGoesToOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Пустой веб-аккаунт поглощается аккаунтом бота.
-	res, err := accounts.LinkTelegram(ctx, pool, web, accounts.Profile{TelegramID: 909, Username: "u"})
+	res, err := accounts.LinkTelegram(ctx, pool, web, accounts.Profile{TelegramID: 909, Username: "u"}, merge.Accounts)
 	if err != nil || res.Outcome != accounts.OutcomeMerged || res.AccountID != 909 {
 		t.Fatalf("link: %+v %v", res, err)
 	}
@@ -518,5 +522,23 @@ func TestPaymentOfMergedAccountGoesToOwner(t *testing.T) {
 	var strays int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_subscriptions WHERE telegram_id=$1`, web).Scan(&strays); err != nil || strays != 0 {
 		t.Fatalf("merged account got its own subscription: %d %v", strays, err)
+	}
+}
+
+// Подписку не добавили ни в одно приложение: помощь нужна наверняка, и отчёты
+// узлов ждать незачем. Попытка, которой не хватило номера или места, тоже не
+// считается подключением.
+func TestNoTrafficHelpWhenNeverAddedToAnApp(t *testing.T) {
+	e := newNudgeEnv(t, 505)
+	if err := e.svc.HandleStartTrial(context.Background(), &kafkacontracts.StartTrialCommand{TelegramID: e.acc}); err != nil {
+		t.Fatal(err)
+	}
+	e.scan(&e.t0, `SELECT issued_at FROM access_first_issues WHERE account_id=$1`, e.acc)
+	e.exec(`INSERT INTO subscription_devices (account_id, hwid_hash, status, status_reason) VALUES ($1, repeat('b', 64), 'waiting', 'trial_used')`, e.acc)
+	if n := e.process(e.t0.Add(time.Hour - time.Second)); n != 0 {
+		t.Fatalf("sent before the hour: %d", n)
+	}
+	if n := e.process(e.t0.Add(time.Hour + time.Second)); n != 1 {
+		t.Fatalf("queued %d, want 1", n)
 	}
 }

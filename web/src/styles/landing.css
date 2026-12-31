@@ -355,6 +355,9 @@
 .plan-month {
   color: var(--ink-soft);
 }
+.plan-extra {
+  display: block;
+}
 .plan-bonus,
 .pay-bonus {
   color: var(--violet);

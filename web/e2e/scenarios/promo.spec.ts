@@ -15,6 +15,7 @@ import {
   loginByEmail,
   me,
   newEmail,
+  payFromBot,
   sql,
   TelegramUser,
   test,
@@ -101,7 +102,7 @@ test("сайт: бонус обещан до оплаты, начислен од
   expect(await bonus()).toHaveLength(1);
 });
 
-test("бот: акция видна при выборе тарифа, дни начисляются после оплаты", async ({ page }) => {
+test("бот: акция видна при выборе тарифа, дни начисляются после оплаты", async () => {
   const user = new TelegramUser();
   await user.ask("/start", (m) => m.buttons.length > 0);
   const buy = () => user.ask("💳 Купить подписку", (m) => m.buttons.some((b) => /30/.test(b.text)));
@@ -114,10 +115,7 @@ test("бот: акция видна при выборе тарифа, дни н�
   const invoice = await user.ask("Способ 2", (m) => Boolean(link(m)));
 
   const before = (await user.messages()).length;
-  await page.route("https://t.me/**", (r) => r.fulfill({ body: "ok" }));
-  await page.route("https://example.invalid/**", (r) => r.fulfill({ body: "ok" }));
-  await page.goto(link(invoice) ?? "");
-  await page.getByRole("button", { name: "Оплатить" }).click();
+  await payFromBot(link(invoice) ?? "");
   await user.waitFor("бонус в сообщении об оплате", (m) => plain(m.text).includes(`${title}: +30 дней`), before);
   const [row] = await sql<{ days: number }>(
     "SELECT round(extract(epoch FROM expires_at - now()) / 86400)::int AS days FROM user_subscriptions WHERE telegram_id = $1",

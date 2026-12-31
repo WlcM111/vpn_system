@@ -381,8 +381,8 @@ func (c *MetricsCollector) collectNodes(ctx context.Context) error {
 			s.public_host, s.port
 		FROM vpn_servers s
 		LEFT JOIN (
-			SELECT server_key, COUNT(*) AS active_users
-			FROM vpn_user_node_credentials
+			SELECT server_key, COUNT(DISTINCT telegram_id) AS active_users
+			FROM vpn_device_credentials
 			WHERE enabled = true
 			GROUP BY server_key
 		) a ON a.server_key = s.server_key
@@ -627,14 +627,17 @@ const outboxDepthQuery = `
 		(SELECT count(*) FROM event_outbox WHERE status = 'pending'),
 		(SELECT count(*) FROM event_outbox WHERE status = 'retry'),
 		(SELECT count(*) FROM event_outbox WHERE status = 'processing'),
-		(SELECT count(*) FROM event_outbox WHERE status = 'failed')
+		(SELECT count(*) FROM event_outbox WHERE status = 'failed'),
+		COALESCE(EXTRACT(EPOCH FROM now() - (
+			SELECT min(created_at) FROM event_outbox WHERE status IN ('pending', 'retry', 'processing'))), 0)::float8
 `
 
 func (c *MetricsCollector) collectOutboxDepth(ctx context.Context) error {
-	var pending, retry, processing, failed float64
-	if err := c.pool.QueryRow(ctx, outboxDepthQuery).Scan(&pending, &retry, &processing, &failed); err != nil {
+	var pending, retry, processing, failed, oldest float64
+	if err := c.pool.QueryRow(ctx, outboxDepthQuery).Scan(&pending, &retry, &processing, &failed, &oldest); err != nil {
 		return err
 	}
+	commonmetrics.OutboxOldestAge.Set(oldest)
 	commonmetrics.OutboxDepth.WithLabelValues("pending").Set(pending)
 	commonmetrics.OutboxDepth.WithLabelValues("retry").Set(retry)
 	commonmetrics.OutboxDepth.WithLabelValues("processing").Set(processing)

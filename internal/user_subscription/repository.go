@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"vpn-platform/internal/accounts"
+	"vpn-platform/internal/devices"
 	"vpn-platform/internal/nudges"
 
 	"github.com/google/uuid"
@@ -386,6 +387,11 @@ func (r *Repository) StartTrialTx(ctx context.Context, tx pgx.Tx, telegramID int
 		return TrialGrantResult{}, err
 	}
 
+	if paidActive {
+		if err := devices.FollowTx(ctx, tx, telegramID, *s.ExpiresAt, newExpiresAt); err != nil {
+			return TrialGrantResult{}, err
+		}
+	}
 	if _, err := r.ensureTokenTx(ctx, tx, telegramID, &newExpiresAt); err != nil {
 		return TrialGrantResult{}, err
 	}
@@ -615,26 +621,55 @@ func (r *Repository) MarkAutoRenewDisabledTx(ctx context.Context, tx pgx.Tx, tel
 	return r.getStateForUpdateTx(ctx, tx, telegramID)
 }
 
-func (r *Repository) MarkGraceStartedTx(ctx context.Context, tx pgx.Tx, telegramID int64, country string, graceUntil time.Time, reason string) (*SubscriptionState, error) {
+// MarkGraceStartedTx открывает льготный период. false — открывать нечего.
+//
+// Событие о неудачном списании может прийти позже оплаты: пока биллинг повторял
+// попытки, человек заплатил сам. Поэтому льготный период возможен, только если
+// оплаченный срок действительно вышел: раньше он начинался поверх оплаченного
+// месяца, а его окончание этот месяц обрезало.
+//
+// Истёкшую (expired) подписку тоже не оживляем — иначе неуспешное списание
+// выдало бы бесплатный доступ тому, у кого подписка уже закончилась.
+func (r *Repository) MarkGraceStartedTx(ctx context.Context, tx pgx.Tx, telegramID int64, country string, graceUntil time.Time, reason string) (*SubscriptionState, bool, error) {
 	telegramID, err := r.ensureUserAndStateTx(ctx, tx, telegramID, country)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	// ВАЖНО: в grace можно перейти только из active или grace. Истёкшую (expired) подписку
-	// оживлять нельзя — иначе неуспешный recurring-charge выдаст бесплатный доступ тому,
-	// у кого подписка уже закончилась.
-	if _, err := tx.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		UPDATE user_subscriptions
 		SET status = $2,
 			grace_until = $3,
+			access_rev = access_rev + 1,
 			updated_at = now()
 		WHERE telegram_id = $1
 		  AND status IN ('active', 'grace')
-	`, telegramID, string(StatusGrace), graceUntil.UTC()); err != nil {
-		return nil, fmt.Errorf("mark grace started tx: %w", err)
+		  AND (expires_at IS NULL OR expires_at <= now())
+	`, telegramID, string(StatusGrace), graceUntil.UTC())
+	if err != nil {
+		return nil, false, fmt.Errorf("mark grace started tx: %w", err)
 	}
 	_ = reason
-	return r.getStateForUpdateTx(ctx, tx, telegramID)
+	s, err := r.getStateForUpdateTx(ctx, tx, telegramID)
+	return s, tag.RowsAffected() == 1, err
+}
+
+// AccessPaidBeyondTx сообщает, что доступ оплачен или продлён дальше момента at,
+// и удерживает строку подписки. Событие биллинга «доступ закончился» тогда
+// устарело: пока оно шло, человек заплатил.
+func (r *Repository) AccessPaidBeyondTx(ctx context.Context, tx pgx.Tx, telegramID int64, at time.Time) (bool, error) {
+	var beyond bool
+	err := tx.QueryRow(ctx, `
+		SELECT status IN ('trial', 'active') AND expires_at IS NOT NULL AND expires_at > GREATEST($2, now())
+		FROM user_subscriptions WHERE telegram_id = $1
+		FOR UPDATE
+	`, telegramID, at.UTC()).Scan(&beyond)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check paid term: %w", err)
+	}
+	return beyond, nil
 }
 
 // ExpiredCandidate — кандидат на принудительное истечение (sweep-воркер).

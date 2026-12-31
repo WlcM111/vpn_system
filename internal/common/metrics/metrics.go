@@ -49,6 +49,11 @@ var (
 		Help: "Billing payment outcomes as reported by the provider, before activation.",
 	}, []string{"outcome"})
 
+	BillingPaymentsNotGranted = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "vpn_platform_billing_payments_not_granted",
+		Help: "Orders paid more than 10 minutes ago that have not turned into days or device places.",
+	})
+
 	BillingPlategaRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "vpn_platform_billing_platega_requests_total",
 		Help: "Platega API calls by operation and result.",
@@ -223,6 +228,14 @@ var (
 		Help: "Configured node uplink capacity in Mbps; 0 means not configured.",
 	}, []string{"server_key", "country", "title"})
 
+	// DeviceVerdictsTotal — ответы на обновление подписки: сколько устройств
+	// получили доступ, скольким не хватило места, сколько приложений не
+	// передали номер (vpn_orchestrator/device_feed.go).
+	DeviceVerdictsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "vpn_platform_device_verdicts_total",
+		Help: "Subscription refreshes by device verdict: active, shared, limit, blocked, no_id, trial_used.",
+	}, []string{"verdict"})
+
 	// Сверка узлов с выданным доступом (vpn_orchestrator/reconcile_worker.go).
 	ReconcileCommandsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "vpn_platform_reconcile_commands_total",
@@ -311,6 +324,11 @@ var (
 		Help: "Number of outbox events awaiting publication by status.",
 	}, []string{"status"})
 
+	OutboxOldestAge = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "vpn_platform_outbox_oldest_age_seconds",
+		Help: "Age of the oldest outbox event that is not published yet; 0 = the queue is empty.",
+	})
+
 	OutboxFailedTotal = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "vpn_platform_outbox_failed_total",
 		Help: "Number of outbox events in failed state.",
@@ -341,7 +359,7 @@ var (
 func init() {
 	prometheus.MustRegister(
 		// технические
-		KafkaConsumedTotal, KafkaPublishedTotal, HTTPRequestsTotal, BillingPaymentsTotal, KafkaHandlerDuration,
+		KafkaConsumedTotal, KafkaPublishedTotal, HTTPRequestsTotal, BillingPaymentsTotal, BillingPaymentsNotGranted, KafkaHandlerDuration,
 		SubscriptionActivationsTotal,
 		SubscriptionBonusGrantsTotal,
 		BillingPlategaRequestsTotal, BillingPlategaCallbacksTotal, BillingPlategaPaymentsByStatus,
@@ -362,12 +380,13 @@ func init() {
 		NodeOnlineUsers,
 		NodeBandwidthPercent, MetricsCollectorLastRun,
 		ReconcileCommandsTotal, ReconcileLastRun, NodeKeysMissing, NodeKeysStray,
+		DeviceVerdictsTotal,
 		// Квота CDN-трафика
 		CDNQuotaUsedBytes, CDNQuotaRowsTotal, CDNQuotaExhaustedRows, CDNQuotaStaleRows,
 		CDNQuotaExhaustedTotal, CDNQuotaResetTotal, CDNQuotaResetErrorsTotal,
 		CDNQuotaOvershootBytes, CDNQuotaCounterResetsTotal, CDNQuotaUnclassifiedTotal,
 		// S12: метрики масштабируемости
-		KafkaConsumerLag, OutboxDepth, OutboxFailedTotal, PostgresLockWaits, PostgresConnectionsInUse,
+		KafkaConsumerLag, OutboxDepth, OutboxOldestAge, OutboxFailedTotal, PostgresLockWaits, PostgresConnectionsInUse,
 		BackupLastSuccess,
 	)
 }

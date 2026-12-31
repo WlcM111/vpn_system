@@ -79,7 +79,9 @@ type App struct {
 //	Streisand описания схемы у разработчика нет; streisand://import/<адрес>
 //	          используют страница подписки Remnawave (тот же app-config.json) и
 //	          документация панели Marzban. На Mac это то же приложение, что и на
-//	          iPhone
+//	          iPhone. В списках Offers его нет: номер устройства оно не
+//	          передаёт, и новому устройству подписка не выдаётся (docs/devices.md).
+//	          Запись нужна тем, кто добавил подписку в него раньше
 var apps = map[string]App{
 	"v2rage": {
 		Key: "v2rage", Name: "v2RAGE", scheme: "v2rage://import?url=", encode: true,
@@ -185,7 +187,6 @@ func Offers(p Platform) []Offer {
 	happ := siteLink("APP_LINK_HAPP", "https://www.happ.su/main")
 	incy := siteLink("APP_LINK_INCY", "https://incy.cc/")
 	v2raytun := siteLink("APP_LINK_V2RAYTUN", "https://v2raytun.com/")
-	streisand := siteLink("APP_LINK_STREISAND", "https://streisandapp.com/")
 
 	switch p {
 	case IOS:
@@ -197,8 +198,6 @@ func Offers(p Platform) []Offer {
 				InstallURL: "https://apps.apple.com/us/app/happ-proxy-utility/id6504287215"},
 			{App: "incy", Store: storeApple, ForeignStore: true, Note: noteForeign,
 				InstallURL: "https://apps.apple.com/us/app/incy/id6756943388"},
-			{App: "streisand", Store: storeApple, ForeignStore: true, Note: noteForeign,
-				InstallURL: "https://apps.apple.com/us/app/streisand/id6450534064"},
 			{App: "v2raytun", Store: storeNone, Note: noteGone},
 		}
 	case Android:
@@ -220,8 +219,6 @@ func Offers(p Platform) []Offer {
 		return []Offer{
 			{App: "happ", Store: storeSite, InstallURL: happ, Recommended: true},
 			{App: "incy", Store: storeSite, InstallURL: incy},
-			{App: "streisand", Store: storeSite, InstallURL: streisand,
-				Note: "Нужен Mac с процессором Apple (M1 или новее). Ставится из App Store, но в российском приложения нет."},
 			{App: "v2raytun", Store: storeNone, Note: noteGone},
 		}
 	case Linux:
@@ -255,9 +252,9 @@ func siteLink(envKey, fallback string) string {
 	return v
 }
 
-// RegionGuide — смена страны Аккаунта Apple, чтобы загрузить Happ, INCY или
-// Streisand. Названия пунктов сверены с https://support.apple.com/ru-ru/118283
-// (страница от 21.09.2026).
+// RegionGuide — смена страны Аккаунта Apple, чтобы загрузить Happ или INCY.
+// Названия пунктов сверены с https://support.apple.com/ru-ru/118283 (страница от
+// 21.09.2026).
 type RegionGuide struct {
 	Source string   `json:"source"`
 	Before []string `json:"before"`
@@ -271,7 +268,7 @@ func AppleRegionGuide() RegionGuide {
 	return RegionGuide{
 		Source: "https://support.apple.com/ru-ru/118283",
 		Avoid: "Менять страну необязательно: v2RAGE есть в российском App Store и подходит для House VPN. " +
-			"Смена страны нужна, только если вы хотите именно Happ, INCY или Streisand.",
+			"Смена страны нужна, только если вы хотите именно Happ или INCY.",
 		Before: []string{
 			"Потратьте остаток на счёте Аккаунта Apple. Если он меньше цены любого товара, обратитесь в поддержку Apple.",
 			"Отмените подписки, которые мешают смене страны, и дождитесь окончания оплаченного срока.",

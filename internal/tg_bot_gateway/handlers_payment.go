@@ -11,6 +11,7 @@ import (
 
 	commonkafka "vpn-platform/internal/common/kafka"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/devices"
 	"vpn-platform/internal/plans"
 	"vpn-platform/internal/promo"
 
@@ -58,8 +59,32 @@ func planByButton(text string) (plans.Plan, bool) {
 	return plans.Plan{}, false
 }
 
-func paymentMethodPrompt(p plans.Plan, bonus *promo.Promo) string {
-	return fmt.Sprintf("Тариф: %s — %s ₽.\n%s\nВыберите способ оплаты 👇", p.Title, p.PriceRUB, bonusLine(bonus, p.Code))
+// paymentMethodPrompt — что и за сколько оплачивается. Счёт считает billing по
+// тем же правилам (internal/devices); extra — места, которые войдут в оплату.
+func paymentMethodPrompt(p plans.Plan, extra devices.Quote, bonus *promo.Promo) string {
+	text := fmt.Sprintf("Тариф: %s — %s ₽.\n", p.Title, p.PriceRUB)
+	if !extra.Empty() {
+		text += fmt.Sprintf("Места для устройств сверх тарифа: %d — %s ₽.\nК оплате: %s ₽.\n",
+			len(extra.Charges), plans.RUB(extra.Minor), plans.RUB(p.Minor()+extra.Minor))
+	}
+	return text + bonusLine(bonus, p.Code) + "\nВыберите способ оплаты 👇"
+}
+
+func (a *App) planPrompt(ctx context.Context, chatID int64, p plans.Plan) string {
+	var extra devices.Quote
+	if a.pgPool != nil && a.accounts != nil {
+		id, err := a.accounts.ResolveTelegram(ctx, chatID)
+		if err == nil {
+			var v *devices.View
+			if v, err = a.loadDevices(ctx, id); err == nil {
+				extra = v.Plan(a.placePricing, p.Days)
+			}
+		}
+		if err != nil {
+			log.Printf("[tg-bot] load device places failed chat=%d: %v", chatID, err)
+		}
+	}
+	return paymentMethodPrompt(p, extra, a.bonusOffer(ctx, chatID))
 }
 
 // isPlategaConfigured проверяет, задан ли PLATEGA_MERCHANT_ID в формате
@@ -126,13 +151,21 @@ func (a *App) handlePlanSelected(ctx context.Context, chatID int64, state *ChatS
 	if err := a.stateStore.Set(ctx, chatID, state); err != nil {
 		log.Printf("[tg-bot] failed to save state: %v", err)
 	}
-	a.sendText(chatID, paymentMethodPrompt(p, a.bonusOffer(ctx, chatID)), paymentMethodKeyboard())
+	a.sendText(chatID, a.planPrompt(ctx, chatID, p), paymentMethodKeyboard())
 }
 
 // handlePaymentMethodMenu — сообщения на шаге выбора способа оплаты, кроме
 // самих способов (их обрабатывает handlePaymentMethodChoice).
 func (a *App) handlePaymentMethodMenu(ctx context.Context, chatID int64, state *ChatState, text string) {
+	what, fresh := freshPurchase(state)
 	if text == btnBack {
+		if what.places() {
+			// Вернуть клавиатуру меню и раздел, из которого пришли.
+			state.PendingPlan, state.PendingPlanAt = "", nil
+			a.sendMainMenu(chatID, true)
+			a.handleDevices(ctx, chatID, state)
+			return
+		}
 		state.Step = StepBuyMenu
 		_ = a.stateStore.Set(ctx, chatID, state)
 		a.sendText(chatID, "Выбери тариф 👇", buyMenuKeyboard())
@@ -142,22 +175,65 @@ func (a *App) handlePaymentMethodMenu(ctx context.Context, chatID int64, state *
 		a.handlePlanSelected(ctx, chatID, state, p)
 		return
 	}
-	if p, ok := a.freshPendingPlan(state); ok {
-		a.sendText(chatID, paymentMethodPrompt(p, a.bonusOffer(ctx, chatID)), paymentMethodKeyboard())
-		return
+	switch {
+	case fresh && what.places():
+		a.sendText(chatID, "Выберите способ оплаты 👇", paymentMethodKeyboard())
+	case fresh:
+		a.sendText(chatID, a.planPrompt(ctx, chatID, what.plan), paymentMethodKeyboard())
+	default:
+		a.resetToTariffs(ctx, chatID, state, "Выбери тариф 👇")
 	}
-	a.resetToTariffs(ctx, chatID, state, "Выбери тариф 👇")
 }
 
-// freshPendingPlan — выбранный тариф, если выбор ещё не устарел.
-func (a *App) freshPendingPlan(state *ChatState) (plans.Plan, bool) {
-	if state.PendingPlan == "" || state.PendingPlanAt == nil {
-		return plans.Plan{}, false
+// purchase — что оплачивается: тариф или места под устройства.
+type purchase struct {
+	// code — значение ChatState.PendingPlan.
+	code string
+	// plan — тариф; у мест пустой.
+	plan plans.Plan
+}
+
+func (p purchase) places() bool { return p.code == pendingPlace || p.code == pendingExtend }
+
+// freshPurchase — выбранное для оплаты, если выбор ещё не устарел.
+func freshPurchase(state *ChatState) (purchase, bool) {
+	if state.PendingPlan == "" || state.PendingPlanAt == nil || time.Since(*state.PendingPlanAt) > pendingPlanTTL {
+		return purchase{}, false
 	}
-	if time.Since(*state.PendingPlanAt) > pendingPlanTTL {
-		return plans.Plan{}, false
+	p := purchase{code: state.PendingPlan}
+	if p.places() {
+		return p, true
 	}
-	return findPlan(state.PendingPlan)
+	plan, ok := findPlan(p.code)
+	p.plan = plan
+	return p, ok
+}
+
+// command — просьба выставить счёт. Ни цены, ни числа дней в ней нет: их
+// определяет billing.
+func (p purchase) command(accountID int64, provider kafkacontracts.BillingPaymentProvider) any {
+	if p.places() {
+		return &kafkacontracts.CreateDeviceCheckoutCommand{
+			Type:            kafkacontracts.BillingCommandCreateDeviceCheckout,
+			CommandID:       uuid.NewString(),
+			TelegramID:      accountID,
+			Extend:          p.code == pendingExtend,
+			ReturnURL:       paymentReturnURL,
+			PaymentProvider: provider,
+			Channel:         kafkacontracts.CheckoutChannelBot,
+		}
+	}
+	return &kafkacontracts.CreateSubscriptionCheckoutCommand{
+		Type:       kafkacontracts.BillingCommandCreateSubscriptionCheckout,
+		CommandID:  uuid.NewString(),
+		TelegramID: accountID,
+		PlanCode:   p.plan.Code,
+		Channel:    kafkacontracts.CheckoutChannelBot,
+		// Автосписаний нет: способ оплаты не сохраняется.
+		SavePaymentMethod: false,
+		ReturnURL:         paymentReturnURL,
+		PaymentProvider:   provider,
+	}
 }
 
 func (a *App) resetToTariffs(ctx context.Context, chatID int64, state *ChatState, text string) {
@@ -172,18 +248,18 @@ func (a *App) resetToTariffs(ctx context.Context, chatID int64, state *ChatState
 // Кнопка могла прийти и со старой клавиатуры: тогда без выбранного (или со
 // слишком старым) тарифом счёт не создаётся — бот просит выбрать тариф.
 func (a *App) handlePaymentMethodChoice(ctx context.Context, chatID int64, state *ChatState, provider kafkacontracts.BillingPaymentProvider) {
-	p, ok := a.freshPendingPlan(state)
+	p, ok := freshPurchase(state)
 	if !ok {
 		a.resetToTariffs(ctx, chatID, state, "Выбор тарифа устарел — выберите тариф заново 👇")
 		return
 	}
 	if provider == kafkacontracts.BillingPaymentProviderPlatega && !isPlategaConfigured() {
-		slog.Info("tg-bot platega method unavailable: env vars not configured", "chat_id", chatID, "plan", p.Code)
+		slog.Info("tg-bot platega method unavailable: env vars not configured", "chat_id", chatID, "plan", p.code)
 		a.sendText(chatID, methodUnavailableText(provider), paymentMethodKeyboard())
 		return
 	}
 	if provider == kafkacontracts.BillingPaymentProviderYooKassa && !isYooKassaCheckoutEnabled() {
-		slog.Info("tg-bot yookassa method unavailable: disabled by YOOKASSA_CHECKOUT_ENABLED", "chat_id", chatID, "plan", p.Code)
+		slog.Info("tg-bot yookassa method unavailable: disabled by YOOKASSA_CHECKOUT_ENABLED", "chat_id", chatID, "plan", p.code)
 		a.sendText(chatID, methodUnavailableText(provider), paymentMethodKeyboard())
 		return
 	}
@@ -194,17 +270,21 @@ func (a *App) handlePaymentMethodChoice(ctx context.Context, chatID int64, state
 	}
 
 	now := time.Now().UTC()
-	key := string(p.Code) + ":" + string(provider)
+	key := p.code + ":" + string(provider)
 	if state.LastCheckoutKey == key && state.LastCheckoutAt != nil && now.Sub(*state.LastCheckoutAt) < checkoutDebounce {
 		a.sendText(chatID, "Запрос уже отправлен — ссылка на оплату придёт отдельным сообщением 👌", paymentMethodKeyboard())
 		return
 	}
 
-	slog.Info("tg-bot action", "action", "create_checkout", "chat_id", chatID, "plan", p.Code, "provider", provider)
+	slog.Info("tg-bot action", "action", "create_checkout", "chat_id", chatID, "plan", p.code, "provider", provider)
 
 	if !a.kafkaEnabled() {
 		// Локальный mock-режим (в production запрещён в NewApp).
-		if _, err := a.backend.ApplyPaidSubscription(ctx, chatID, p.Days); err != nil {
+		if p.places() {
+			a.sendText(chatID, "Места для устройств в mock-режиме не поддерживаются.", mainMenuKeyboard())
+			return
+		}
+		if _, err := a.backend.ApplyPaidSubscription(ctx, chatID, p.plan.Days); err != nil {
 			log.Printf("[tg-bot] mock ApplyPaidSubscription error: %v", err)
 			a.sendText(chatID, "Не удалось симулировать оплату в mock-режиме.", buyMenuKeyboard())
 			return
@@ -222,20 +302,9 @@ func (a *App) handlePaymentMethodChoice(ctx context.Context, chatID int64, state
 	if !ok {
 		return
 	}
-	cmd := &kafkacontracts.CreateSubscriptionCheckoutCommand{
-		Type:       kafkacontracts.BillingCommandCreateSubscriptionCheckout,
-		CommandID:  uuid.NewString(),
-		TelegramID: accountID,
-		PlanCode:   p.Code,
-		Channel:    kafkacontracts.CheckoutChannelBot,
-		// Автосписаний нет: способ оплаты не сохраняется.
-		SavePaymentMethod: false,
-		ReturnURL:         paymentReturnURL,
-		PaymentProvider:   provider,
-	}
 	opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if err := a.publishBilling(opCtx, accountID, cmd); err != nil {
+	if err := a.publishBilling(opCtx, accountID, p.command(accountID, provider)); err != nil {
 		log.Printf("[tg-bot] publish create checkout command error: %v", err)
 		a.sendText(chatID, "Не удалось начать оплату. Попробуйте ещё раз или выберите другой способ 👇", paymentMethodKeyboard())
 		return

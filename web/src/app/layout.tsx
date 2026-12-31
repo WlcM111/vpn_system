@@ -106,7 +106,7 @@ function SiteFooter() {
       <div>
         <Brand to="/" />
         <p>
-          Есть и бот: <a href={`https://t.me/${bot}`}>@{bot}</a>. Аккаунт общий с сайтом.
+          Есть и бот: <a href="/go/bot">@{bot}</a>. Аккаунт общий с сайтом.
         </p>
       </div>
       <nav aria-label="Документы">

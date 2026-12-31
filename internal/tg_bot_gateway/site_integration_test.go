@@ -121,9 +121,9 @@ func TestUndeliveredCodeCanBeRequestedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := `{"ok":false,"error_code":500,"description":"Internal Server Error"}`
-	e.ft.fail = &body
+	e.ft.set(func(ft *fakeTelegram) { ft.fail = &body })
 	e.say(9001, "", "/start "+arg)
-	e.ft.fail = nil
+	e.ft.set(func(ft *fakeTelegram) { ft.fail = nil })
 	e.say(9001, "", "/start "+arg)
 	if !strings.Contains(e.ft.last(t).Params["text"], "<code>") {
 		t.Fatalf("no code after a failed message: %s", e.ft.last(t).Params["text"])
@@ -141,7 +141,7 @@ func TestSiteCodeIsSentToTheNameOwner(t *testing.T) {
 		e := newDBEnv(t)
 		e.exec(`INSERT INTO telegram_users (telegram_id, username, last_seen_at) VALUES
 			(9001, 'House_Fan', now()), (9002, 'house_fan', now() - interval '1 day')`)
-		e.ft.chats = map[string]string{"9001": "renamed", "9002": "House_fan"}
+		e.ft.set(func(ft *fakeTelegram) { ft.chats = map[string]string{"9001": "renamed", "9002": "House_fan"} })
 		return e
 	}
 	ask := func(e *dbEnv, name string) (*webauth.Challenge, string) {
@@ -189,7 +189,7 @@ func TestSiteCodeIsSentToTheNameOwner(t *testing.T) {
 
 	t.Run("unknown and outdated names get nothing", func(t *testing.T) {
 		e := seed(t)
-		e.ft.chats["9002"] = "" // имя убрано
+		e.ft.set(func(ft *fakeTelegram) { ft.chats["9002"] = "" }) // имя убрано
 		for _, name := range []string{"nobody_here", "house_fan"} {
 			ch, arg := ask(e, name)
 			if err := deliver(e, ch); err != nil {
@@ -211,13 +211,13 @@ func TestSiteCodeIsSentToTheNameOwner(t *testing.T) {
 		e := seed(t)
 		ch, _ := ask(e, "house_fan")
 		body := tooMany
-		e.ft.fail = &body
+		e.ft.set(func(ft *fakeTelegram) { ft.fail = &body })
 		for range 7 { // повторы не расходуют число кодов
 			if err := deliver(e, ch); err == nil {
 				t.Fatal("a rejected message is reported as delivered")
 			}
 		}
-		e.ft.fail = nil
+		e.ft.set(func(ft *fakeTelegram) { ft.fail = nil })
 		if err := deliver(e, ch); err != nil {
 			t.Fatal(err)
 		}
@@ -230,11 +230,11 @@ func TestSiteCodeIsSentToTheNameOwner(t *testing.T) {
 		e := seed(t)
 		ch, _ := ask(e, "house_fan")
 		body := tooMany
-		e.ft.chatFail = &body
+		e.ft.set(func(ft *fakeTelegram) { ft.chatFail = &body })
 		if err := deliver(e, ch); err == nil || len(e.ft.sent("sendMessage")) != 0 {
 			t.Fatalf("%v", err)
 		}
-		e.ft.chatFail = nil
+		e.ft.set(func(ft *fakeTelegram) { ft.chatFail = nil })
 		if err := deliver(e, ch); err != nil || len(e.ft.sent("sendMessage")) != 1 {
 			t.Fatalf("%v", err)
 		}
@@ -244,13 +244,13 @@ func TestSiteCodeIsSentToTheNameOwner(t *testing.T) {
 		e := seed(t)
 		ch, _ := ask(e, "house_fan")
 		abort := ""
-		e.ft.fail = &abort
+		e.ft.set(func(ft *fakeTelegram) { ft.fail = &abort })
 		if err := deliver(e, ch); err != nil {
 			t.Fatal(err)
 		}
 		sent := e.ft.last(t).Params["text"]
 		n := len(e.ft.sent("sendMessage"))
-		e.ft.fail = nil
+		e.ft.set(func(ft *fakeTelegram) { ft.fail = nil })
 		if err := deliver(e, ch); err != nil || len(e.ft.sent("sendMessage")) != n {
 			t.Fatalf("repeated: %v", err)
 		}
@@ -264,11 +264,11 @@ func TestSiteCodeIsSentToTheNameOwner(t *testing.T) {
 		e := seed(t)
 		ch, arg := ask(e, "house_fan")
 		body := `{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}`
-		e.ft.fail = &body
+		e.ft.set(func(ft *fakeTelegram) { ft.fail = &body })
 		if err := deliver(e, ch); err != nil {
 			t.Fatal(err)
 		}
-		e.ft.fail = nil
+		e.ft.set(func(ft *fakeTelegram) { ft.fail = nil })
 		if n := e.count(`SELECT count(*) FROM accounts WHERE telegram_id = 9002 AND bot_blocked_at IS NOT NULL`); n != 1 {
 			t.Fatal("the block is not saved")
 		}
@@ -304,7 +304,7 @@ func TestNamesAreCheckedInTheBackground(t *testing.T) {
 		(2, 'old_name',  'Борис', now() - interval '3 days'),
 		(3, 'just_here', 'Вера', now() - interval '1 minute'),
 		(4, 'left_name', 'Глеб', now() - interval '9 days')`)
-	e.ft.chats = map[string]string{"1": "anna_new", "2": "", "3": "must_not_ask"}
+	e.ft.set(func(ft *fakeTelegram) { ft.chats = map[string]string{"1": "anna_new", "2": "", "3": "must_not_ask"} })
 	name := func(id int64) string {
 		var s string
 		if err := e.pool.QueryRow(ctx, `SELECT COALESCE(username, '-') || '/' || first_name FROM telegram_users WHERE telegram_id = $1`, id).Scan(&s); err != nil {
@@ -314,11 +314,11 @@ func TestNamesAreCheckedInTheBackground(t *testing.T) {
 	}
 	// Telegram просит подождать: порция прерывается, ничего не теряется.
 	body := `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 90","parameters":{"retry_after":90}}`
-	e.ft.chatFail = &body
+	e.ft.set(func(ft *fakeTelegram) { ft.chatFail = &body })
 	if wait, err := e.checkNames(ctx); err == nil || wait < 90*time.Second || len(e.ft.sent("getChat")) != 1 {
 		t.Fatalf("wait %s, %v", wait, err)
 	}
-	e.ft.chatFail = nil
+	e.ft.set(func(ft *fakeTelegram) { ft.chatFail = nil })
 	if wait, err := e.checkNames(ctx); err != nil || wait != nameCheckIdle {
 		t.Fatalf("wait %s, %v", wait, err)
 	}
@@ -432,9 +432,9 @@ func TestNudgeDelivery(t *testing.T) {
 		e := newDBEnv(t)
 		id := seed(e)
 		abort := ""
-		e.ft.fail = &abort
+		e.ft.set(func(ft *fakeTelegram) { ft.fail = &abort })
 		deliver(e, id)
-		e.ft.fail = nil
+		e.ft.set(func(ft *fakeTelegram) { ft.fail = nil })
 		n := len(e.ft.sent("sendMessage"))
 		deliver(e, id)
 		if state(e) != "uncertain/no_response" || len(e.ft.sent("sendMessage")) != n {
@@ -446,9 +446,9 @@ func TestNudgeDelivery(t *testing.T) {
 		e := newDBEnv(t)
 		id := seed(e)
 		body := `{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}`
-		e.ft.fail = &body
+		e.ft.set(func(ft *fakeTelegram) { ft.fail = &body })
 		deliver(e, id)
-		e.ft.fail = nil
+		e.ft.set(func(ft *fakeTelegram) { ft.fail = nil })
 		if state(e) != "skipped/telegram_403" || e.count(`SELECT count(*) FROM accounts WHERE bot_blocked_at IS NOT NULL`) != 1 {
 			t.Fatalf("state %s", state(e))
 		}
@@ -462,7 +462,7 @@ func TestNudgeDelivery(t *testing.T) {
 		e := newDBEnv(t)
 		id := seed(e)
 		body := `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 30","parameters":{"retry_after":30}}`
-		e.ft.fail = &body
+		e.ft.set(func(ft *fakeTelegram) { ft.fail = &body })
 		deliver(e, id)
 		if state(e) != "scheduled/rate_limited" || e.count(`SELECT count(*) FROM user_nudges WHERE next_check_at > now() + interval '20 seconds'`) != 1 {
 			t.Fatalf("state %s", state(e))

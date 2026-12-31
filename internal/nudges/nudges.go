@@ -87,7 +87,10 @@ type Facts struct {
 	TrafficBytes int64
 	// Connected — было подключение к отдельному серверу Hysteria2.
 	Connected bool
-	Nodes     []Node
+	// NoDevice — подписку не добавили ни в одно приложение: подключиться
+	// человек ещё не мог, и отчёты узлов для вывода не нужны.
+	NoDevice bool
+	Nodes    []Node
 }
 
 // Used — человек уже пользовался VPN.
@@ -153,6 +156,9 @@ func Decide(f *Facts, now time.Time) Decision {
 	}
 	if f.Used() {
 		return skip("has_traffic")
+	}
+	if f.NoDevice {
+		return Decision{Action: Send}
 	}
 	if len(f.Nodes) == 0 {
 		return wait("no_keys_on_nodes", recheckDelay)

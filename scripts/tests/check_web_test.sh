@@ -38,7 +38,12 @@ elif sys.argv[1] == "exec":
     sql = sys.stdin.read()
     if not sql.lstrip().startswith("SELECT"):
         sys.exit("check_web.sh must only read: " + sql)
-    print("\n".join(s["migrations"]) if "schema_migrations" in sql else s["old_nodes"])
+    if "schema_migrations" in sql:
+        print("\n".join(s["migrations"]))
+    elif "agent_version" in sql:
+        sys.exit("no database") if s["stale_agents"] is None else print(s["stale_agents"])
+    else:
+        print(s["old_nodes"])
 else:
     sys.exit("unexpected docker " + sys.argv[1])
 PY
@@ -96,13 +101,15 @@ if url.startswith(site):
     path = url[len(site):]
     # Кабинет сервер отдаёт одной заготовкой: свой заголовок страница ставит в браузере.
     titles = {"/": "House VPN — VPN", "/login": "Вход", "/help": s["help"], "/help/apple-region": "Как сменить страну App Store",
-              "/legal/offer": "Публичная оферта", "/app/connect": "Кабинет", "/connect": "Подключение"}
+              "/legal/offer": "Публичная оферта", "/app/connect": "Кабинет", "/app/devices": "Кабинет", "/connect": "Подключение"}
     if not s["site"]:
         code = 0
     elif path in titles:
         code, body = 200, f'<title>{titles[path]}</title><script src="/assets/index-A1_b2.js"></script>'
     elif path.startswith("/assets/"):
         code = 200
+    elif path == "/go/bot":
+        code, redirect = 302, "https://t.me/house_bot" + s["start"]
     elif path == "/api/me":
         code, body = 200, '{"signed_in":false}'
     elif path.startswith("/api/") and o["method"] == "POST":
@@ -135,25 +142,28 @@ state() { # выражение над s
 	STATE="$WORK/state" ROOT="$ROOT" SECRET="$SECRET" python3 -I - "$1" <<'PY'
 import glob, json, os, sys
 key = os.environ["SECRET"]
+place = {"EXTRA_DEVICE_PRICE_RUB": "29", "EXTRA_DEVICE_BILLING": "monthly", "DEVICE_LIMIT_ENABLED": "true"}
 s = {
     "health": "healthy", "site": True, "help": "Помощь", "cert": "Mar 28 10:00:00 2027 GMT", "cert_fresh": True,
     "headers": ["content-security-policy: default-src 'none'", "strict-transport-security: max-age=1",
                 "x-content-type-options: nosniff", "Referrer-Policy: no-referrer"],
     "env": {
-        "web-gateway": {"HOUSE_WEB_SECRET": key, "WEB_PUBLIC_URL": "https://house.example.com", "WEB_BOT_USERNAME": "house_bot"},
+        "web-gateway": {"HOUSE_WEB_SECRET": key, "WEB_PUBLIC_URL": "https://house.example.com", "WEB_BOT_USERNAME": "house_bot", **place},
         "tg-bot-gateway": {"HOUSE_WEB_SECRET": key, "WEB_PUBLIC_URL": "https://house.example.com", "TELEGRAM_BOT_TOKEN": "1:bot-token",
-                           "TG_HTTPS_PROXY": "http://user:proxy-pass@10.0.0.1:3128", "YOOKASSA_CHECKOUT_ENABLED": "true"},
+                           "TG_HTTPS_PROXY": "http://user:proxy-pass@10.0.0.1:3128", "YOOKASSA_CHECKOUT_ENABLED": "true", **place},
         "billing-service": {"YOOKASSA_SHOP_ID": "100500", "YOOKASSA_SECRET_KEY": "shop-key", "YOOKASSA_WEBHOOK_TOKEN": "hook-token",
-                            "YOOKASSA_CHECKOUT_ENABLED": "true"},
+                            "YOOKASSA_CHECKOUT_ENABLED": "true", **place},
+        "user-subscription-service": {"DEVICE_LIMIT_ENABLED": "true"}, "vpn-orchestrator-service": {"DEVICE_LIMIT_ENABLED": "true"},
     },
+    "start": "?start=v_ZA",
     "migrations": [os.path.relpath(f, os.environ["ROOT"] + "/migrations") for f in glob.glob(os.environ["ROOT"] + "/migrations/*/*.sql")],
-    "old_nodes": "", "receipts": False, "mail": 200, "mail_domain": 200, "bot": "House_Bot", "shop": 200,
+    "old_nodes": "", "stale_agents": "", "receipts": False, "mail": 200, "mail_domain": 200, "bot": "House_Bot", "shop": 200,
 }
 exec(sys.argv[1])
 json.dump(s, open(os.environ["STATE"], "w"))
 PY
 	rm -f "$WORK/state.argv"
-	STATE="$WORK/state" PATH="$WORK/bin:$PATH" bash "$ROOT/scripts/check_web.sh" --env-file "$WORK/.env" >"$WORK/out" 2>&1
+	STATE="$WORK/state" PATH="$WORK/bin:$PATH" HV_NGINX_DIR="$WORK/nginx" bash "$ROOT/scripts/check_web.sh" --env-file "$WORK/.env" >"$WORK/out" 2>&1
 	rc=$?
 }
 expect() { # название, код возврата, строка, которая должна быть, [сколько отметок ✗]
@@ -184,7 +194,7 @@ expect "T3 разные ключи у сайта и бота" 1 "ключи са
 state 's["migrations"].remove("web-gateway/0001_web_auth.sql")'
 expect "T4 не применена миграция" 1 "не применены миграции: web-gateway/0001_web_auth.sql" 1
 state 's["site"] = False; s["health"] = "starting"'
-expect "T5 сайт не отвечает: проверка доходит до конца" 1 "все узлы присылают полные данные" 16
+expect "T5 сайт не отвечает: проверка доходит до конца" 1 "все узлы присылают полные данные" 18
 state 's["env"]["billing-service"]["YOOKASSA_CHECKOUT_ENABLED"] = "false"'
 expect "T6 ЮKassa выключена в биллинге" 1 "приём платежей выключен" 1
 state 's["shop"] = 401'
@@ -199,6 +209,10 @@ state 's["bot"] = "other_bot"'
 expect "T11 токен другого бота" 1 "а токен принадлежит @other_bot" 1
 state 's["old_nodes"] = "cas-main-1"'
 expect "T12 прежний агент на узле" 0 "прежний агент или нет свежих данных: cas-main-1"
+state 's["stale_agents"] = "cas-main-1 cas-main-2"'
+expect "T12б агент, который рвёт соединения" 0 "агент старше 1.2.0: cas-main-1 cas-main-2."
+state 's["stale_agents"] = None'
+expect "T12в версия агента неизвестна" 0 "агент старше 1.2.0: (нет данных)."
 state 's["cert_fresh"] = False'
 expect "T13 сертификат скоро истечёт" 1 "сертификат истекает" 1
 state 's["headers"].pop(0)'
@@ -209,6 +223,18 @@ expect "T15 магазин требует чеки" 0 "включены чеки
 
 state 's["help"] = "Welcome to nginx!"'
 expect "T16 по адресу открывается чужая страница" 1 "/help открывает не ту страницу" 1
+
+state 's["start"] = ""'
+expect "T17 ссылка на бота без источника" 1 "ссылка на бота /go/bot отвечает" 1
+state 's["env"]["tg-bot-gateway"]["EXTRA_DEVICE_PRICE_RUB"] = "39"'
+expect "T18 цена места в боте другая" 1 "цена места различается: биллинг — 29 ₽, monthly, бот — 39 ₽, monthly" 1
+state 's["env"]["vpn-orchestrator-service"]["DEVICE_LIMIT_ENABLED"] = "false"'
+expect "T19 предел устройств включён не везде" 1 "предел устройств включён не во всех сервисах" 1
+state 'pass'
+expect "T20 ссылки в журналах nginx: предупреждение" 0 "личные ссылки попадают в журналы nginx"
+mkdir -p "$WORK/nginx/snippets" && touch "$WORK/nginx/snippets/house-vpn-links.conf"
+state 'pass'
+expect "T21 nginx поправлен" 0 "личные ссылки не пишутся в журналы nginx"
 
 printf '\nPASS=%s FAIL=%s\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]

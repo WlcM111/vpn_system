@@ -3,7 +3,6 @@ package vpn_orchestrator
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"time"
 
@@ -78,6 +77,22 @@ func RunSubscriptionEventsConsumer(ctx context.Context, reader *kafkago.Reader, 
 						return commonkafka.ErrSkip
 					}
 					return service.ApplySuspended(opCtx, tx, &event)
+
+				case string(kafkacontracts.SubscriptionEventDevicesChanged):
+					var event kafkacontracts.SubscriptionDevicesChangedEvent
+					if err := json.Unmarshal(msg.Value, &event); err != nil {
+						slog.Warn("vpn-orchestrator invalid devices_changed event", "err", err)
+						return commonkafka.ErrSkip
+					}
+					return service.ApplyDevicesChanged(opCtx, tx, &event)
+
+				case string(kafkacontracts.SubscriptionEventMerged):
+					var event kafkacontracts.SubscriptionMergedEvent
+					if err := json.Unmarshal(msg.Value, &event); err != nil {
+						slog.Warn("vpn-orchestrator invalid merged event", "err", err)
+						return commonkafka.ErrSkip
+					}
+					return service.ApplyMerged(opCtx, tx, &event)
 
 				default:
 					slog.Debug("vpn-orchestrator ignored subscription event", "type", envelope.Type)
@@ -172,16 +187,7 @@ func processOrchestratorMessageOnce(
 	eventType, commandID, paymentID, orderID string,
 	handle func(opCtx context.Context, tx pgx.Tx) error,
 ) error {
-	messageID := commandID
-	if messageID == "" && paymentID != "" {
-		messageID = paymentID + ":" + eventType
-	}
-	if messageID == "" && orderID != "" {
-		messageID = orderID + ":" + eventType
-	}
-	if messageID == "" {
-		messageID = msg.Topic + ":" + string(msg.Key) + ":" + fmt.Sprint(msg.Partition) + ":" + fmt.Sprint(msg.Offset)
-	}
+	messageID := outbox.MessageID(msg, commandID, paymentID, orderID, eventType)
 
 	tx, err := svc.repo.pool.Begin(ctx)
 	if err != nil {
@@ -189,12 +195,14 @@ func processOrchestratorMessageOnce(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	inserted, err := outbox.MarkProcessed(ctx, tx, "vpn-orchestrator-service", messageID, eventType)
-	if err != nil {
-		return err
-	}
-	if !inserted {
-		return tx.Commit(ctx)
+	if !idempotentReport(eventType) {
+		inserted, err := outbox.MarkProcessed(ctx, tx, "vpn-orchestrator-service", messageID, eventType)
+		if err != nil {
+			return err
+		}
+		if !inserted {
+			return tx.Commit(ctx)
+		}
 	}
 
 	opCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -204,4 +212,13 @@ func processOrchestratorMessageOnce(
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// idempotentReport — регулярные отчёты узлов: повтор и опоздание они
+// распознают сами, по времени отчёта (UpdateNodeHeartbeatTx, ApplyNodeTraffic).
+// Раньше каждый отчёт оставлял строку в processed_messages на 30 дней — по
+// четыре тысячи строк в сутки с каждого узла.
+func idempotentReport(eventType string) bool {
+	return eventType == string(kafkacontracts.VPNEventNodeHeartbeat) ||
+		eventType == string(kafkacontracts.VPNEventNodeTraffic)
 }

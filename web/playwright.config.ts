@@ -36,10 +36,14 @@ export default defineConfig({
       testIgnore: /promo\.spec\.ts/,
       use: { ...devices["Desktop Chrome"] },
     },
-    { name: "scenarios-webkit", testMatch: /scenarios\/(account|connect|pay)\.spec\.ts/, use: { ...iphone } },
+    {
+      name: "scenarios-webkit",
+      testMatch: /scenarios\/(account|connect|devices|merge|pay)\.spec\.ts/,
+      use: { ...iphone },
+    },
     {
       name: "scenarios-firefox",
-      testMatch: /scenarios\/(account|connect|pay)\.spec\.ts/,
+      testMatch: /scenarios\/(account|connect|devices|merge|pay)\.spec\.ts/,
       use: { ...devices["Desktop Firefox"] },
     },
     { name: "screens-chromium", testMatch: /screens\/.*\.spec\.ts/, use: { browserName: "chromium" } },

@@ -6,6 +6,8 @@ import (
 	"flag"
 	"os"
 	"testing"
+
+	"vpn-platform/internal/devices"
 )
 
 var updateCatalog = flag.Bool("update", false, "rewrite web/src/catalog.json")
@@ -16,11 +18,11 @@ const catalogFile = "../../web/src/catalog.json"
 // при сборке. Файл повторяет internal/clients и internal/legal; после их
 // изменения: go test ./internal/web_gateway -run TestCatalogFile -update
 func TestCatalogFile(t *testing.T) {
-	for _, k := range []string{"APP_LINK_HAPP", "APP_LINK_INCY", "APP_LINK_V2RAYTUN", "APP_LINK_STREISAND",
-		"PLAN_MONTHLY_PRICE_RUB", "PLAN_QUARTERLY_PRICE_RUB", "PLAN_SEMIANNUAL_PRICE_RUB", "PLAN_ANNUAL_PRICE_RUB"} {
+	for _, k := range []string{"APP_LINK_HAPP", "APP_LINK_INCY", "APP_LINK_V2RAYTUN",
+		"PLAN_MONTHLY_PRICE_RUB", "PLAN_QUARTERLY_PRICE_RUB", "PLAN_SEMIANNUAL_PRICE_RUB", "PLAN_ANNUAL_PRICE_RUB", "DEVICE_LIMIT_ENABLED"} {
 		t.Setenv(k, "")
 	}
-	raw, err := json.Marshal(newPageConfig(Config{BotUsername: "bot", SupportEmail: "email", SupportTelegram: "telegram", UsersPerMonth: 1}))
+	raw, err := json.Marshal(newPageConfig(Config{BotUsername: "bot", SupportEmail: "email", SupportTelegram: "telegram", UsersPerMonth: 1, PlacePricing: devices.DefaultPricing}))
 	if err != nil {
 		t.Fatal(err)
 	}

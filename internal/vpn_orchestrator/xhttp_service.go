@@ -1,9 +1,6 @@
 package vpn_orchestrator
 
-import (
-	"context"
-	"log/slog"
-)
+import "context"
 
 // ============================================================================
 // Загрузка XHTTP-эндпоинтов (VLESS + XHTTP + TLS).
@@ -14,18 +11,10 @@ import (
 // ============================================================================
 
 // loadXHTTPEndpoints отдаёт включённые XHTTP-эндпоинты с учётом рубильника
-// XHTTP_CONFIG_ENABLED.
-//
-// Ошибка чтения не критична: возвращается пустой список, и фид собирается без
-// XHTTP-строк. Остальные транспорты при этом работают.
-func (s *Service) loadXHTTPEndpoints(ctx context.Context) []XHTTPEndpoint {
+// XHTTP_CONFIG_ENABLED (см. loadTransportEndpoints).
+func (r *Repository) loadXHTTPEndpoints(ctx context.Context) ([]XHTTPEndpoint, error) {
 	if !xhttpConfigEnabled() {
-		return nil
+		return nil, nil
 	}
-	endpoints, err := s.repo.ListEnabledXHTTPEndpoints(ctx)
-	if err != nil {
-		slog.Error("load xhttp endpoints failed", "err", err)
-		return nil
-	}
-	return endpoints
+	return r.ListEnabledXHTTPEndpoints(ctx)
 }

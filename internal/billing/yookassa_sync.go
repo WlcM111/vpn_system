@@ -347,13 +347,7 @@ func (r *Repository) ClaimDueYooKassaChecks(ctx context.Context, limit int, leas
 			updated_at = now()
 		FROM due
 		WHERE p.id = due.id
-		RETURNING
-			p.order_id, p.telegram_id, p.checkout_type, p.plan_code, p.duration_days,
-			p.payment_id, p.status, p.amount_value::text, p.currency, p.description,
-			p.confirmation_url, p.idempotence_key, p.save_payment_method,
-			COALESCE(p.payment_method_id, ''),
-			COALESCE(p.cancellation_reason, ''),
-			p.metadata, p.raw_response, p.created_at, p.updated_at
+		RETURNING `+paymentColumns+`
 	`, limit, pgInterval(lease))
 	if err != nil {
 		return nil, fmt.Errorf("claim due yookassa checks: %w", err)

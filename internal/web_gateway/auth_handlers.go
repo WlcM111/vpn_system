@@ -10,6 +10,7 @@ import (
 	"vpn-platform/internal/accounts"
 	commonkafka "vpn-platform/internal/common/kafka"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/merge"
 	"vpn-platform/internal/referrals"
 	"vpn-platform/internal/webauth"
 
@@ -418,8 +419,34 @@ type verifyResult struct {
 	Created bool `json:"created,omitempty"`
 	// Link — итог привязки (accounts.Outcome).
 	Link accounts.Outcome `json:"link,omitempty"`
-	// ConflictID — номер обращения, если у обоих аккаунтов есть права.
-	ConflictID int64 `json:"conflict_id,omitempty"`
+	// ConflictID — номер обращения, если объединить аккаунты нельзя, Reason —
+	// почему (accounts.ReasonOtherLogin, merge.RefusedBothPaid, merge.RefusedGrace).
+	ConflictID int64  `json:"conflict_id,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	// Merge — как сложились права двух аккаунтов.
+	Merge *mergeView `json:"merge,omitempty"`
+}
+
+type mergeView struct {
+	Until *time.Time `json:"until,omitempty"`
+	// AddedDays — сколько дней прибавилось, TrialDropped — дни второго пробного
+	// периода не прибавились.
+	AddedDays    int  `json:"added_days"`
+	TrialDropped bool `json:"trial_dropped"`
+	// Displaced — устройства, которым не хватило места, Refresh — подписку на
+	// части устройств нужно обновить вручную.
+	Displaced []string `json:"displaced,omitempty"`
+	Refresh   bool     `json:"refresh"`
+}
+
+func newMergeView(m *accounts.Merged) *mergeView {
+	if m == nil || m.Refusal != "" {
+		return nil
+	}
+	return &mergeView{
+		Until: m.Until, AddedDays: m.AddedDays(), TrialDropped: m.TrialDropped >= 24*time.Hour,
+		Displaced: m.Displaced, Refresh: m.Refresh,
+	}
 }
 
 // codeRecipient — кому без его участия уходят коды этого запроса: почте или
@@ -518,6 +545,9 @@ func (a *App) handleVerify(r *request) (any, error) {
 	if out.Created {
 		a.attributeReferral(ctx, accountID, in.Ref, device)
 	}
+	if ch.Purpose == webauth.PurposeLogin {
+		a.recordSource(ctx, r, accountID, out.Created)
+	}
 	return out, nil
 }
 
@@ -550,14 +580,14 @@ func (a *App) linkTx(ctx context.Context, tx pgx.Tx, r *request, ch *webauth.Cha
 	var res accounts.LinkResult
 	var err error
 	if ch.Kind == webauth.KindEmail {
-		res, err = accounts.LinkEmail(ctx, tx, ch.AccountID, ch.Email)
+		res, err = accounts.LinkEmail(ctx, tx, ch.AccountID, ch.Email, merge.Accounts)
 	} else {
-		res, err = accounts.LinkTelegram(ctx, tx, ch.AccountID, ch.Telegram)
+		res, err = accounts.LinkTelegram(ctx, tx, ch.AccountID, ch.Telegram, merge.Accounts)
 	}
 	if err != nil {
 		return 0, "", err
 	}
-	out.Link, out.ConflictID = res.Outcome, res.ConflictID
+	out.Link, out.ConflictID, out.Reason, out.Merge = res.Outcome, res.ConflictID, res.Reason, newMergeView(res.Merge)
 	if err := a.rememberDeviceTx(ctx, tx, device, res.AccountID); err != nil {
 		return 0, "", err
 	}

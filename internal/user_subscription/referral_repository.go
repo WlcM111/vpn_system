@@ -10,6 +10,7 @@ import (
 
 	"vpn-platform/internal/accounts"
 	"vpn-platform/internal/nudges"
+	"vpn-platform/internal/referrals"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -95,9 +96,13 @@ func (r *Repository) AttributeReferral(ctx context.Context, refereeTelegramID in
 		return 0, false, nil // самоприглашение
 	}
 
+	// Приглашают новых: тот, кто уже платил, пришёл сам. И двое не приглашают
+	// друг друга — иначе каждая пара получала бы по месяцу ни за что.
 	tag, err := tx.Exec(queryCtx, `
 		INSERT INTO referrals (referee_telegram_id, referrer_telegram_id, status)
-		VALUES ($1, $2, 'pending')
+		SELECT $1, $2, 'pending'
+		WHERE NOT EXISTS (SELECT 1 FROM subscription_grants WHERE telegram_id = $1 AND source = 'paid')
+		  AND NOT EXISTS (SELECT 1 FROM referrals WHERE referee_telegram_id = $2 AND referrer_telegram_id = $1)
 		ON CONFLICT (referee_telegram_id) DO NOTHING
 	`, refereeID, referrerID)
 	if err != nil {
@@ -106,17 +111,25 @@ func (r *Repository) AttributeReferral(ctx context.Context, refereeTelegramID in
 	return referrerID, tag.RowsAffected() > 0, tx.Commit(queryCtx)
 }
 
-// MarkReferralConvertedTx помечает приглашённого converted внутри переданной
-// транзакции (транзакция активации платной подписки). Идемпотентно.
-// Возвращает (referrerTelegramID, converted, error).
-func (r *Repository) MarkReferralConvertedTx(ctx context.Context, tx pgx.Tx, refereeTelegramID int64) (int64, bool, error) {
+// MarkReferralConvertedTx засчитывает приглашённого в транзакции его оплаты —
+// только первой: награда обещана за нового платного друга. Прежние оплаты видны
+// по журналу начислений и по заказам (журнал появился позже первых оплат).
+// Вызывается после ActivatePaidTx: начисление этой оплаты в журнале уже есть.
+func (r *Repository) MarkReferralConvertedTx(ctx context.Context, tx pgx.Tx, refereeTelegramID int64, paymentID string) (int64, bool, error) {
 	var referrerID int64
 	err := tx.QueryRow(ctx, `
 		UPDATE referrals
 		SET status = 'converted', converted_at = now()
 		WHERE referee_telegram_id = $1 AND status = 'pending'
+		  AND NOT EXISTS (
+			SELECT 1 FROM subscription_grants
+			WHERE telegram_id = $1 AND source = 'paid' AND business_key <> $2)
+		  AND NOT EXISTS (
+			SELECT 1 FROM payments
+			WHERE telegram_id IN (SELECT account_id FROM accounts WHERE account_id = $1 OR merged_into = $1)
+			  AND status = 'succeeded' AND checkout_type = 'subscription_purchase' AND payment_id <> $2)
 		RETURNING referrer_telegram_id
-	`, refereeTelegramID).Scan(&referrerID)
+	`, refereeTelegramID, paymentID).Scan(&referrerID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -170,12 +183,9 @@ func (r *Repository) RedeemReferralMonthsTx(ctx context.Context, tx pgx.Tx, tele
 		return 0, nil, fmt.Errorf("advisory lock: %w", err)
 	}
 
-	var converted int
-	if err := tx.QueryRow(ctx, `
-		SELECT COUNT(*) FROM referrals
-		WHERE referrer_telegram_id = $1 AND status = 'converted'
-	`, telegramID).Scan(&converted); err != nil {
-		return 0, nil, fmt.Errorf("count converted: %w", err)
+	converted, err := referrals.CountedTx(ctx, tx, telegramID)
+	if err != nil {
+		return 0, nil, err
 	}
 
 	var granted int
@@ -195,12 +205,15 @@ func (r *Repository) RedeemReferralMonthsTx(ctx context.Context, tx pgx.Tx, tele
 		return 0, nil, err
 	}
 
+	// Месяц за друга закрывает и льготный период: раньше статус оставался
+	// grace, и по его окончании вместе с ним сгорали начисленные дни.
 	addDays := available * daysPerMonth
 	var newExpiresAt time.Time
 	if err := tx.QueryRow(ctx, `
 		UPDATE user_subscriptions
 		SET expires_at = GREATEST(COALESCE(expires_at, now()), now()) + make_interval(days => $2),
-			status = CASE WHEN status IN ('expired', 'none') THEN 'active' ELSE status END,
+			status = CASE WHEN status IN ('expired', 'none', 'grace') THEN 'active' ELSE status END,
+			grace_until = NULL,
 			access_rev = access_rev + 1,
 			updated_at = now()
 		WHERE telegram_id = $1
@@ -208,11 +221,20 @@ func (r *Repository) RedeemReferralMonthsTx(ctx context.Context, tx pgx.Tx, tele
 	`, telegramID, addDays).Scan(&newExpiresAt); err != nil {
 		return 0, nil, fmt.Errorf("extend subscription: %w", err)
 	}
+	if _, err := r.ensureTokenTx(ctx, tx, telegramID, &newExpiresAt); err != nil {
+		return 0, nil, err
+	}
 
+	// Награда видна и в общем журнале начислений: там же, где пробный период,
+	// оплаты и бонусы.
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO referral_reward_grants (referrer_telegram_id, months_granted)
-		VALUES ($1, $2)
-	`, telegramID, available); err != nil {
+		WITH reward AS (
+			INSERT INTO referral_reward_grants (referrer_telegram_id, months_granted)
+			VALUES ($1, $2) RETURNING id
+		)
+		INSERT INTO subscription_grants (telegram_id, source, business_key, duration_days, effective_from, effective_until)
+		SELECT $1, 'referral', 'referral:' || id, $3::int, $4::timestamptz - make_interval(days => $3::int), $4 FROM reward
+	`, telegramID, available, addDays, newExpiresAt); err != nil {
 		return 0, nil, fmt.Errorf("insert reward grant: %w", err)
 	}
 	if err := nudges.ScheduleFirstAccessTx(ctx, tx, telegramID, "referral", time.Now().UTC()); err != nil {

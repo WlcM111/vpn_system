@@ -199,12 +199,15 @@ func TestCollectNodesSkipsDisabledNodes(t *testing.T) {
 	}
 	for _, c := range creds {
 		item := c.server + "-item"
-		if _, err := pool.Exec(ctx, `
-			INSERT INTO vpn_user_node_credentials (telegram_id, item_key, server_key, node_id,
-				inbound_tag, email, vless_uuid, enabled)
-			VALUES ($1, $2, $3, $3, 'vless-ws-in', $4, $4, $5)`,
-			c.tg, item, c.server, fmt.Sprintf("%d-%s", c.tg, item), c.enabled); err != nil {
-			t.Fatal(err)
+		// По два устройства у каждого: люди считаются один раз.
+		for _, device := range []int64{c.tg*10 + 1, c.tg*10 + 2} {
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO vpn_device_credentials (device_id, telegram_id, item_key, server_key, node_id,
+					inbound_tag, email, vless_uuid, enabled)
+				VALUES ($1, $2, $3, $4, $4, 'vless-ws-in', $5, $5, $6)`,
+				device, c.tg, item, c.server, fmt.Sprintf("%d-%s", device, item), c.enabled); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 

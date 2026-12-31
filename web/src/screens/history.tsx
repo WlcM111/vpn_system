@@ -68,10 +68,11 @@ function Row({ item }: { item: HistoryItem }) {
   const state = item.state ?? "review";
   return (
     <>
-      <h2>Подписка на {days(item.days)}</h2>
+      <h2>{item.kind === "devices" ? "Место для устройства" : `Подписка на ${days(item.days)}`}</h2>
       {item.amount_rub && <p className="history-sum">{item.amount_rub}&nbsp;₽</p>}
       <p className="muted">
         {moment(item.at)}, {providers[item.provider ?? ""] ?? item.provider}, {item.channel === "web" ? "сайт" : "бот"}
+        {item.places !== undefined && <>, мест для устройств: {item.places}</>}
       </p>
       <p className="state" data-state={state}>
         {states[state]}

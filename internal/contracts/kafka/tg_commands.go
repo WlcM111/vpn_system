@@ -16,6 +16,7 @@ const (
 	BillingCommandBindCard                   BillingCommandType = "billing.bind_card"
 	BillingCommandUnbindCard                 BillingCommandType = "billing.unbind_card"
 	BillingCommandDisableAutoRenew           BillingCommandType = "billing.disable_auto_renew"
+	BillingCommandCreateDeviceCheckout       BillingCommandType = "billing.create_device_checkout"
 )
 
 // CheckoutChannel — откуда начата оплата. Значение ставит сервис-отправитель
@@ -45,6 +46,21 @@ type CreateSubscriptionCheckoutCommand struct {
 	// возвращает покупателя на ReturnURL сайта и отвечает строкой
 	// billing_checkout_requests вместо сообщения в Telegram.
 	Channel CheckoutChannel `json:"channel,omitempty"`
+}
+
+// CreateDeviceCheckoutCommand — оплата мест под устройства сверх тех, что входят
+// в тариф (internal/devices). Сколько мест, на какой срок и за какую сумму,
+// решает billing по базе: в команде этого нет, подменить нечего.
+type CreateDeviceCheckoutCommand struct {
+	Type       BillingCommandType `json:"type"`
+	CommandID  string             `json:"command_id"`
+	TelegramID int64              `json:"telegram_id"`
+	// Extend — продлить уже купленные места до конца подписки. Иначе покупается
+	// ещё одно место.
+	Extend          bool                   `json:"extend,omitempty"`
+	ReturnURL       string                 `json:"return_url,omitempty"`
+	PaymentProvider BillingPaymentProvider `json:"payment_provider,omitempty"`
+	Channel         CheckoutChannel        `json:"channel,omitempty"`
 }
 
 type BindCardCommand struct {

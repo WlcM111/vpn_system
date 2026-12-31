@@ -4,8 +4,11 @@ package user_subscription
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
+
+	kafkacontracts "vpn-platform/internal/contracts/kafka"
 )
 
 // ============================================================================
@@ -80,5 +83,29 @@ func TestPaidGrantRecordsActualExtensionWindow(t *testing.T) {
 	}
 	if !until.Equal(after) {
 		t.Fatalf("effective_until = %v, а подписка продлена до %v", until, after)
+	}
+}
+
+// Доступ закончился и оплачен снова: приложение на Hysteria2 само не
+// переподключится, и человеку об этом говорят. Новичку и тому, кто продлил
+// вовремя, переподключаться не нужно.
+func TestReturningCustomerIsToldToReconnect(t *testing.T) {
+	pool := setupSubscriptionDB(t)
+	svc := NewService(NewRepository(pool), "http://localhost/sub/", "LT")
+	seedSubscription(t, pool, svc, 601, "active", "monthly_30d", "", 10*24*time.Hour, 0)
+	seedSubscription(t, pool, svc, 602, "expired", "monthly_30d", "", -2*time.Hour, 0)
+	seedSubscription(t, pool, svc, 603, "trial", "monthly_30d", "", -time.Minute, 0) // закончился, но ещё не закрыт
+
+	for telegramID, want := range map[int64]int{601: 0, 602: 1, 603: 1, 604: 0} {
+		if err := svc.HandleBillingPaymentSucceeded(context.Background(), &kafkacontracts.BillingPaymentSucceededEvent{
+			Type: kafkacontracts.BillingEventPaymentSucceeded, TelegramID: telegramID, PaymentID: fmt.Sprintf("p-%d", telegramID),
+			CheckoutType: kafkacontracts.BillingCheckoutTypeSubscription, PlanCode: "monthly_30d", DurationDays: 30, PaidAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		messages := readPeriodState(t, pool, telegramID).messages
+		if countMessages(messages, "Оплата прошла успешно") != 1 || countMessages(messages, "выключите его и включите снова") != want {
+			t.Errorf("%d: ожидалось напоминаний о переподключении: %d, сообщения: %q", telegramID, want, messages)
+		}
 	}
 }

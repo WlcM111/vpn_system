@@ -87,8 +87,11 @@ func TestCatalog(t *testing.T) {
 	if o, _ := FindOffer(IOS, "v2rage"); o.InstallURL != "https://apps.apple.com/ru/app/v2rage/id6761075402?l=en-GB" {
 		t.Errorf("v2RAGE link changed: %s", o.InstallURL)
 	}
-	if _, ok := FindOffer(Android, "streisand"); ok {
-		t.Error("Streisand has no Android version")
+	// Без номера устройства подписку не получить: такие приложения не предлагают.
+	for _, p := range Platforms {
+		if _, ok := FindOffer(p.ID, "streisand"); ok {
+			t.Errorf("%s: Streisand does not send a device id", p.ID)
+		}
 	}
 }
 

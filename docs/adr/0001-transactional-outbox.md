@@ -46,6 +46,20 @@ consumer never observes "subscription cancelled" before "subscription created".
 After 20 attempts an event moves to `failed_messages` instead of blocking the
 queue behind it.
 
+**Update, December 2026.** Three details changed after the pattern had been
+running for a while:
+
+- An unreachable broker no longer uses up attempts. Twenty of them lasted about
+  three hours, and after that a payment event was set aside for good. An event is
+  now retried for as long as it takes, at most a minute apart; `failed_messages`
+  is only for messages the broker will never accept.
+- Every service runs a publisher, and two of them could take consecutive events
+  of one key. An event now waits while an earlier one of the same key is still on
+  its way, whoever holds it.
+- Commands from the bot and the website change nothing in the database, so they
+  go straight to Kafka. When it does not answer within three seconds, the command
+  is stored in the same outbox and follows once Kafka is back.
+
 ## Alternatives considered
 
 **Publish directly, retry on failure.** Simplest, and wrong: it is exactly the

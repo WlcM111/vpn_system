@@ -4,6 +4,7 @@ import { useFieldInSight } from "../lib/hooks.ts";
 import type { PageData } from "../lib/types.ts";
 import { Cabinet } from "../screens/cabinet.tsx";
 import { CabinetConnect, TicketConnect } from "../screens/connect.tsx";
+import { Devices } from "../screens/devices.tsx";
 import { Friends } from "../screens/friends.tsx";
 import { AppleRegion, Help, Legal, NotFound } from "../screens/help.tsx";
 import { History } from "../screens/history.tsx";
@@ -43,6 +44,7 @@ const publicRoutes: Record<string, Route> = {
 const cabinetRoutes: Record<string, Route> = {
   "/app": { title: "Кабинет — House VPN", screen: Cabinet },
   "/app/connect": { title: "Подключение — House VPN", screen: CabinetConnect },
+  "/app/devices": { title: "Устройства — House VPN", screen: Devices },
   "/app/plans": { title: "Тарифы — House VPN", screen: Plans },
   "/app/history": { title: "История — House VPN", screen: History },
   "/app/friends": { title: "Друзья — House VPN", screen: Friends },

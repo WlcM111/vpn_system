@@ -13,6 +13,7 @@ import (
 
 	commonkafka "vpn-platform/internal/common/kafka"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/devices"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
@@ -41,6 +42,13 @@ type fakeTelegram struct {
 	chatFail *string
 	// failTo — отказы отдельным чатам на sendMessage.
 	failTo map[string]string
+}
+
+// set меняет поведение: сервер читает эти поля из своих горутин.
+func (ft *fakeTelegram) set(change func(ft *fakeTelegram)) {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	change(ft)
 }
 
 func newFakeTelegram(t *testing.T) *fakeTelegram {
@@ -163,9 +171,16 @@ func newTestApp(t *testing.T) (*App, *fakeTelegram, *fakePublisher) {
 		t.Fatal(err)
 	}
 	pub := &fakePublisher{}
+	gates, now := newChatGates(), time.Now()
+	gates.now = func() time.Time { // между нажатиями проходит секунда
+		now = now.Add(time.Second)
+		return now
+	}
 	app := &App{
-		bot:        bot,
-		stateStore: NewMemoryStateStore(),
+		bot:          bot,
+		gates:        gates,
+		placePricing: devices.DefaultPricing,
+		stateStore:   NewMemoryStateStore(),
 		// Выключенный продюсер: kafkaEnabled() = true, а любая случайная
 		// публикация мимо commandPublisher вернёт ошибку.
 		kafkaProducer:    commonkafka.NewProducer(nil),

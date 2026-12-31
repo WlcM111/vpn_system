@@ -15,6 +15,9 @@ choice stays readable.
 | [0004](0004-aws-not-in-production.md) | AWS as infrastructure-as-code demonstration, not production hosting | Accepted |
 | [0005](0005-platega-second-payment-provider.md) | Platega as a second payment provider inside billing | Accepted |
 | [0006](0006-state-based-node-reconcile.md) | Reconcile compares state instead of replaying it | Accepted |
-| [0007](0007-website-shares-one-account.md) | The website is a second front end to one account | Accepted |
+| [0007](0007-website-shares-one-account.md) | The website is a second front end to one account | Accepted, merging superseded by 0009 |
+| [0008](0008-devices-are-counted-by-hwid.md) | Devices are counted by the id the app sends, and each has its own keys | Accepted |
+| [0009](0009-merging-two-accounts.md) | Two accounts merge when at most one has a paid subscription | Accepted |
+| [0010](0010-nodes-may-only-use-their-topics.md) | Nodes may only use their own Kafka topics | Accepted |
 
 Format: [Michael Nygard's template](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions).

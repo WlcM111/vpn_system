@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
@@ -203,6 +206,63 @@ func PickPayURL(inv *CryptoBotInvoice) string {
 		return inv.WebAppPay
 	}
 	return inv.PayURL
+}
+
+// GetInvoices возвращает нынешнее состояние счетов — тем же объектом, который
+// приходит в webhook, вместе с его исходным видом.
+func (c *CryptoBotClient) GetInvoices(ctx context.Context, ids []string) (map[string]InvoiceState, error) {
+	q := url.Values{"invoice_ids": {strings.Join(ids, ",")}, "count": {strconv.Itoa(len(ids))}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiBase+"/getInvoices?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Crypto-Pay-API-Token", c.apiToken)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("cryptobot getInvoices http: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("cryptobot getInvoices read: %w", err)
+	}
+	var parsed apiResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("cryptobot getInvoices decode (http %d): %w", resp.StatusCode, err)
+	}
+	if !parsed.OK {
+		name := ""
+		if parsed.Error != nil {
+			name = parsed.Error.Name
+		}
+		return nil, fmt.Errorf("cryptobot getInvoices failed: http %d %s", resp.StatusCode, name)
+	}
+	// Документация обещает массив, а сам сервис оборачивает его в items.
+	var items []json.RawMessage
+	if json.Unmarshal(parsed.Result, &items) != nil {
+		var wrapped struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		if err := json.Unmarshal(parsed.Result, &wrapped); err != nil {
+			return nil, fmt.Errorf("cryptobot decode invoices: %w", err)
+		}
+		items = wrapped.Items
+	}
+	out := make(map[string]InvoiceState, len(items))
+	for _, item := range items {
+		st := InvoiceState{Raw: item}
+		if err := json.Unmarshal(item, &st.Payload); err != nil {
+			return nil, fmt.Errorf("cryptobot decode invoice: %w", err)
+		}
+		out[strconv.FormatInt(st.Payload.InvoiceID, 10)] = st
+	}
+	return out, nil
+}
+
+// InvoiceState — счёт, как его видит CryptoBot.
+type InvoiceState struct {
+	Payload CryptoBotInvoicePayload
+	Raw     json.RawMessage
 }
 
 // ----------------------------------------------------------------------------

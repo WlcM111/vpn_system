@@ -15,6 +15,7 @@ import (
 	commonmetrics "vpn-platform/internal/common/metrics"
 	"vpn-platform/internal/common/outbox"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/devices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -30,10 +31,13 @@ type Service struct {
 	referralDaysPerMonth  int
 }
 
-// Лейбл source счётчика активаций: первая оплата или автопродление.
+// Лейбл source счётчика активаций: первая оплата, автопродление или места под
+// устройства.
 const (
 	activationInitial   = "initial"
 	activationRecurring = "recurring"
+	// activationPlaces — места под устройства, купленные отдельно.
+	activationPlaces = "places"
 )
 
 func NewService(repo *Repository, publicBaseURL, defaultCountry string) *Service {
@@ -70,7 +74,7 @@ func NewService(repo *Repository, publicBaseURL, defaultCountry string) *Service
 
 	// Ряды заводятся сразу, с нуля, — для алерта PaymentWithoutActivation
 	// (пояснение — там же, где счётчик оплат: billing.NewService).
-	for _, source := range []string{activationInitial, activationRecurring} {
+	for _, source := range []string{activationInitial, activationRecurring, activationPlaces} {
 		commonmetrics.SubscriptionActivationsTotal.WithLabelValues(source, "applied")
 	}
 
@@ -143,13 +147,18 @@ func (s *Service) HandleReferralRedeem(ctx context.Context, cmd *kafkacontracts.
 		return tx.Commit(ctx)
 	}
 
+	message := fmt.Sprintf(
+		"🎁 Начислено бесплатных месяцев: *%d*!\n\nПодписка активна до *%s*.",
+		granted, newExpiresAt.Format("02.01.2006"),
+	)
+	note, err := s.placesNoteTx(ctx, tx, cmd.TelegramID, *newExpiresAt)
+	if err != nil {
+		return err
+	}
 	if nErr := s.notifyTx(ctx, tx, kafkacontracts.TgNotification{
 		TelegramID: cmd.TelegramID,
 		ParseMode:  "Markdown",
-		Message: fmt.Sprintf(
-			"🎁 Начислено бесплатных месяцев: *%d*!\n\nПодписка активна до *%s*.",
-			granted, newExpiresAt.Format("02.01.2006"),
-		),
+		Message:    message + note,
 	}); nErr != nil {
 		return nErr
 	}
@@ -238,6 +247,7 @@ func (s *Service) HandleStartTrial(ctx context.Context, cmd *kafkacontracts.Star
 			DaysLeft:   state.DaysLeft,
 			Country:    state.CountryCode,
 			AccessRev:  state.AccessRev,
+			Status:     string(state.Status),
 		}); err != nil {
 			return err
 		}
@@ -484,7 +494,14 @@ func (s *Service) HandleCancel(ctx context.Context, cmd *kafkacontracts.CancelSu
 }
 
 func (s *Service) HandleBillingPaymentSucceeded(ctx context.Context, event *kafkacontracts.BillingPaymentSucceededEvent) error {
-	if event == nil || event.CheckoutType != kafkacontracts.BillingCheckoutTypeSubscription {
+	if event == nil {
+		return nil
+	}
+	switch event.CheckoutType {
+	case kafkacontracts.BillingCheckoutTypeSubscription:
+	case kafkacontracts.BillingCheckoutTypeExtraDevice:
+		return s.handleDevicePlacesPaid(ctx, event)
+	default:
 		return nil
 	}
 
@@ -517,6 +534,13 @@ func (s *Service) HandleBillingPaymentSucceeded(ctx context.Context, event *kafk
 	}
 	commonmetrics.SubscriptionActivationsTotal.WithLabelValues(activationSource, "applied").Inc()
 
+	now := time.Now().UTC()
+	// Доступ уже заканчивался, и ключи на узлах включаются заново.
+	resumed := state.StartedAt != nil && now.Sub(*state.StartedAt) > time.Minute &&
+		!state.ExpiresAt.After(now.Add(time.Duration(event.DurationDays)*24*time.Hour))
+	if err := devices.ApplyPlanTx(ctx, tx, state.TelegramID, event.Places, event.PaymentID, *state.ExpiresAt, now); err != nil {
+		return err
+	}
 	bonus, err := s.repo.GrantPurchaseBonusTx(ctx, tx, event)
 	if err != nil {
 		return err
@@ -526,21 +550,10 @@ func (s *Service) HandleBillingPaymentSucceeded(ctx context.Context, event *kafk
 	}
 
 	// Реферальная атрибуция: если пользователь был приглашён и это его ПЕРВАЯ платная
-	// активация (applied=true), засчитываем конверсию рефереру в той же транзакции —
-	// атомарно и ровно один раз. Триал сюда не попадает (для него ActivatePaidTx не
-	// вызывается). Ошибка реферальной логики не должна ломать активацию: логируем.
-	if referrerID, converted, refErr := s.repo.MarkReferralConvertedTx(ctx, tx, state.TelegramID); refErr != nil {
-		slog.Error("referral conversion failed", "err", refErr, "referee", event.TelegramID)
-	} else if converted {
-		slog.Info("referral converted", "referrer", referrerID, "referee", event.TelegramID)
-		if nErr := s.notifyTx(ctx, tx, kafkacontracts.TgNotification{
-			TelegramID: referrerID,
-			ParseMode:  "Markdown",
-			Message: "🎉 По вашей реферальной ссылке оформлена подписка!\n\n" +
-				"Загляните в раздел *Реферальная программа* — возможно, доступен бесплатный месяц.",
-		}); nErr != nil {
-			slog.Error("notify referrer failed", "err", nErr, "referrer", referrerID)
-		}
+	// активация, засчитываем конверсию рефереру в той же транзакции — атомарно и
+	// ровно один раз. Триал сюда не попадает (для него ActivatePaidTx не вызывается).
+	if err := s.convertReferralTx(ctx, tx, state.TelegramID, event.PaymentID); err != nil {
+		return err
 	}
 
 	if state.ExpiresAt != nil {
@@ -568,15 +581,22 @@ func (s *Service) HandleBillingPaymentSucceeded(ctx context.Context, event *kafk
 	if bonus != nil {
 		messagePrefix += fmt.Sprintf("\n🎁 %s: +%s.", bonus.Title, pluralDays(bonus.Days))
 	}
+	setup := "Сейчас пришлю ссылку доступа для настройки приложения."
+	if resumed {
+		// Приложение на Hysteria2 держит прежнюю сессию, а она закончилась вместе
+		// с доступом: само оно не переподключится.
+		setup = "Если VPN в приложении остался включён, выключите его и включите снова. Заново ничего настраивать не нужно, но ссылку доступа на всякий случай пришлю."
+	}
 
 	if err := s.notifyTx(ctx, tx, kafkacontracts.TgNotification{
 		TelegramID: event.TelegramID,
 		ParseMode:  "Markdown",
 		Message: fmt.Sprintf(
-			"%s\nПодписка активна до *%s*.\nОсталось: *%s*.\n\nВсе доступные локации уже находятся в вашей персональной ссылке.\n\nСейчас пришлю ссылку доступа для настройки приложения.",
+			"%s\nПодписка активна до *%s*.\nОсталось: *%s*.\n\nВсе доступные локации уже находятся в вашей персональной ссылке.\n\n%s",
 			messagePrefix,
 			state.ExpiresAt.Format("02.01.2006"),
 			pluralDays(state.DaysLeft),
+			setup,
 		),
 		Keyboard: kafkacontracts.TgKeyboardMySubscriptionConfig,
 	}); err != nil {
@@ -587,6 +607,34 @@ func (s *Service) HandleBillingPaymentSucceeded(ctx context.Context, event *kafk
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// convertReferralTx засчитывает приглашение. Ошибка здесь не должна стоить
+// человеку оплаченной подписки, поэтому шаг идёт под точкой сохранения: без неё
+// любая ошибка запроса делала негодной всю транзакцию оплаты, и «логируем и
+// продолжаем» только откладывало отказ до коммита.
+func (s *Service) convertReferralTx(ctx context.Context, tx pgx.Tx, refereeID int64, paymentID string) error {
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	referrerID, converted, err := s.repo.MarkReferralConvertedTx(ctx, sp, refereeID, paymentID)
+	if err == nil && converted {
+		err = s.notifyTx(ctx, sp, kafkacontracts.TgNotification{
+			TelegramID: referrerID,
+			ParseMode:  "Markdown",
+			Message: "🎉 По вашей реферальной ссылке оформлена подписка!\n\n" +
+				"Загляните в раздел *Реферальная программа* — возможно, доступен бесплатный месяц.",
+		})
+	}
+	if err != nil {
+		slog.Error("referral conversion failed", "err", err, "referee", refereeID)
+		return sp.Rollback(ctx)
+	}
+	if converted {
+		slog.Info("referral converted", "referrer", referrerID, "referee", refereeID)
+	}
+	return sp.Commit(ctx)
 }
 
 func (s *Service) HandleBillingPaymentMethodUnbound(ctx context.Context, event *kafkacontracts.BillingPaymentMethodUnboundEvent) error {
@@ -648,9 +696,13 @@ func (s *Service) HandleBillingGraceStarted(ctx context.Context, event *kafkacon
 		return err
 	}
 
-	state, err := s.repo.MarkGraceStartedTx(ctx, tx, event.TelegramID, s.defaultCountry, event.GraceUntil, event.Reason)
+	state, started, err := s.repo.MarkGraceStartedTx(ctx, tx, event.TelegramID, s.defaultCountry, event.GraceUntil, event.Reason)
 	if err != nil {
 		return err
+	}
+	if !started {
+		slog.Info("grace period is not needed: the subscription is paid or already closed", "telegram_id", event.TelegramID, "status", state.Status)
+		return tx.Commit(ctx)
 	}
 
 	if err := s.publishSubscriptionEventTx(ctx, tx, &kafkacontracts.SubscriptionGraceStartedEvent{
@@ -688,6 +740,16 @@ func (s *Service) HandleBillingAccessExpired(ctx context.Context, event *kafkaco
 	defer func() { _ = tx.Rollback(ctx) }()
 	if event.TelegramID, err = accounts.EnsureTx(ctx, tx, event.TelegramID); err != nil {
 		return err
+	}
+
+	// Оплата могла пройти, пока событие шло: оплаченный срок оно не отменяет.
+	paid, err := s.repo.AccessPaidBeyondTx(ctx, tx, event.TelegramID, event.ExpiredAt)
+	if err != nil {
+		return err
+	}
+	if paid {
+		slog.Info("access expiry ignored: the subscription is paid further", "telegram_id", event.TelegramID, "reason", event.Reason)
+		return tx.Commit(ctx)
 	}
 
 	state, err := s.repo.MarkSuspendedTx(ctx, tx, event.TelegramID, s.defaultCountry, event.Reason)

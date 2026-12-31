@@ -172,7 +172,7 @@ func rejectsEveryone(err error) bool {
 	if !errors.As(err, &api) {
 		return false
 	}
-	if api.Code == 401 || api.Code == 404 {
+	if botRefused(err) {
 		return true
 	}
 	text := strings.ToLower(api.Message)

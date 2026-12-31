@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/devices"
 )
 
 // ============================================================================
@@ -21,7 +22,9 @@ import (
 // ссылку нельзя обезвредить.
 //
 // Ротация выдаёт новое значение токена: старая ссылка сразу перестаёт
-// открываться, потому что поиск доступа идёт строго по текущему значению.
+// открываться, потому что поиск доступа идёт строго по текущему значению. Ключи
+// всех устройств при этом снимаются с узлов: у того, кто успел импортировать
+// старую ссылку, они остались бы рабочими.
 // Причина ротации пишется в rotate_reason — остаётся след для разбора.
 // ============================================================================
 
@@ -34,13 +37,21 @@ func (r *Repository) RotateSubscriptionTokenTx(ctx context.Context, tx pgx.Tx, t
 		return "", nil, false, err
 	}
 	// Перевыпускаем только при живой подписке: иначе человек получит ссылку,
-	// которая всё равно ничего не отдаст.
-	if state == nil || state.ExpiresAt == nil || !state.ExpiresAt.After(time.Now().UTC()) {
+	// которая всё равно ничего не отдаст. Закончившийся период здесь уже
+	// показан как expired (presentLapsedAsExpired), а в льготном доступ идёт до
+	// grace_until.
+	if state == nil {
 		return "", nil, false, nil
 	}
+	until := state.ExpiresAt
 	switch state.Status {
-	case StatusTrial, StatusActive, StatusGrace:
+	case StatusTrial, StatusActive:
+	case StatusGrace:
+		until = state.GraceUntil
 	default:
+		return "", nil, false, nil
+	}
+	if until == nil {
 		return "", nil, false, nil
 	}
 
@@ -56,13 +67,13 @@ func (r *Repository) RotateSubscriptionTokenTx(ctx context.Context, tx pgx.Tx, t
 		    updated_at = now(),
 		    expires_at = $4
 		WHERE telegram_id = $1
-	`, telegramID, newToken, reason, state.ExpiresAt)
+	`, telegramID, newToken, reason, until)
 	if err != nil {
 		return "", nil, false, fmt.Errorf("rotate subscription token: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		// Строки токена ещё нет — создаём.
-		if _, err := r.ensureTokenTx(ctx, tx, telegramID, state.ExpiresAt); err != nil {
+		if _, err := r.ensureTokenTx(ctx, tx, telegramID, until); err != nil {
 			return "", nil, false, err
 		}
 		if err := tx.QueryRow(ctx,
@@ -82,7 +93,20 @@ func (r *Repository) RotateSubscriptionTokenTx(ctx context.Context, tx pgx.Tx, t
 		return "", nil, false, fmt.Errorf("bump access rev on rotate: %w", err)
 	}
 
-	return newToken, state.ExpiresAt, true, nil
+	// Ссылки поглощённых аккаунтов вели сюда же: старых не остаётся ни одной.
+	if _, err := tx.Exec(ctx, `
+		UPDATE subscription_tokens SET revoked_at = now(), updated_at = now()
+		WHERE revoked_at IS NULL AND telegram_id IN (SELECT account_id FROM accounts WHERE merged_into = $1)
+	`, telegramID); err != nil {
+		return "", nil, false, fmt.Errorf("revoke links of merged accounts: %w", err)
+	}
+	// Ссылка меняется, когда старой пользуется кто-то ещё. Без этого шага он
+	// остался бы подключён: ключи уже у него в приложении. Место займут те, кто
+	// добавит новую ссылку.
+	if err := devices.ResetTx(ctx, tx, telegramID, devices.ActorSystem, time.Now().UTC()); err != nil {
+		return "", nil, false, err
+	}
+	return newToken, until, true, nil
 }
 
 // HandleRotateToken обрабатывает команду перевыпуска ссылки из бота.
@@ -125,6 +149,9 @@ func (s *Service) HandleRotateToken(ctx context.Context, cmd *kafkacontracts.Rot
 	}
 
 	slog.Info("subscription token rotated", "telegram_id", cmd.TelegramID, "reason", reason)
+	if err := devices.PublishChangedTx(ctx, tx, cmd.TelegramID, "link_rotated"); err != nil {
+		return err
+	}
 
 	link := s.publicBaseURL + newToken
 	msg := "🔑 *Готово! Вот ваша новая ссылка доступа:*\n\n" +

@@ -4,7 +4,10 @@
 package plans
 
 import (
+	"fmt"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
@@ -16,6 +19,23 @@ type Plan struct {
 	Title    string                  `json:"title"`
 	Days     int                     `json:"days"`
 	PriceRUB string                  `json:"price_rub"`
+}
+
+// Minor — цена в копейках.
+func (p Plan) Minor() int64 {
+	v, err := strconv.ParseFloat(p.PriceRUB, 64)
+	if err != nil {
+		return 0
+	}
+	return int64(math.Round(v * 100))
+}
+
+// RUB — сумма в рублях для показа: «147» или «147.50».
+func RUB(minor int64) string {
+	if minor%100 == 0 {
+		return strconv.FormatInt(minor/100, 10)
+	}
+	return fmt.Sprintf("%d.%02d", minor/100, minor%100)
 }
 
 // All возвращает тарифы в порядке показа. Цены берутся из окружения, чтобы

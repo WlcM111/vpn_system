@@ -10,10 +10,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
-	commonkafka "vpn-platform/internal/common/kafka"
 	commonmetrics "vpn-platform/internal/common/metrics"
-	"vpn-platform/internal/common/outbox"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
 )
 
@@ -34,6 +33,8 @@ import (
 //                 состояние или инбаунд): его пользователи отправляются заново;
 //   refresh     — страховка от расхождений, которых по отчётам узла не видно:
 //                 каждая учётка обновляется раз в RefreshInterval, понемногу.
+//                 Только узлам, где повтор не обрывает соединения людей
+//                 (nodeReport.keepsConnections).
 //
 // Узлу без связи команды не повторяются: отправленное ждёт его в Kafka, а
 // повторы только удлинили бы очередь, которую он будет разбирать.
@@ -41,9 +42,14 @@ import (
 // Обратная сторона — доступ, которого быть не должно. Обычный путь отзыва —
 // событие подписки; сверка подбирает то, что событием не закрылось:
 //   - включённые учётки людей без действующей подписки;
+//   - включённые учётки отключённых устройств;
 //   - ключи в списках узлов, которым не соответствует выданный доступ: людей
-//     без подписки, людей, которых нет в базе, и ключи на узлах, убранных из
-//     vpn_servers (при окончании доступа отозвать их было бы некому).
+//     без подписки, людей, которых нет в базе, отключённых устройств и ключи на
+//     узлах, убранных из vpn_servers (при окончании доступа отозвать их было бы
+//     некому).
+//
+// Всё сравнивается по устройствам: у каждого свой ключ на каждом сервере, и
+// чинится ровно тот, что разошёлся.
 // ============================================================================
 
 // ReconcileConfig — настройки сверки узлов. Нулевые значения заменяются
@@ -84,6 +90,8 @@ const (
 	// подписки, прежде чем отзывать из сверки.
 	closedAccessSettle = 10 * time.Minute
 	closedAccessBatch  = 500
+	// lostDeviceSettle — то же после отключения устройства.
+	lostDeviceSettle = 2 * time.Minute
 	// strayConfirmPasses — ключ снимается, если признан лишним столько
 	// проходов подряд: правка серверов в базе и отзыв, который ещё в пути, не
 	// должны приводить к преждевременному снятию.
@@ -193,6 +201,8 @@ type reconcileResult struct {
 	Sent map[string]int
 	// Closed — людей без подписки, чьи учётки выключены этим проходом.
 	Closed int
+	// Devices — людей, у которых сняты ключи отключённых устройств.
+	Devices int
 	// Strays — отозвано лишних ключей.
 	Strays int
 	// Failed — людей, которых обработать не удалось: следующий проход повторит.
@@ -218,10 +228,10 @@ func (r *reconciler) pass(ctx context.Context) {
 	for _, n := range res.Sent {
 		sent += n
 	}
-	if sent > 0 || res.Closed > 0 || res.Strays > 0 || res.Failed > 0 {
+	if sent > 0 || res.Closed > 0 || res.Devices > 0 || res.Strays > 0 || res.Failed > 0 {
 		slog.Info("[reconcile] pass done",
 			"sent", sent, "reasons", fmt.Sprint(res.Sent),
-			"closed", res.Closed, "strays", res.Strays, "failed", res.Failed,
+			"closed", res.Closed, "devices", res.Devices, "strays", res.Strays, "failed", res.Failed,
 			"took", time.Since(started).Round(time.Millisecond).String())
 	}
 }
@@ -232,7 +242,9 @@ func (r *reconciler) reconcile(ctx context.Context) reconcileResult {
 		name string
 		run  func(context.Context, *reconcileResult) error
 	}{
+		{"import shared keys", r.importShared},
 		{"revoke closed accesses", r.revokeClosed},
+		{"revoke lost devices", r.revokeLostDevices},
 		{"revoke stray keys", r.revokeStrays},
 		{"sync active accesses", r.syncActive},
 	} {
@@ -259,31 +271,26 @@ const (
 	reasonNodeLost    = "node_lost"
 	reasonRefresh     = "refresh"
 	reasonClosed      = "closed"
+	reasonDevice      = "device"
 	reasonStray       = "stray"
 )
 
 // reconcileSnapshot — всё, что нужно для решения, прочитанное один раз за
 // проход.
 type reconcileSnapshot struct {
-	now       time.Time
-	items     []PoolItem
-	servers   map[string][]ServerLoad
-	endpoints transportEndpoints
-	nodes     map[string]nodeReport
-	keys      map[string]nodeKeyList
+	*catalog
+	now   time.Time
+	nodes map[string]nodeReport
+	keys  map[string]nodeKeyList
 }
 
 func (r *reconciler) loadSnapshot(ctx context.Context) (*reconcileSnapshot, error) {
 	repo := r.svc.repo
 	snap := &reconcileSnapshot{now: time.Now().UTC()}
 	var err error
-	if snap.items, err = repo.ListEnabledPoolItems(ctx); err != nil {
-		return nil, err
-	}
-	if snap.servers, err = repo.LoadServersByCountry(ctx); err != nil {
-		return nil, err
-	}
-	if snap.endpoints, err = r.svc.loadTransportEndpointsStrict(ctx); err != nil {
+	// Каталог — свежий: сверка для того и нужна, чтобы заметить правку серверов,
+	// и отправка должна строиться по тому же снимку, что и сравнение.
+	if snap.catalog, err = r.svc.reloadCatalog(ctx); err != nil {
 		return nil, err
 	}
 	if snap.nodes, err = repo.ListNodeReports(ctx); err != nil {
@@ -302,88 +309,85 @@ func (snap *reconcileSnapshot) nodeOnline(nodeID string, ttl time.Duration) bool
 	return ok && rep.HeartbeatAt != nil && snap.now.Sub(*rep.HeartbeatAt) <= ttl
 }
 
-// userPlan — каким узлам отправить пользователя и почему.
+// userPlan — какие ключи пользователя отправить и почему.
 type userPlan struct {
 	TelegramID int64
-	Nodes      map[string]string // node_id → причина
+	Targets    map[syncTarget]string // ключ → причина
 }
 
-func (p *userPlan) add(nodeID, reason string) {
-	if p.Nodes == nil {
-		p.Nodes = make(map[string]string, 2)
+func (p *userPlan) add(target syncTarget, reason string) {
+	if p.Targets == nil {
+		p.Targets = make(map[syncTarget]string, 2)
 	}
-	if _, ok := p.Nodes[nodeID]; !ok {
-		p.Nodes[nodeID] = reason
+	if _, ok := p.Targets[target]; !ok {
+		p.Targets[target] = reason
 	}
 }
 
 // userCheck — результат сравнения одного пользователя.
 type userCheck struct {
 	plan userPlan
-	// refresh — узлы, где подошёл срок планового обновления.
-	refresh []string
+	// refresh — ключи, которым подошёл срок планового обновления.
+	refresh []syncTarget
 	// confirmed — узел → сколько профилей пользователя он подтвердил раньше
-	// своего последнего heartbeat.
+	// своего последнего heartbeat, и чьи это ключи.
 	confirmed map[string]int
+	held      map[string][]syncTarget
 	// lost — узлы, где ключа нет, хотя он должен быть (для метрики).
 	lost []string
 	// noItems — для пользователя не нашлось ни одного сервера.
 	noItems bool
 }
 
-// checkUser сравнивает желаемое состояние пользователя с отправленным,
+// checkUser сравнивает желаемое состояние устройств пользователя с отправленным,
 // подтверждённым и фактическим. Чистая функция: все данные в аргументах.
-func (r *reconciler) checkUser(snap *reconcileSnapshot, access *AccessState, creds []credentialSyncState, exhausted map[string]struct{}) userCheck {
+func (r *reconciler) checkUser(snap *reconcileSnapshot, access *AccessState, keys *accountKeys, exhausted map[string]struct{}) userCheck {
 	out := userCheck{plan: userPlan{TelegramID: access.TelegramID}}
-
-	byItem := make(map[string]*credentialSyncState, len(creds))
-	for i := range creds {
-		byItem[creds[i].ItemKey] = &creds[i]
+	if keys == nil || len(keys.Devices) == 0 {
+		return out // подписка ещё не добавлена ни на одно устройство
 	}
-	sticky := func(itemKey string) string {
-		if c, ok := byItem[itemKey]; ok && c.Enabled {
-			return c.ServerKey
-		}
-		return ""
-	}
-
-	items := r.svc.pickItems(snap.items, snap.servers, access.Status, sticky, snap.now)
+	items := r.svc.pickItems(snap.items, snap.servers, access.Status, keys.server, snap.now)
 	out.noItems = len(items) == 0
-	feed := make([]FeedItem, 0, len(items))
-	for _, item := range items {
-		c, ok := byItem[item.ItemKey]
-		if !ok || !c.Enabled || c.ServerKey != item.ServerKey || c.NodeID != item.NodeID || c.InboundTag != item.InboundTag {
-			out.plan.add(item.NodeID, reasonCredentials)
-			continue
-		}
-		feed = append(feed, FeedItem{PoolItem: item, Credential: c.UserCredential})
-	}
 
-	for _, target := range r.svc.buildNodeTargets(access, feed, snap.endpoints, exhausted) {
-		states := make([]*credentialSyncState, 0, len(target.ItemKeys))
-		for _, key := range target.ItemKeys {
-			states = append(states, byItem[key])
-		}
-		reason, lost := r.checkTarget(snap, access, target, states)
-		switch reason {
-		case "":
-		case reasonRefresh:
-			out.refresh = append(out.refresh, target.NodeID)
-		default:
-			out.plan.add(target.NodeID, reason)
-		}
-		if lost {
-			out.lost = append(out.lost, target.NodeID)
-		}
-		// В расчёт «сколько профилей должен держать узел» идут только те, кого
-		// он подтвердил до своего последнего heartbeat: остальных он может
-		// ещё не успеть применить.
-		if reason != reasonChanged && snap.nodeOnline(target.NodeID, r.svc.cfg.NodeHeartbeatTTL) &&
-			confirmedBefore(states, access.AccessRev, snap.nodes[target.NodeID].HeartbeatAt.Add(-time.Minute)) {
-			if out.confirmed == nil {
-				out.confirmed = make(map[string]int, 2)
+	for _, deviceID := range keys.Devices {
+		feed := make([]FeedItem, 0, len(items))
+		for _, item := range items {
+			c := keys.Creds[credentialKey{deviceID, item.ItemKey}]
+			if !c.issued(item) {
+				out.plan.add(syncTarget{item.NodeID, deviceID}, reasonCredentials)
+				continue
 			}
-			out.confirmed[target.NodeID] += len(target.Profiles)
+			feed = append(feed, FeedItem{PoolItem: item, Credential: c.UserCredential})
+		}
+		for _, target := range r.svc.buildNodeTargets(access, feed, snap.endpoints, exhausted) {
+			states := make([]*credentialSyncState, 0, len(target.ItemKeys))
+			for _, key := range target.ItemKeys {
+				states = append(states, keys.Creds[credentialKey{deviceID, key}])
+			}
+			key := syncTarget{target.NodeID, deviceID}
+			reason, lost := r.checkTarget(snap, access, target, states)
+			switch reason {
+			case "":
+			case reasonRefresh:
+				out.refresh = append(out.refresh, key)
+			default:
+				out.plan.add(key, reason)
+			}
+			if lost {
+				out.lost = append(out.lost, target.NodeID)
+			}
+			// В расчёт «сколько профилей должен держать узел» идут только те,
+			// кого он подтвердил до своего последнего heartbeat: остальных он
+			// может ещё не успеть применить.
+			if reason != reasonChanged && snap.nodeOnline(target.NodeID, r.svc.cfg.NodeHeartbeatTTL) &&
+				confirmedBefore(states, access.AccessRev, snap.nodes[target.NodeID].HeartbeatAt.Add(-time.Minute)) {
+				if out.confirmed == nil {
+					out.confirmed = make(map[string]int, 2)
+					out.held = make(map[string][]syncTarget, 2)
+				}
+				out.confirmed[target.NodeID] += len(target.Profiles)
+				out.held[target.NodeID] = append(out.held[target.NodeID], key)
+			}
 		}
 	}
 	return out
@@ -410,16 +414,25 @@ func (r *reconciler) checkTarget(snap *reconcileSnapshot, access *AccessState, t
 	if !confirmed(states, access.AccessRev) {
 		return reasonUnconfirmed, true
 	}
-	if list, ok := snap.keys[target.NodeID]; ok {
-		if _, present := list.Users[access.TelegramID]; !present &&
-			confirmedBefore(states, access.AccessRev, list.ListedAt.Add(-nodeListLag)) {
-			return reasonMissing, true
-		}
+	if list, ok := snap.keys[target.NodeID]; ok && !list.holds(states) &&
+		confirmedBefore(states, access.AccessRev, list.ListedAt.Add(-nodeListLag)) {
+		return reasonMissing, true
 	}
-	if lastSent == nil || snap.now.Sub(*lastSent) >= r.cfg.RefreshInterval {
+	if snap.nodes[target.NodeID].keepsConnections() &&
+		(lastSent == nil || snap.now.Sub(*lastSent) >= r.cfg.RefreshInterval) {
 		return reasonRefresh, false
 	}
 	return "", false
+}
+
+// holds — все ключи устройства есть в списке узла.
+func (l nodeKeyList) holds(states []*credentialSyncState) bool {
+	for _, c := range states {
+		if _, ok := l.Emails[c.Email]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // confirmed — узел подтвердил последнюю отправленную команду.
@@ -476,7 +489,7 @@ func (r *reconciler) syncActive(ctx context.Context, res *reconcileResult) error
 			res.Failed++
 			slog.Warn("[reconcile] sync failed", "telegram_id", p.TelegramID, "err", err)
 		} else if sent {
-			for _, reason := range p.Nodes {
+			for _, reason := range p.Targets {
 				res.Sent[reason]++
 				commonmetrics.ReconcileCommandsTotal.WithLabelValues(reason).Inc()
 			}
@@ -519,7 +532,7 @@ func (r *reconciler) planActive(ctx context.Context, snap *reconcileSnapshot) (p
 		}
 		after = ids[len(ids)-1] // keyset-пагинация
 
-		creds, err := r.svc.repo.ListCredentialSyncStates(ctx, ids)
+		keys, err := r.svc.repo.ListAccountKeys(ctx, ids)
 		if err != nil {
 			return nil, false, err
 		}
@@ -531,7 +544,7 @@ func (r *reconciler) planActive(ctx context.Context, snap *reconcileSnapshot) (p
 		}
 		for i := range accesses {
 			tg := accesses[i].TelegramID
-			c := r.checkUser(snap, &accesses[i], creds[tg], exhausted[tg])
+			c := r.checkUser(snap, &accesses[i], keys[tg], exhausted[tg])
 			if c.noItems {
 				withoutItems++
 			}
@@ -570,18 +583,20 @@ func (r *reconciler) planActive(ctx context.Context, snap *reconcileSnapshot) (p
 	refreshLeft := r.refreshLimit(len(checks))
 	for i := range checks {
 		c := &checks[i]
-		for node := range c.confirmed {
+		for node, held := range c.held {
 			if _, ok := lostNodes[node]; ok {
-				c.plan.add(node, reasonNodeLost)
+				for _, key := range held {
+					c.plan.add(key, reasonNodeLost)
+				}
 			}
 		}
 		if len(c.refresh) > 0 && refreshLeft > 0 {
 			refreshLeft--
-			for _, node := range c.refresh {
-				c.plan.add(node, reasonRefresh)
+			for _, key := range c.refresh {
+				c.plan.add(key, reasonRefresh)
 			}
 		}
-		if len(c.plan.Nodes) > 0 {
+		if len(c.plan.Targets) > 0 {
 			plans = append(plans, c.plan)
 		}
 	}
@@ -630,7 +645,7 @@ func (r *reconciler) trackShortage(node string, expected, applied int, now time.
 	return true, major
 }
 
-// reconcileSyncUser отправляет пользователя узлам из плана. Доступ
+// reconcileSyncUser отправляет ключи из плана. Доступ
 // перечитывается под блокировкой: между сравнением и отправкой подписка могла
 // закончиться, и тогда включать учётку обратно нельзя. false — доступа уже нет.
 func (s *Service) reconcileSyncUser(ctx context.Context, plan *userPlan) (bool, error) {
@@ -647,11 +662,11 @@ func (s *Service) reconcileSyncUser(ctx context.Context, plan *userPlan) (bool, 
 	if err != nil || access == nil {
 		return false, err
 	}
-	nodes := make(map[string]struct{}, len(plan.Nodes))
-	for node := range plan.Nodes {
-		nodes[node] = struct{}{}
+	force := make(map[syncTarget]struct{}, len(plan.Targets))
+	for key := range plan.Targets {
+		force[key] = struct{}{}
 	}
-	if _, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access, nodes); err != nil {
+	if _, err := s.syncAccountTx(ctx, tx, access, force); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -670,6 +685,55 @@ var errTooManyUnknown = errors.New("too many unknown users, refusing to revoke")
 
 // unknownLimit — сколько неизвестных людей допустимо отозвать из total.
 func unknownLimit(total int) int { return max(10, total/10) }
+
+// importShared подхватывает людей, которых прежняя версия завела после отката.
+func (r *reconciler) importShared(ctx context.Context, _ *reconcileResult) error {
+	n, err := r.svc.repo.ImportSharedKeys(ctx)
+	if n > 0 {
+		slog.Info("[reconcile] shared keys imported", "keys", n)
+	}
+	return err
+}
+
+// revokeLostDevices снимает ключи отключённых устройств, о которых не дошло
+// событие subscription.devices_changed.
+func (r *reconciler) revokeLostDevices(ctx context.Context, res *reconcileResult) error {
+	if r.svc.producer == nil {
+		return nil
+	}
+	ids, err := r.svc.repo.ListLostDeviceAccounts(ctx, lostDeviceSettle, closedAccessBatch)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var keys int
+		err := pgx.BeginFunc(ctx, r.svc.repo.pool, func(tx pgx.Tx) error {
+			if err := r.svc.repo.LockUserAccessTx(ctx, tx, id); err != nil {
+				return err
+			}
+			rev, err := r.svc.repo.AccountCredentialsRevTx(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			keys, err = r.svc.revokeLostDevicesTx(ctx, tx, id, rev, "reconcile_device")
+			return err
+		})
+		if err != nil {
+			res.Failed++
+			slog.Warn("[reconcile] revoke lost devices failed", "telegram_id", id, "err", err)
+			continue
+		}
+		if keys > 0 {
+			res.Devices++
+			commonmetrics.ReconcileCommandsTotal.WithLabelValues(reasonDevice).Inc()
+			slog.Warn("[reconcile] device was disconnected without a revoke, revoked now", "telegram_id", id, "keys", keys)
+		}
+	}
+	return nil
+}
 
 // revokeClosed отзывает доступ у людей без подписки, чьи учётки остались
 // включёнными: событие о закрытии не дошло.
@@ -738,11 +802,11 @@ func (s *Service) revokeClosedUser(ctx context.Context, telegramID int64) (bool,
 	}
 	if state != nil {
 		projection := &AccessState{TelegramID: telegramID, Status: "expired", AccessUntil: state.AccessUntil, AccessRev: rev, CountryCode: "ALL"}
-		if err := s.repo.UpsertAccessProjectionTx(ctx, tx, projection, "reconcile.closed", time.Now().UTC()); err != nil {
+		if _, err := s.repo.UpsertAccessProjectionTx(ctx, tx, projection, "reconcile.closed", time.Now().UTC()); err != nil {
 			return false, err
 		}
 	}
-	if err := s.publishRevokeCommands(ctx, tx, telegramID, rev, "reconcile_closed"); err != nil {
+	if err := s.revokeAccountTx(ctx, tx, telegramID, rev, "reconcile_closed"); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -782,7 +846,7 @@ func (r *reconciler) revokeStrays(ctx context.Context, res *reconcileResult) err
 		commonmetrics.NodeKeysStray.WithLabelValues(node).Set(float64(byNode[node]))
 	}
 	for node, n := range unknown {
-		if total := len(lists[node].Users); n > unknownLimit(total) {
+		if total := lists[node].Accounts; n > unknownLimit(total) {
 			slog.Error("[reconcile] unknown keys on node", "node_id", node, "unknown", n, "total", total, "err", errTooManyUnknown)
 		}
 	}
@@ -796,7 +860,7 @@ func (r *reconciler) revokeStrays(ctx context.Context, res *reconcileResult) err
 		if seen[k.strayKey] < strayConfirmPasses {
 			continue
 		}
-		if k.Kind == strayUnknown && unknown[k.NodeID] > unknownLimit(len(lists[k.NodeID].Users)) {
+		if k.Kind == strayUnknown && unknown[k.NodeID] > unknownLimit(lists[k.NodeID].Accounts) {
 			continue
 		}
 		done, err := r.svc.revokeStrayKey(ctx, k.strayKey)
@@ -817,9 +881,11 @@ func (r *reconciler) revokeStrays(ctx context.Context, res *reconcileResult) err
 	return nil
 }
 
-// revokeStrayKey отправляет узлу отзыв одного лишнего ключа. Список профилей
-// пустой: узел сам снимает все профили этого человека, которые держит, —
-// инбаунды убранного узла Центру уже неизвестны. false — ключ уже законен.
+// revokeStrayKey отправляет узлу отзыв лишнего ключа. false — ключ уже законен.
+//
+// Доступа нет — список профилей пустой: узел сам снимает всё, что держит для
+// этого человека, — инбаунды убранного узла Центру уже неизвестны. Отключено
+// одно устройство — перечисляются его профили во всех инбаундах сервера.
 func (s *Service) revokeStrayKey(ctx context.Context, key strayKey) (bool, error) {
 	tx, err := s.repo.pool.Begin(ctx)
 	if err != nil {
@@ -827,33 +893,47 @@ func (s *Service) revokeStrayKey(ctx context.Context, key strayKey) (bool, error
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := s.repo.LockUserAccessTx(ctx, tx, key.TelegramID); err != nil {
+	accountID, err := s.repo.in(tx).EffectiveAccount(ctx, key.TelegramID)
+	if err != nil {
 		return false, err
 	}
-	kind, rev, err := s.repo.ClassifyNodeKeyTx(ctx, tx, key)
-	if err != nil || kind == "" {
+	if err := s.repo.LockUserAccessTx(ctx, tx, accountID); err != nil {
 		return false, err
 	}
-	if kind == strayUnknown {
-		rev = strayUnknownRev
+	row, stray, err := s.repo.ClassifyNodeKeyTx(ctx, tx, key, nodeListMaxAge)
+	if err != nil || !stray {
+		return false, err
+	}
+	if row.Kind == strayUnknown {
+		row.Rev = strayUnknownRev
 	}
 	cmd := kafkacontracts.NodeRevokeUserCommand{
 		Type:       kafkacontracts.VPNCommandNodeRevokeUser,
 		CommandID:  uuid.NewString(),
 		NodeID:     key.NodeID,
 		TelegramID: key.TelegramID,
-		AccessRev:  rev,
-		Reason:     "reconcile_" + string(kind),
+		AccessRev:  row.Rev,
+		Reason:     "reconcile_" + string(row.Kind),
 		CreatedAt:  time.Now().UTC(),
 	}
-	if err := outbox.AddTx(ctx, tx, outbox.Event{
-		AggregateType: "vpn-command",
-		AggregateID:   key.NodeID,
-		Topic:         commonkafka.TopicVPNCommands,
-		MessageKey:    key.NodeID,
-		EventType:     string(cmd.Type),
-		Payload:       &cmd,
-	}); err != nil {
+	if row.Kind == strayDeviceOff {
+		cat, err := s.catalog(ctx, s.repo.in(tx))
+		if err != nil {
+			return false, err
+		}
+		places, err := s.repo.in(tx).ListNodeInbounds(ctx, key.NodeID, key.Email)
+		if err != nil {
+			return false, err
+		}
+		cmd.Scope = kafkacontracts.RevokeScopeListedProfiles
+		for _, c := range places {
+			cmd.Profiles = append(cmd.Profiles, s.keyProfiles(cat, &credentialSyncState{UserCredential: c})...)
+		}
+		if len(cmd.Profiles) == 0 {
+			return false, nil
+		}
+	}
+	if err := addNodeCommandTx(ctx, tx, key.NodeID, string(cmd.Type), &cmd); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {

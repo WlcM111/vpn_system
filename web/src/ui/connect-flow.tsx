@@ -5,8 +5,8 @@ import { type ApiError, api, asApiError } from "../lib/api.ts";
 import { currentPlatform, isPhone } from "../lib/device.ts";
 import { moment } from "../lib/format.ts";
 import { stash, usePolling } from "../lib/hooks.ts";
-import type { ConnectLink, Offer, PlatformId, SiteConfig, VpnApp } from "../lib/types.ts";
-import { Button, ButtonOut, CopyButton, More, Notice, Qr, Skeleton } from "./controls.tsx";
+import type { ConnectLink, Offer, PlatformId, RecentDevice, SiteConfig, VpnApp } from "../lib/types.ts";
+import { Button, ButtonLink, ButtonOut, CopyButton, More, Notice, Qr, Skeleton } from "./controls.tsx";
 import { Icon } from "./icons.tsx";
 
 /**
@@ -479,11 +479,14 @@ function Manual({ app, link }: { app: VpnApp; link: ConnectLink }) {
 
 /**
  * Проверка подключения. Нажатие кнопки ничего не доказывает, поэтому успех —
- * только когда сервер увидел трафик или вход после нажатия.
+ * только когда сервер увидел трафик или вход после нажатия. Раньше этого видно,
+ * что приложение получило подписку — или почему не получило.
  */
 function Verify({ ticket }: { ticket?: string }) {
-  const [since, setSince] = useState<string>();
+  const started = useRef(Date.now());
+  const [asked, setAsked] = useState(false);
   const [seen, setSeen] = useState<string>();
+  const [device, setDevice] = useState<RecentDevice>();
   const [late, setLate] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   // Результат может оказаться ниже края экрана: человек вернулся из приложения.
@@ -492,22 +495,26 @@ function Verify({ ticket }: { ticket?: string }) {
     // Без фигурных скобок React принял бы ответ за функцию очистки: в новых
     // браузерах scrollIntoView возвращает Promise.
     box.current?.scrollIntoView({ block: "nearest" });
-  }, [seen, late]);
+  }, [seen, late, device?.status]);
 
   usePolling(
     async () => {
-      const status = await api<{ seen?: string | null; now: string }>("connect/status", ticket ? { ticket } : {});
-      if (!since) {
-        setSince(status.now);
-        return false;
-      }
-      if (status.seen && Date.parse(status.seen) > Date.parse(since)) {
+      const status = await api<{ seen?: string | null; device?: RecentDevice | null; now: string }>(
+        "connect/status",
+        ticket ? { ticket } : {},
+      );
+      setAsked(true);
+      // Момент нажатия по часам сервера. На телефоне приложение получает подписку,
+      // пока эта страница скрыта: отсчёт от первого ответа её бы пропустил.
+      const since = started.current + Date.parse(status.now) - Date.now() - 2000;
+      if (status.device && Date.parse(status.device.at) > since) setDevice(status.device);
+      if (status.seen && Date.parse(status.seen) > since) {
         setSeen(status.seen);
         return true;
       }
       return false;
     },
-    since ? 5000 : 200,
+    asked ? 5000 : 200,
     !seen,
   );
   useEffect(() => {
@@ -521,17 +528,45 @@ function Verify({ ticket }: { ticket?: string }) {
         <Notice tone="good" title="VPN работает">
           Сервер увидел ваше подключение {moment(seen)}.
         </Notice>
+      ) : device && device.status !== "active" ? (
+        <Refused device={device} />
       ) : late ? (
         <Notice title="Подключения пока не видно">
           Проверьте, что в приложении выбран сервер и VPN включён, и откройте любой сайт. Не получается&nbsp;—{" "}
           <Link to="/help">напишите нам</Link>, поможем.
         </Notice>
       ) : (
-        <Notice tone="wait" title="Ждём подключения">
+        <Notice tone="wait" title={device ? `Подписка добавлена: ${device.name}` : "Ждём подключения"}>
           Включите VPN в приложении и откройте любой сайт. Серверы сообщают о подключениях раз в минуту&nbsp;— здесь
           появится отметка.
         </Notice>
       )}
     </div>
+  );
+}
+
+/** Приложение обновило подписку, но доступа этому устройству нет. */
+function Refused({ device }: { device: RecentDevice }) {
+  if (device.reason === "trial_used") {
+    return (
+      <Notice
+        tone="error"
+        title="Пробный период на этом устройстве уже был"
+        action={<ButtonLink to="/app/plans">Выбрать тариф</ButtonLink>}
+      >
+        {device.name} подключится сразу после оплаты.
+      </Notice>
+    );
+  }
+  return (
+    <Notice
+      tone="error"
+      title={device.status === "blocked" ? "Это устройство убрано из подписки" : "Для этого устройства нет места"}
+      action={<ButtonLink to="/app/devices">Открыть «Устройства»</ButtonLink>}
+    >
+      {device.status === "blocked"
+        ? `${device.name}: верните его в разделе «Устройства» и обновите подписку в приложении.`
+        : `${device.name} не подключится, пока все места заняты. Уберите другое устройство или добавьте место.`}
+    </Notice>
   );
 }

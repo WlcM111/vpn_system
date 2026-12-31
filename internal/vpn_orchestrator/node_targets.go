@@ -13,13 +13,15 @@ import (
 )
 
 // ============================================================================
-// Желаемое состояние пользователя на узлах.
+// Желаемое состояние устройства на узлах.
 //
 // buildNodeTargets — единственное место, где из учёток и эндпоинтов получается
-// состав команды узлу. Им пользуются и отправка команд (publishSyncCommands),
-// и сверка (reconcile): сверка сравнивает отпечаток желаемого состояния с
-// отпечатком последней отправленной команды, поэтому оба обязаны считаться
-// одинаково.
+// состав команды узлу. Им пользуются и отправка команд (syncAccountTx), и сверка
+// (reconcile): сверка сравнивает отпечаток желаемого состояния с отпечатком
+// последней отправленной команды, поэтому оба обязаны считаться одинаково.
+//
+// Отпечаток — у устройства, а не у человека: новое устройство не заставляет
+// узел заново применять ключи остальных.
 // ============================================================================
 
 // transportEndpoints — эндпоинты всех транспортов, по которым строятся профили.
@@ -30,66 +32,34 @@ type transportEndpoints struct {
 	hysteria []HysteriaEndpoint
 }
 
-// loadTransportEndpoints берёт эндпоинты ТЕМИ ЖЕ загрузчиками, что и фид
-// подписки: набор inbound'ов, куда регистрируется пользователь, обязан
-// совпадать с набором ссылок, которые он получит. Разъезд здесь = ссылка есть,
-// а UUID на узле не заведён.
-func (s *Service) loadTransportEndpoints(ctx context.Context) transportEndpoints {
-	return transportEndpoints{
-		cdn:      s.loadCDNEndpoints(ctx),
-		xhttp:    s.loadXHTTPEndpoints(ctx),
-		reality:  s.loadRealityEndpoints(ctx),
-		hysteria: s.loadHysteriaEndpoints(ctx),
-	}
-}
-
-// loadTransportEndpointsStrict — то же для сверки, но ошибка чтения
-// возвращается. Для фида пропавший транспорт — допустимая деградация, а сверка
-// по неполному списку решила бы, что настройки изменились, и разослала бы всем
+// loadTransportEndpoints читает эндпоинты всех транспортов. Набор одинаков для
+// ссылок подписки и для профилей на узлах: разъезд здесь = ссылка есть, а UUID
+// на узле не заведён. Ошибка чтения любого возвращается: пропавший из-за сбоя
+// транспорт выглядел бы как изменение настроек, и сверка разослала бы всем
 // урезанный набор профилей.
-func (s *Service) loadTransportEndpointsStrict(ctx context.Context) (transportEndpoints, error) {
+func (r *Repository) loadTransportEndpoints(ctx context.Context) (transportEndpoints, error) {
 	var out transportEndpoints
-	if cdnConfigEnabled() {
-		endpoints, err := s.repo.ListEnabledCDNEndpoints(ctx)
-		if err != nil {
-			return out, err
-		}
-		out.cdn = endpoints
-		if len(out.cdn) == 0 {
-			if envEndpoint, ok := cdnEndpointFromEnv(); ok {
-				out.cdn = []CDNEndpoint{envEndpoint}
-			}
-		}
+	var err error
+	if out.cdn, err = r.loadCDNEndpoints(ctx); err != nil {
+		return out, err
 	}
-	if xhttpConfigEnabled() {
-		endpoints, err := s.repo.ListEnabledXHTTPEndpoints(ctx)
-		if err != nil {
-			return out, err
-		}
-		out.xhttp = endpoints
+	if out.xhttp, err = r.loadXHTTPEndpoints(ctx); err != nil {
+		return out, err
 	}
-	if realityConfigEnabled() {
-		endpoints, err := s.repo.ListEnabledRealityEndpoints(ctx)
-		if err != nil {
-			return out, err
-		}
-		out.reality = endpoints
+	if out.reality, err = r.loadRealityEndpoints(ctx); err != nil {
+		return out, err
 	}
-	if hysteriaConfigEnabled() {
-		rows, err := s.repo.ListHysteriaEndpoints(ctx)
-		if err != nil {
-			return out, err
-		}
-		out.hysteria = hysteriaEndpointsForIssue(rows)
+	if out.hysteria, err = r.loadHysteriaEndpoints(ctx); err != nil {
+		return out, err
 	}
 	return out, nil
 }
 
-// nodeTarget — что один узел должен держать для одного пользователя.
+// nodeTarget — что один узел должен держать для одного устройства.
 type nodeTarget struct {
 	NodeID    string
 	ServerKey string
-	// ItemKeys — пул-айтемы пользователя на этом узле.
+	// ItemKeys — пул-айтемы устройства на этом узле.
 	ItemKeys []string
 	Profiles []kafkacontracts.VPNNodeUserProfile
 	// Hash — отпечаток узла и профилей: меняется, только если узлу
@@ -97,7 +67,7 @@ type nodeTarget struct {
 	Hash string
 }
 
-// buildNodeTargets раскладывает учётки пользователя по узлам и строит профили.
+// buildNodeTargets раскладывает учётки устройства по узлам и строит профили.
 // exhausted — узлы, где CDN-квота исчерпана: CDN-профиль туда не попадает.
 func (s *Service) buildNodeTargets(access *AccessState, feedItems []FeedItem, endpoints transportEndpoints, exhausted map[string]struct{}) []nodeTarget {
 	until := nodeAccessUntil(access)

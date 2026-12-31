@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,11 +16,12 @@ import (
 
 	commonkafka "vpn-platform/internal/common/kafka"
 	commonmetrics "vpn-platform/internal/common/metrics"
-	"vpn-platform/internal/common/outbox"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/devices"
 )
 
 var (
+	// ErrAccessDenied — подписка по ссылке закончилась или отозвана.
 	ErrAccessDenied = errors.New("subscription access is not active")
 	ErrNoPoolItems  = errors.New("no enabled vpn pool items")
 )
@@ -40,6 +42,14 @@ type ServiceConfig struct {
 	// CDNQuota — политика лимита CDN-трафика (20 GB на пользователя на ноду).
 	// Выключенная политика полностью сохраняет прежнее поведение.
 	CDNQuota CDNQuotaPolicy
+
+	// CatalogTTL — сколько живёт снимок серверов и эндпоинтов (catalog.go).
+	// Ноль — читать каждый раз.
+	CatalogTTL time.Duration
+	// KeyWait — сколько ответ новому устройству ждёт, пока узлы примут его ключ:
+	// без этого первое подключение сразу после добавления не удавалось бы.
+	// Ноль — не ждать.
+	KeyWait time.Duration
 }
 
 type Service struct {
@@ -47,6 +57,10 @@ type Service struct {
 	producer  *commonkafka.Producer
 	allocator *Allocator
 	cfg       ServiceConfig
+
+	catalogMu      sync.Mutex
+	cached         *catalog
+	catalogLoading bool
 }
 
 type SubscriptionFeedResult struct {
@@ -61,7 +75,7 @@ type SubscriptionFeedResult struct {
 	Downlink int64
 
 	// CDNNodes — число уникальных узлов, для которых CDN-ссылка реально попала
-	// в этот фид. Приходит из buildGroupedFeedLines, то есть из той же ветки,
+	// в этот фид. Приходит из feed_builder.go, то есть из той же ветки,
 	// что добавляет ссылку.
 	CDNNodes int
 
@@ -111,27 +125,40 @@ func NewService(repo *Repository, producer *commonkafka.Producer, cfg ServiceCon
 	}
 }
 
-func (s *Service) RenderSubscriptionFeedDetailed(ctx context.Context, token string, group clientGroup) (*SubscriptionFeedResult, error) {
-	return s.RenderSubscriptionFeedForClient(ctx, token, group, clientFamilyUnknown)
+// feedClient — кто обновляет подписку.
+type feedClient struct {
+	group  clientGroup
+	family clientFamily
+	device devices.Identity
 }
 
-func (s *Service) RenderSubscriptionFeedForClient(ctx context.Context, token string, group clientGroup, family clientFamily) (*SubscriptionFeedResult, error) {
+// RenderSubscriptionFeed собирает подписку для одного устройства.
+//
+// Ошибки, которые нужно объяснить человеку: ErrAccessNotFound (ссылка не
+// действует), ErrAccessDenied (подписка закончилась) и *deviceRefusal
+// (устройству не положен доступ). Всё остальное — сбой на нашей стороне:
+// приложение должно оставить прежние серверы и повторить позже.
+func (s *Service) RenderSubscriptionFeed(ctx context.Context, token string, client feedClient) (*SubscriptionFeedResult, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
-		return nil, ErrAccessDenied
+		return nil, ErrAccessNotFound
 	}
-
 	access, err := s.repo.GetAccessByToken(ctx, token)
 	if err != nil {
-		if errors.Is(err, ErrAccessNotFound) {
-			return nil, ErrAccessDenied
-		}
-		return nil, ErrAccessDenied
+		return nil, err
 	}
 	if !accessAllowed(access, time.Now().UTC()) {
 		return nil, ErrAccessDenied
 	}
+	feedItems, endpoints, err := s.deviceFeed(ctx, access, client.device)
+	if err != nil {
+		return nil, err
+	}
+	return s.renderFeed(ctx, access, feedItems, endpoints, client)
+}
 
+// renderFeed собирает тело и заголовки подписки из готовых ключей.
+func (s *Service) renderFeed(ctx context.Context, access *AccessState, feedItems []FeedItem, endpoints transportEndpoints, client feedClient) (*SubscriptionFeedResult, error) {
 	// Расход для заголовка Subscription-Userinfo — ТОЛЬКО CDN-трафик за текущий
 	// период квоты. Раньше сюда шёл общий трафик по всем транспортам
 	// (GetUserTraffic), и обычное подключение по VLESS увеличивало цифру,
@@ -145,30 +172,23 @@ func (s *Service) RenderSubscriptionFeedForClient(ctx context.Context, token str
 		slog.Warn("sum cdn usage failed", "telegram_id", access.TelegramID, "err", terr)
 	}
 
-	feedItems, err := s.ensureUserCredentials(ctx, access)
-	if err != nil {
-		return nil, ErrAccessDenied
-	}
-	if len(feedItems) == 0 {
-		return nil, ErrAccessDenied
-	}
-
 	// Строки фида собираются блоками по серверам и с учётом порядка
 	// sort_order и формата фрагментации конкретного клиента.
-	lines, cdnServers, defaultFrag := s.buildGroupedFeedLinesForClient(ctx, feedItems, family)
+	lines, cdnServers, defaultFrag := s.buildGroupedFeedLinesWithEndpointsForClient(
+		feedItems, endpoints.cdn, endpoints.xhttp, endpoints.hysteria, endpoints.reality, client.family)
 	if len(lines) == 0 {
-		return nil, ErrAccessDenied
+		return nil, ErrNoPoolItems
 	}
 
 	// Сплит-роутинг: манифест компилируется под формат клиента.
 	// Fail-open — при любой проблеме строки пустые и всё работает как раньше.
 	xrayB64, happB64 := globalRoutingCache.load()
-	routingB64 := routingHeaderPayload(group, xrayB64)
+	routingB64 := routingHeaderPayload(client.group, xrayB64)
 
 	// Для Happ/Incy роутинг дополнительно кладём в тело подписки deeplink'ом
 	// с авто-активацией (.../onadd/) — так профиль применяется без действий
 	// пользователя. Строки добавляются ДО кодирования тела.
-	lines = append(lines, routingBodyLines(group, happB64)...)
+	lines = append(lines, routingBodyLines(client.group, happB64)...)
 
 	feed := strings.Join(lines, "\n") + "\n"
 	contentType := "text/plain; charset=utf-8"
@@ -182,7 +202,7 @@ func (s *Service) RenderSubscriptionFeedForClient(ctx context.Context, token str
 		Downlink:        trafficDown,
 		CDNNodes:        len(cdnServers),
 		RoutingB64:      routingB64,
-		ClientFamily:    family,
+		ClientFamily:    client.family,
 		DefaultFragment: defaultFrag,
 	}
 
@@ -210,100 +230,6 @@ func accessAllowed(state *AccessState, now time.Time) bool {
 	default:
 		return false
 	}
-}
-
-// ensureUserCredentialsAndSyncTx приводит учётки пользователя к желаемому
-// составу и отправляет команды его узлам. onlyNodes ограничивает отправку
-// перечисленными узлами (reconcile чинит только разошедшиеся); nil — все узлы.
-func (s *Service) ensureUserCredentialsAndSyncTx(ctx context.Context, tx pgx.Tx, access *AccessState, onlyNodes map[string]struct{}) ([]FeedItem, error) {
-	items, err := s.selectBalancedItemsForAccess(ctx, access)
-	if err != nil {
-		return nil, err
-	}
-
-	feedItems, err := s.repo.EnsureCredentialsForItemsTx(ctx, tx, access.TelegramID, access.AccessRev, items)
-	if err != nil {
-		return nil, err
-	}
-
-	// C1: публикация команд синхронизации — в той же транзакции. Ошибку публикации
-	// теперь ВОЗВРАЩАЕМ (а не только логируем): при провале вся транзакция
-	// откатывается, сообщение переобработается — так outbox-команда не потеряется.
-	if err := s.publishSyncCommands(ctx, tx, access, feedItems, onlyNodes); err != nil {
-		return nil, fmt.Errorf("publish sync commands tg=%d: %w", access.TelegramID, err)
-	}
-	return feedItems, nil
-}
-
-// ensureUserCredentialsAndSync — обёртка над Tx-версией для вызовов ВНЕ инбокс-
-// транзакции (admin HTTP): открывает собственную транзакцию, делегирует в
-// ...Tx, коммитит. Так C1-атомарность (креды + outbox-команда) сохраняется и
-// для этого пути. Reconcile ведёт свою транзакцию — см. reconcileSyncUser.
-func (s *Service) ensureUserCredentialsAndSync(ctx context.Context, access *AccessState) ([]FeedItem, error) {
-	tx, err := s.repo.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	feedItems, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit tx: %w", err)
-	}
-	return feedItems, nil
-}
-
-func (s *Service) ensureUserCredentials(ctx context.Context, access *AccessState) ([]FeedItem, error) {
-	items, err := s.selectBalancedItemsForAccess(ctx, access)
-	if err != nil {
-		return nil, err
-	}
-	return s.repo.EnsureCredentialsForItems(ctx, access.TelegramID, access.AccessRev, items)
-}
-
-// selectBalancedItemsForAccess загружает пул-айтемы и метрики нод и выбирает
-// профили пользователя (см. pickItems).
-func (s *Service) selectBalancedItemsForAccess(ctx context.Context, access *AccessState) ([]PoolItem, error) {
-	items, err := s.repo.ListEnabledPoolItems(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(items) == 0 {
-		return nil, ErrNoPoolItems
-	}
-
-	servers, err := s.repo.LoadServersByCountry(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	var telegramID int64
-	status := ""
-	if access != nil {
-		telegramID = access.TelegramID
-		status = access.Status
-	}
-
-	sticky := func(itemKey string) string {
-		if telegramID == 0 {
-			return ""
-		}
-		sk, err := s.repo.GetUserServerForItem(ctx, telegramID, itemKey)
-		if err != nil {
-			return ""
-		}
-		return sk
-	}
-
-	selected := s.pickItems(items, servers, status, sticky, time.Now().UTC())
-	if len(selected) == 0 {
-		return nil, ErrNoPoolItems
-	}
-	return selected, nil
 }
 
 // pickItems выбирает профили пользователя из уже загруженных данных — одно
@@ -365,8 +291,8 @@ func buildCDNProfile(base kafkacontracts.VPNNodeUserProfile, serverKey string, c
 // (base) плюс профили эндпоинтов этого сервера — Reality, XHTTP и CDN
 // (Optional=true). Какие профили есть у сервера, определяют только его
 // эндпоинты в БД; в коде нет ни списка транспортов, ни тегов инбаундов.
-// Дедуп по (inbound_tag|email). Единый источник логики для publishSyncCommands
-// и publishRevokeCommands (IM-2).
+// Дедуп по (inbound_tag|email). Единый источник логики для выдачи и отзыва
+// (IM-2).
 //
 // Основной профиль совпадает с профилем эндпоинта, когда инбаунд сервера по
 // умолчанию — инбаунд этого эндпоинта (обычно Reality). Тогда остаётся одна
@@ -462,135 +388,28 @@ func (s *Service) buildUserProfilesWithHysteria(base kafkacontracts.VPNNodeUserP
 	return out
 }
 
-// publishSyncCommands отправляет узлам пользователя его профили и запоминает,
-// что именно отправлено (см. nodeTarget.Hash): по этой отметке reconcile не
-// повторяет команду, пока ничего не изменилось. onlyNodes ограничивает
-// отправку перечисленными узлами; nil — все узлы пользователя.
-func (s *Service) publishSyncCommands(ctx context.Context, tx pgx.Tx, access *AccessState, feedItems []FeedItem, onlyNodes map[string]struct{}) error {
-	if s.producer == nil {
-		return nil
-	}
-
-	// Узлы, где CDN-квота пользователя исчерпана: их CDN-профиль в желаемое
-	// состояние не попадает, поэтому reconcile не возвращает отключённый доступ.
-	// Ошибка чтения не должна ронять выдачу основного доступа — тогда просто
-	// работаем как раньше (fail-open по КВОТЕ, не по доступу).
-	exhausted := map[string]struct{}{}
-	if s.cfg.CDNQuota.Enabled && s.cfg.CDNQuota.Enforce {
-		if got, err := s.repo.ExhaustedNodesForUser(ctx, access.TelegramID); err == nil {
-			exhausted = got
-		} else {
-			slog.Warn("cdn quota: read exhausted nodes failed", "telegram_id", access.TelegramID, "err", err)
-		}
-	}
-
-	for _, target := range s.buildNodeTargets(access, feedItems, s.loadTransportEndpoints(ctx), exhausted) {
-		if onlyNodes != nil {
-			if _, ok := onlyNodes[target.NodeID]; !ok {
-				continue
-			}
-		}
-		cmd := kafkacontracts.NodeSyncUserCommand{
-			Type:        kafkacontracts.VPNCommandNodeSyncUser,
-			CommandID:   uuid.NewString(),
-			NodeID:      target.NodeID,
-			ServerKey:   target.ServerKey,
-			TelegramID:  access.TelegramID,
-			AccessRev:   access.AccessRev,
-			AccessUntil: nodeAccessUntil(access),
-			Profiles:    target.Profiles,
-			CreatedAt:   time.Now().UTC(),
-		}
-		if err := outbox.AddTx(ctx, tx, outbox.Event{
-			AggregateType: "vpn-command",
-			AggregateID:   target.NodeID,
-			Topic:         commonkafka.TopicVPNCommands,
-			MessageKey:    target.NodeID,
-			EventType:     string(cmd.Type),
-			Payload:       &cmd,
-		}); err != nil {
-			return err
-		}
-		if err := s.repo.MarkCredentialsSentTx(ctx, tx, access.TelegramID, target.NodeID, target.ItemKeys, target.Hash); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Service) publishRevokeCommands(ctx context.Context, tx pgx.Tx, telegramID int64, accessRev int64, reason string) error {
-	if s.producer == nil {
-		return nil
-	}
-
-	creds, err := s.repo.DisableUserCredentialsTx(ctx, tx, telegramID, accessRev)
-	if err != nil {
-		return err
-	}
-	byNode := make(map[string][]UserCredential)
-	serverByNode := make(map[string]string)
-	for _, cred := range creds {
-		if cred.NodeID == "" {
-			continue
-		}
-		byNode[cred.NodeID] = append(byNode[cred.NodeID], cred)
-		serverByNode[cred.NodeID] = cred.ServerKey
-	}
-
-	// Те же эндпоинты и теми же загрузчиками, что и при выдаче: отзываем доступ
-	// из всех inbound'ов, куда пользователь был заведён, иначе на узле остаётся
-	// активный UUID после потери доступа.
-	endpoints := s.loadTransportEndpoints(ctx)
-
-	for nodeID, nodeCreds := range byNode {
-		profiles := make([]kafkacontracts.VPNNodeUserProfile, 0, len(nodeCreds)*2)
-		for _, cred := range nodeCreds {
-			base := kafkacontracts.VPNNodeUserProfile{
-				ItemKey:    cred.ItemKey,
-				InboundTag: cred.InboundTag,
-				Email:      cred.Email,
-				VLESSUUID:  cred.VLESSUUID,
-			}
-			// Отзыв: CDN-профиль включаем всегда (skipCDN=false) — иначе на узле
-			// осталась бы активная CDN-учётка отозванного пользователя.
-			profiles = append(profiles, s.buildUserProfilesWithHysteria(base, cred.ServerKey, endpoints.cdn, endpoints.xhttp, endpoints.reality, endpoints.hysteria, false)...)
-		}
-
-		cmd := kafkacontracts.NodeRevokeUserCommand{
-			Type:       kafkacontracts.VPNCommandNodeRevokeUser,
-			CommandID:  uuid.NewString(),
-			NodeID:     nodeID,
-			ServerKey:  serverByNode[nodeID],
-			TelegramID: telegramID,
-			AccessRev:  accessRev,
-			Reason:     reason,
-			Profiles:   profiles,
-			CreatedAt:  time.Now().UTC(),
-		}
-		if err := outbox.AddTx(ctx, tx, outbox.Event{
-			AggregateType: "vpn-command",
-			AggregateID:   nodeID,
-			Topic:         commonkafka.TopicVPNCommands,
-			MessageKey:    nodeID,
-			EventType:     string(cmd.Type),
-			Payload:       &cmd,
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
+// ============================================================================
+// События подписки. Событие старше уже применённого пропускается целиком: по
+// нему нельзя ни выдавать, ни отзывать. Раньше отбрасывалась только запись о
+// доступе, а команды узлам уходили, и опоздавшее «доступ закончился» снимало
+// ключи у человека, который только что оплатил.
+// ============================================================================
 
 func (s *Service) ApplyTrialStarted(ctx context.Context, tx pgx.Tx, event *kafkacontracts.SubscriptionTrialStartedEvent) error {
 	if event == nil {
 		return nil
 	}
-	access := &AccessState{TelegramID: event.TelegramID, Status: "trial", AccessUntil: &event.TrialUntil, AccessRev: event.AccessRev, CountryCode: event.Country}
-	if err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), time.Now().UTC()); err != nil {
+	// Пробные дни поверх оплаченного срока доступ не сужают: серверы те же, что
+	// у оплатившего.
+	status := "trial"
+	if event.Status == "active" {
+		status = "active"
+	}
+	access := &AccessState{TelegramID: event.TelegramID, Status: status, AccessUntil: &event.TrialUntil, AccessRev: event.AccessRev, CountryCode: event.Country}
+	if fresh, err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), time.Now().UTC()); err != nil || !fresh {
 		return err
 	}
-	_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access, nil)
-	return err
+	return s.syncEventTx(ctx, tx, access)
 }
 
 func (s *Service) ApplyActivated(ctx context.Context, tx pgx.Tx, event *kafkacontracts.SubscriptionActivatedEvent) error {
@@ -598,7 +417,7 @@ func (s *Service) ApplyActivated(ctx context.Context, tx pgx.Tx, event *kafkacon
 		return nil
 	}
 	access := &AccessState{TelegramID: event.TelegramID, Status: "active", AccessUntil: &event.ActiveUntil, AccessRev: event.AccessRev, CountryCode: event.Country}
-	if err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), event.ActivatedAt); err != nil {
+	if fresh, err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), event.ActivatedAt); err != nil || !fresh {
 		return err
 	}
 	// Сброс CDN-квоты выполняется ДО пересборки desired state: иначе ниже по
@@ -606,8 +425,7 @@ func (s *Service) ApplyActivated(ctx context.Context, tx pgx.Tx, event *kafkacon
 	if err := s.resetCDNQuotaOnPayment(ctx, tx, event.TelegramID, event.PaymentID, event.ActivatedAt); err != nil {
 		return err
 	}
-	_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access, nil)
-	return err
+	return s.syncEventTx(ctx, tx, access)
 }
 
 func (s *Service) ApplyCanceled(ctx context.Context, tx pgx.Tx, event *kafkacontracts.SubscriptionCanceledEvent) error {
@@ -620,14 +438,13 @@ func (s *Service) ApplyCanceled(ctx context.Context, tx pgx.Tx, event *kafkacont
 		status = "active"
 	}
 	access := &AccessState{TelegramID: event.TelegramID, Status: status, AccessUntil: accessUntil, AccessRev: event.AccessRev, CountryCode: "ALL"}
-	if err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), event.CanceledAt); err != nil {
+	if fresh, err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), event.CanceledAt); err != nil || !fresh {
 		return err
 	}
 	if status == "active" {
-		_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access, nil)
-		return err
+		return s.syncEventTx(ctx, tx, access)
 	}
-	return s.publishRevokeCommands(ctx, tx, event.TelegramID, event.AccessRev, "subscription_canceled")
+	return s.revokeAccountTx(ctx, tx, event.TelegramID, event.AccessRev, "subscription_canceled")
 }
 
 func (s *Service) ApplyGraceStarted(ctx context.Context, tx pgx.Tx, event *kafkacontracts.SubscriptionGraceStartedEvent) error {
@@ -635,11 +452,10 @@ func (s *Service) ApplyGraceStarted(ctx context.Context, tx pgx.Tx, event *kafka
 		return nil
 	}
 	access := &AccessState{TelegramID: event.TelegramID, Status: "grace", GraceUntil: &event.GraceUntil, AccessRev: event.AccessRev, CountryCode: "ALL"}
-	if err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), time.Now().UTC()); err != nil {
+	if fresh, err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), time.Now().UTC()); err != nil || !fresh {
 		return err
 	}
-	_, err := s.ensureUserCredentialsAndSyncTx(ctx, tx, access, nil)
-	return err
+	return s.syncEventTx(ctx, tx, access)
 }
 
 func (s *Service) ApplySuspended(ctx context.Context, tx pgx.Tx, event *kafkacontracts.SubscriptionSuspendedEvent) error {
@@ -647,10 +463,10 @@ func (s *Service) ApplySuspended(ctx context.Context, tx pgx.Tx, event *kafkacon
 		return nil
 	}
 	access := &AccessState{TelegramID: event.TelegramID, Status: "expired", AccessUntil: &event.SuspendedAt, AccessRev: event.AccessRev, CountryCode: "ALL"}
-	if err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), event.SuspendedAt); err != nil {
+	if fresh, err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), event.SuspendedAt); err != nil || !fresh {
 		return err
 	}
-	return s.publishRevokeCommands(ctx, tx, event.TelegramID, event.AccessRev, "subscription_suspended")
+	return s.revokeAccountTx(ctx, tx, event.TelegramID, event.AccessRev, "subscription_suspended")
 }
 
 func (s *Service) ApplyNodeHeartbeat(ctx context.Context, tx pgx.Tx, event *kafkacontracts.VPNNodeHeartbeatEvent) error {
@@ -663,19 +479,16 @@ func (s *Service) ApplyNodeHeartbeat(ctx context.Context, tx pgx.Tx, event *kafk
 			UplinkBps:       event.UplinkBps,
 			DownlinkBps:     event.DownlinkBps,
 			AppliedProfiles: event.AppliedUsers,
+			AgentVersion:    event.AgentVersion,
 		})
 }
 
-// ApplyNodeTraffic сохраняет кумулятивный трафик пользователей, присланный узлом.
+// ApplyNodeTraffic учитывает отчёт узла: какие ключи он держит и сколько по ним
+// прошло с прошлого отчёта (key_traffic.go).
 func (s *Service) ApplyNodeTraffic(ctx context.Context, tx pgx.Tx, event *kafkacontracts.VPNNodeTrafficEvent) error {
 	if event == nil || len(event.Items) == 0 {
 		return nil
 	}
-
-	// Трафик хранится ПО УЗЛАМ: у одного пользователя своя учётка на каждой ноде,
-	// и раньше значения разных нод затирали друг друга в одной строке по
-	// telegram_id. Ключ (telegram_id, node_id) убирает конфликт, а суммирование
-	// делается при чтении (Repository.GetUserTraffic).
 	nodeID := event.NodeID
 	if nodeID == "" {
 		nodeID = event.ServerKey
@@ -684,42 +497,55 @@ func (s *Service) ApplyNodeTraffic(ctx context.Context, tx pgx.Tx, event *kafkac
 		slog.Warn("node traffic event without node_id and server_key, skipped")
 		return nil
 	}
+	at := event.CreatedAt
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+
+	// Строка узла заодно служит замком: отчёты одного узла учитываются по
+	// очереди.
+	fresh, err := s.repo.SaveNodeTelemetryTx(ctx, tx, nodeID, event)
+	if err != nil || !fresh {
+		return err
+	}
+	delta, err := s.repo.trafficDeltaTx(ctx, tx, nodeID, event.Items)
+	if err != nil {
+		return err
+	}
+	if err := s.repo.touchDevicesTx(ctx, tx, delta.Devices, at); err != nil {
+		return err
+	}
+	if err := s.repo.saveKeyCountersTx(ctx, tx, nodeID, delta.Counters, at); err != nil {
+		return err
+	}
 
 	// Allowlist CDN-инбаундов строится из серверной конфигурации эндпоинтов.
 	// Никаких догадок по имени: тега нет в списке — трафик не CDN.
 	var cdnInbounds map[string]struct{}
 	if s.cfg.CDNQuota.Enabled {
-		cdnInbounds = cdnInboundAllowlist(s.loadCDNEndpoints(ctx))
+		cat, err := s.catalog(ctx, s.repo.in(tx))
+		if err != nil {
+			return err
+		}
+		cdnInbounds = cdnInboundAllowlist(cat.endpoints.cdn)
 	}
-
-	agg := classifyTrafficItems(event.Items, cdnInbounds)
-	totalUplink, totalDownlink := agg.TotalUplink, agg.TotalDownlink
-	perUser, cdnPerUser := agg.PerUser, agg.CDNPerUser
-
+	agg := classifyTrafficItems(delta.Items, cdnInbounds)
 	for i := 0; i < agg.Unclassified; i++ {
 		commonmetrics.CDNQuotaUnclassifiedTotal.WithLabelValues(nodeID).Inc()
 	}
-
-	// Общий трафик пишем ОДНОЙ строкой на пользователя: у него теперь несколько
-	// учёток на узле (основная + CDN), и раньше вторая строка затирала первую
-	// через GREATEST вместо того, чтобы сложиться. Сумма монотонных счётчиков
-	// монотонна, поэтому GREATEST в апсерте продолжает защищать от повторов.
-	for telegramID, tr := range perUser {
-		if err := s.repo.UpsertUserNodeTrafficTx(ctx, tx, telegramID, nodeID, UserNodeTraffic{
-			Uplink:        tr[0],
-			Downlink:      tr[1],
-			ReportedAt:    event.CreatedAt,
-			LastConnectAt: agg.LastConnect[telegramID],
-		}); err != nil {
+	cdnTotals, err := s.repo.addUserTrafficTx(ctx, tx, nodeID, agg, at)
+	if err != nil {
+		return err
+	}
+	if s.cfg.CDNQuota.Enabled && len(cdnTotals) > 0 {
+		// Расход считается с начала этого отчёта: накопленное раньше, чем
+		// появилась строка квоты, человеку не начисляется.
+		if err := s.repo.EnsureQuotaRowsTx(ctx, tx, nodeID, cdnTotals, agg.CDNPerUser, s.cfg.CDNQuota.LimitBytes, calendarPeriodKey(at), at); err != nil {
 			return err
 		}
-	}
-	if err := s.repo.SaveNodeTelemetryTx(ctx, tx, nodeID, event); err != nil {
-		return err
-	}
-
-	if err := s.applyCDNQuota(ctx, tx, nodeID, event.ServerKey, cdnPerUser, event.CreatedAt); err != nil {
-		return err
+		if err := s.applyCDNQuota(ctx, tx, nodeID, event.ServerKey, cdnTotals, at); err != nil {
+			return err
+		}
 	}
 
 	// Выставляем метрику трафика по узлу. Лейбл service Prometheus добавит сам
@@ -730,9 +556,13 @@ func (s *Service) ApplyNodeTraffic(ctx context.Context, tx pgx.Tx, event *kafkac
 	if serverKey == "" {
 		serverKey = event.NodeID
 	}
+	var totalUplink, totalDownlink int64
+	for _, item := range event.Items {
+		totalUplink += item.Uplink
+		totalDownlink += item.Downlink
+	}
 	commonmetrics.NodeTrafficBytes.WithLabelValues(serverKey, serverKey, "uplink").Set(float64(totalUplink))
 	commonmetrics.NodeTrafficBytes.WithLabelValues(serverKey, serverKey, "downlink").Set(float64(totalDownlink))
-
 	return nil
 }
 
@@ -794,18 +624,21 @@ func (s *Service) applyCDNQuota(
 	return nil
 }
 
-// publishCDNRevoke шлёт узлу команду снять РОВНО CDN-учётку пользователя.
+// publishCDNRevoke шлёт узлу команду снять РОВНО CDN-учётки пользователя.
 // Scope=listed_profiles обязателен: без него агент отзывает пользователя с узла
 // целиком и вместе с CDN унёс бы оплаченный основной доступ.
 func (s *Service) publishCDNRevoke(ctx context.Context, tx pgx.Tx, telegramID int64, nodeID, serverKey, reason string) error {
-	creds, err := s.repo.ListEnabledCredentialsForNodeTx(ctx, tx, telegramID, nodeID)
+	creds, err := s.repo.ListNodeCredentialsTx(ctx, tx, telegramID, nodeID)
 	if err != nil {
 		return err
 	}
 	if len(creds) == 0 {
 		return nil
 	}
-	cdnEndpoints := s.loadCDNEndpoints(ctx)
+	cat, err := s.catalog(ctx, s.repo.in(tx))
+	if err != nil {
+		return err
+	}
 
 	profiles := make([]kafkacontracts.VPNNodeUserProfile, 0, len(creds))
 	maxRev := int64(0)
@@ -819,7 +652,7 @@ func (s *Service) publishCDNRevoke(ctx context.Context, tx pgx.Tx, telegramID in
 			Email:      cred.Email,
 			VLESSUUID:  cred.VLESSUUID,
 		}
-		if cdnProfile, ok := buildCDNProfile(base, cred.ServerKey, cdnEndpoints); ok {
+		if cdnProfile, ok := buildCDNProfile(base, cred.ServerKey, cat.endpoints.cdn); ok {
 			profiles = append(profiles, cdnProfile)
 		}
 	}
@@ -839,14 +672,7 @@ func (s *Service) publishCDNRevoke(ctx context.Context, tx pgx.Tx, telegramID in
 		Profiles:   profiles,
 		CreatedAt:  time.Now().UTC(),
 	}
-	return outbox.AddTx(ctx, tx, outbox.Event{
-		AggregateType: "vpn-command",
-		AggregateID:   nodeID,
-		Topic:         commonkafka.TopicVPNCommands,
-		MessageKey:    nodeID,
-		EventType:     string(cmd.Type),
-		Payload:       &cmd,
-	})
+	return addNodeCommandTx(ctx, tx, nodeID, string(cmd.Type), &cmd)
 }
 
 // resetCDNQuotaOnPayment открывает новый период квоты на всех узлах пользователя
@@ -888,7 +714,7 @@ func (s *Service) ApplyNodeUserSynced(ctx context.Context, tx pgx.Tx, event *kaf
 		return err
 	}
 	if event.Success {
-		return s.repo.MarkCredentialsSyncedTx(ctx, tx, event.TelegramID, event.AccessRev, event.NodeID)
+		return s.repo.MarkCredentialsSyncedTx(ctx, tx, event.NodeID, event.CommandID, event.TelegramID, event.AccessRev)
 	}
 	return nil
 }

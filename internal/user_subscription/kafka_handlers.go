@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"time"
 
@@ -178,16 +177,7 @@ func processSubscriptionMessageOnce(
 	orderID string,
 	handle func(opCtx context.Context) error,
 ) error {
-	messageID := commandID
-	if messageID == "" && paymentID != "" {
-		messageID = paymentID + ":" + eventType
-	}
-	if messageID == "" && orderID != "" {
-		messageID = orderID + ":" + eventType
-	}
-	if messageID == "" {
-		messageID = msg.Topic + ":" + string(msg.Key) + ":" + fmt.Sprint(msg.Partition) + ":" + fmt.Sprint(msg.Offset)
-	}
+	messageID := outbox.MessageID(msg, commandID, paymentID, orderID, eventType)
 
 	// Дедуп берём в отдельной короткой транзакции и коммитим её ТОЛЬКО после
 	// того, как бизнес-обработчик завершился успешно.

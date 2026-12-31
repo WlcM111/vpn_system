@@ -39,7 +39,8 @@ type App struct {
 	publisher jsonPublisher
 	pages     *pages
 	// promo — акция, которая сейчас на страницах; nil — её нет.
-	promo atomic.Pointer[promo.Promo]
+	promo  atomic.Pointer[promo.Promo]
+	visits visitCounter
 }
 
 // New собирает приложение и загружает страницы.
@@ -92,6 +93,11 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("POST /api/access/link", a.api(a.signedIn(a.handleAccessLink)))
 	mux.Handle("POST /api/access/rotate", a.api(a.signedIn(a.handleRotate)))
 	mux.Handle("GET /api/commands/{id}", a.api(a.signedIn(a.handleCommand)))
+	mux.Handle("GET /api/devices", a.api(a.signedIn(a.handleDevices)))
+	mux.Handle("POST /api/devices/disconnect", a.api(a.signedIn(a.handleDeviceDisconnect)))
+	mux.Handle("POST /api/devices/restore", a.api(a.signedIn(a.handleDeviceRestore)))
+	mux.Handle("POST /api/devices/renewal", a.api(a.signedIn(a.handlePlaceRenewal)))
+	mux.Handle("POST /api/devices/checkout", a.api(a.signedIn(a.handlePlaceCheckout)))
 	mux.Handle("POST /api/checkout", a.api(a.signedIn(a.handleCheckout)))
 	mux.Handle("GET /api/checkout/{id}", a.api(a.signedIn(a.handleCheckoutStatus)))
 	mux.Handle("GET /api/history", a.api(a.signedIn(a.handleHistory)))
@@ -101,7 +107,8 @@ func (a *App) Handler() http.Handler {
 		mux.Handle(method+" /api/", a.api(func(*request) (any, error) { return nil, errNotFound }))
 	}
 
-	mux.Handle("GET /", a.pages)
+	mux.HandleFunc("GET /go/bot", a.handleBotLink)
+	mux.Handle("GET /", a.noteSource(a.pages))
 	return observe(a.securityHeaders(a.recoverer(mux)))
 }
 

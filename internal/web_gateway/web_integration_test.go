@@ -129,6 +129,8 @@ func (b *fakeBus) PublishJSON(ctx context.Context, topic, key string, v any) err
 		err = b.subs.HandleReferralAttribute(ctx, cmd)
 	case *kafkacontracts.CreateSubscriptionCheckoutCommand:
 		err = b.bill.HandleCreateSubscriptionCheckout(ctx, cmd)
+	case *kafkacontracts.CreateDeviceCheckoutCommand:
+		err = b.bill.HandleCreateDeviceCheckout(ctx, cmd)
 	default:
 		b.t.Errorf("unexpected command %T", v)
 	}
@@ -1114,37 +1116,101 @@ func TestTrialAbuseRules(t *testing.T) {
 	}
 }
 
-func TestLinkingConflictKeepsBothAccounts(t *testing.T) {
-	s := newStand(t)
-	if err := s.bus.subs.HandleStartTrial(context.Background(), &kafkacontracts.StartTrialCommand{TelegramID: 4004}); err != nil {
-		t.Fatal(err)
+// paidByCard — оплата в боте, уже применённая к подписке.
+func (s *stand) paidByCard(accountID int64, payment string, days int) {
+	s.t.Helper()
+	s.exec(`INSERT INTO payments (idempotence_key, order_id, payment_id, telegram_id, checkout_type, plan_code, duration_days, amount_value, currency, status, provider, channel, paid_at)
+		VALUES ($1, $1, $1, $2, 'subscription_purchase', 'monthly_30d', $3, 89, 'RUB', 'succeeded', 'yookassa', 'bot', now())`, payment, accountID, days)
+	if err := s.bus.subs.HandleBillingPaymentSucceeded(context.Background(), &kafkacontracts.BillingPaymentSucceededEvent{
+		CheckoutType: kafkacontracts.BillingCheckoutTypeSubscription, TelegramID: accountID, OrderID: payment, PaymentID: payment,
+		PlanCode: kafkacontracts.PlanCodeMonthly, DurationDays: days, PaidAt: time.Now(),
+	}); err != nil {
+		s.t.Fatal(err)
 	}
+}
+
+// link привязывает Telegram к аккаунту браузера и возвращает итог.
+func (b *browser) link(p accounts.Profile) reply {
+	b.s.t.Helper()
+	ch := b.must(b.post("/api/link/telegram/start", map[string]any{}), 200)
+	code, err := b.s.bot(ch.str("bot_url"), p)
+	if err != nil {
+		b.s.t.Fatal(err)
+	}
+	return b.must(b.post("/api/auth/verify", map[string]any{"challenge": ch.str("id"), "code": code}), 200)
+}
+
+// Платная подписка у обоих: объединить нельзя, оба остаются как были.
+func TestTwoPaidAccountsAreNotMerged(t *testing.T) {
+	s := newStand(t)
+	s.exec(`INSERT INTO telegram_users (telegram_id, username) VALUES (4004, 'bot_user')`)
+	s.paidByCard(4004, "p-bot", 30)
 	b := s.browser()
 	b.loginEmail("a@example.com")
-	b.must(b.post("/api/trial", map[string]any{}), 200)
 	id := b.accountID()
-	ch := b.must(b.post("/api/link/telegram/start", map[string]any{}), 200)
-	code, err := s.bot(ch.str("bot_url"), accounts.Profile{TelegramID: 4004})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := b.must(b.post("/api/auth/verify", map[string]any{"challenge": ch.str("id"), "code": code}), 200)
-	if r.str("link") != "conflict" || r.body["conflict_id"] == nil {
+	s.paidByCard(id, "p-site", 90)
+	r := b.link(accounts.Profile{TelegramID: 4004})
+	if r.str("link") != "conflict" || r.str("reason") != "both_paid" || r.body["conflict_id"] == nil || r.body["merge"] != nil {
 		t.Fatalf("conflict %s", r.raw)
 	}
-	if b.accountID() != id || b.access()["state"] != "trial" {
+	if b.accountID() != id || b.access()["days_left"] != 90.0 {
 		t.Fatal("the site account changed")
 	}
-	if n := s.count(`SELECT count(*) FROM user_subscriptions WHERE status='trial'`); n != 2 {
+	if n := s.count(`SELECT count(*) FROM user_subscriptions WHERE status='active'`); n != 2 {
 		t.Fatalf("subscriptions %d", n)
-	}
-	// Повтор кода ничего не меняет.
-	if r := b.post("/api/auth/verify", map[string]any{"challenge": ch.str("id"), "code": code}); r.code() != "challenge_gone" {
-		t.Fatalf("repeated code: %s", r.raw)
 	}
 	// Вторую почту или второй Telegram к аккаунту не привязать.
 	if r := b.post("/api/link/email/start", map[string]any{"email": "b@example.com"}); r.code() != "email_exists" {
 		t.Fatalf("second email: %s", r.raw)
+	}
+	// Подписка в боте закончилась — та же привязка теперь проходит.
+	s.exec(`UPDATE user_subscriptions SET expires_at = now() - interval '1 hour', status='expired' WHERE telegram_id=4004`)
+	r = b.link(accounts.Profile{TelegramID: 4004})
+	if r.str("link") != "merged" || b.accountID() != id || b.access()["days_left"] != 90.0 {
+		t.Fatalf("after one of them ended: %s", r.raw)
+	}
+}
+
+// Платная подписка только в боте, на сайте — пробный период: остаётся аккаунт
+// бота, сессия переходит к нему, дни складываются.
+func TestTrialOnTheSiteJoinsThePaidBotAccount(t *testing.T) {
+	s := newStand(t)
+	s.exec(`INSERT INTO telegram_users (telegram_id, username) VALUES (4004, 'bot_user')`)
+	s.paidByCard(4004, "p-bot", 30)
+	b := s.browser()
+	b.loginEmail("a@example.com")
+	b.must(b.post("/api/trial", map[string]any{}), 200)
+	site := b.accountID()
+	order := b.must(b.post("/api/checkout", map[string]any{"plan_code": "monthly_30d"}), 200).str("id")
+
+	r := b.link(accounts.Profile{TelegramID: 4004})
+	m, _ := r.body["merge"].(map[string]any)
+	if r.str("link") != "merged" || m == nil || m["added_days"] != 7.0 || m["trial_dropped"] != false {
+		t.Fatalf("merge %s", r.raw)
+	}
+	if id := b.accountID(); id != 4004 {
+		t.Fatalf("the session belongs to %d", id)
+	}
+	if a := b.access(); a["state"] != "active" || a["days_left"] != 37.0 {
+		t.Fatalf("access %v", a)
+	}
+	// Заказ, начатый до объединения, остался своим, и оплатить его можно.
+	if r := b.must(b.get("/api/checkout/"+order), 200); r.str("state") != "awaiting" {
+		t.Fatalf("order of the merged account: %s", r.raw)
+	}
+	if n := s.count(`SELECT count(*) FROM account_merges WHERE from_account_id=$1 AND to_account_id=4004`, site); n != 1 {
+		t.Fatalf("ledger %d", n)
+	}
+	// Повтор кода ничего не меняет, и входят теперь обоими способами в один аккаунт.
+	for _, login := range []func(*browser){
+		func(x *browser) { x.loginEmail("a@example.com") },
+		func(x *browser) { x.loginTelegram("", accounts.Profile{TelegramID: 4004}) },
+	} {
+		x := s.browser()
+		login(x)
+		if x.accountID() != 4004 || x.access()["days_left"] != 37.0 {
+			t.Fatal("the two logins open different accounts")
+		}
 	}
 }
 
@@ -1464,6 +1530,18 @@ func TestPurchaseBonusOnTheSite(t *testing.T) {
 	}
 	if me := b.must(b.get("/api/me"), 200); me.body["bonus_spent"] != nil {
 		t.Fatalf("account after the promo %s", me.raw)
+	}
+
+	// Продление вовремя переподключения не требует, а после перерыва — требует.
+	resumed := func(order string) any { return b.must(b.get("/api/checkout/"+order), 200).body["resumed"] }
+	if got := resumed(second); got != nil {
+		t.Fatalf("renewal in time: resumed %v", got)
+	}
+	s.exec(`UPDATE user_subscriptions SET status = 'expired', expires_at = now() - interval '1 day'`)
+	third := pay("monthly_30d", "89")
+	s.deliverPayments()
+	if got := resumed(third); got != true {
+		t.Fatalf("access was over: resumed %v", got)
 	}
 }
 

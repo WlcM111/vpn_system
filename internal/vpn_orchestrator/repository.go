@@ -10,22 +10,32 @@ import (
 	"strings"
 	"time"
 
-	kafkacontracts "vpn-platform/internal/contracts/kafka"
-
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var ErrAccessNotFound = errors.New("subscription access not found")
 
+// querier — пул или открытая транзакция.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 type Repository struct {
 	pool *pgxpool.Pool
+	// q — где выполняются чтения (см. in).
+	q querier
 }
 
 func NewRepository(pool *pgxpool.Pool) *Repository {
-	return &Repository{pool: pool}
+	return &Repository{pool: pool, q: pool}
 }
+
+// in возвращает репозиторий, который читает через tx. Обработчик с открытой
+// транзакцией не должен брать из пула второе соединение: когда пул занят, все
+// такие обработчики ждали бы друг друга.
+func (r *Repository) in(tx pgx.Tx) *Repository { return &Repository{pool: r.pool, q: tx} }
 
 type AccessState struct {
 	TelegramID  int64
@@ -54,7 +64,9 @@ type PoolItem struct {
 	Level      uint32
 }
 
+// UserCredential — ключ одного устройства на одном сервере.
 type UserCredential struct {
+	DeviceID   int64
 	TelegramID int64
 	ItemKey    string
 	ServerKey  string
@@ -78,8 +90,9 @@ type ServerLoad struct {
 	Enabled     bool
 	MaxUsers    int
 
-	// ActiveUsers — выданные учётные записи. Ёмкостная величина: используется
-	// как запасной вариант, пока нода не сообщила реальные подключения.
+	// ActiveUsers — люди с ключами на ноде (у одного человека их может быть
+	// несколько: по ключу на устройство). Ёмкостная величина: используется как
+	// запасной вариант, пока нода не сообщила реальные подключения.
 	ActiveUsers int
 
 	// OnlineUsers — пользователи, реально передававшие данные за последний
@@ -170,6 +183,8 @@ func bandwidthShare(uplinkBytesPerSec, downlinkBytesPerSec int64, bandwidthMbps 
 	return float64(uplinkBytesPerSec+downlinkBytesPerSec) * 8 / (float64(bandwidthMbps) * 1_000_000)
 }
 
+// GetAccessByToken находит подписку по личной ссылке. Ссылка аккаунта, который
+// объединили с другим, продолжает работать и ведёт к общей подписке.
 func (r *Repository) GetAccessByToken(ctx context.Context, token string) (*AccessState, error) {
 	row := r.pool.QueryRow(ctx, `
 		SELECT
@@ -180,7 +195,8 @@ func (r *Repository) GetAccessByToken(ctx context.Context, token string) (*Acces
 			us.access_rev,
 			us.country_code
 		FROM subscription_tokens st
-		JOIN user_subscriptions us ON us.telegram_id = st.telegram_id
+		LEFT JOIN accounts a ON a.account_id = st.telegram_id
+		JOIN user_subscriptions us ON us.telegram_id = COALESCE(a.merged_into, st.telegram_id)
 		WHERE st.token = $1 AND st.revoked_at IS NULL
 	`, token)
 
@@ -203,7 +219,7 @@ func (r *Repository) GetAccessByToken(ctx context.Context, token string) (*Acces
 // которого инбаунд не нашёлся ни в одном из этих мест, не выдаётся — учётку
 // без инбаунда нода отвергла бы целиком.
 func (r *Repository) ListEnabledPoolItems(ctx context.Context) ([]PoolItem, error) {
-	rows, err := r.pool.Query(ctx, `
+	rows, err := r.q.Query(ctx, `
 		SELECT
 			pi.id,
 			pi.item_key,
@@ -279,15 +295,15 @@ func (r *Repository) ListEnabledPoolItems(ctx context.Context) ([]PoolItem, erro
 
 // LoadServersByCountry возвращает карту country_code -> ноды этой страны с метриками.
 func (r *Repository) LoadServersByCountry(ctx context.Context) (map[string][]ServerLoad, error) {
-	rows, err := r.pool.Query(ctx, `
+	rows, err := r.q.Query(ctx, `
 		SELECT s.server_key, s.country_code, s.enabled, s.max_users,
 		       COALESCE(a.active_users, 0) AS active_users,
 		       s.weight, s.last_heartbeat_at,
 		       s.online_users, s.uplink_bps, s.downlink_bps, s.bandwidth_mbps
 		FROM vpn_servers s
 		LEFT JOIN (
-			SELECT server_key, COUNT(*) AS active_users
-			FROM vpn_user_node_credentials
+			SELECT server_key, COUNT(DISTINCT telegram_id) AS active_users
+			FROM vpn_device_credentials
 			WHERE enabled = true
 			GROUP BY server_key
 		) a ON a.server_key = s.server_key
@@ -316,191 +332,18 @@ func (r *Repository) LoadServersByCountry(ctx context.Context) (map[string][]Ser
 	return out, nil
 }
 
-// GetUserServerForItem возвращает server_key, к которому пользователь уже привязан
-// для item_key (sticky). Пустая строка — привязки нет.
-func (r *Repository) GetUserServerForItem(ctx context.Context, telegramID int64, itemKey string) (string, error) {
-	var serverKey string
-	err := r.pool.QueryRow(ctx, `
-		SELECT server_key FROM vpn_user_node_credentials
-		WHERE telegram_id = $1 AND item_key = $2 AND enabled = true
-	`, telegramID, itemKey).Scan(&serverKey)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("get user server for item: %w", err)
-	}
-	return serverKey, nil
-}
-
-func (r *Repository) incActiveUsersInTx(ctx context.Context, tx pgx.Tx, serverKey string) error {
-	if strings.TrimSpace(serverKey) == "" {
-		return nil
-	}
-	_, err := tx.Exec(ctx, `UPDATE vpn_servers SET active_users = active_users + 1, updated_at = now() WHERE server_key = $1`, serverKey)
-	if err != nil {
-		return fmt.Errorf("inc active users %s: %w", serverKey, err)
-	}
-	return nil
-}
-
-func (r *Repository) decActiveUsersInTx(ctx context.Context, tx pgx.Tx, serverKey string) error {
-	if strings.TrimSpace(serverKey) == "" {
-		return nil
-	}
-	_, err := tx.Exec(ctx, `UPDATE vpn_servers SET active_users = GREATEST(active_users - 1, 0), updated_at = now() WHERE server_key = $1`, serverKey)
-	if err != nil {
-		return fmt.Errorf("dec active users %s: %w", serverKey, err)
-	}
-	return nil
-}
-
-func (r *Repository) EnsureCredentialsForItems(ctx context.Context, telegramID int64, accessRev int64, items []PoolItem) ([]FeedItem, error) {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	out, err := r.EnsureCredentialsForItemsTx(ctx, tx, telegramID, accessRev, items)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit tx: %w", err)
-	}
-	return out, nil
-}
-
-// EnsureCredentialsForItemsTx — тело EnsureCredentialsForItems, но в переданной
-// транзакции, без собственных Begin/Commit (C1).
-func (r *Repository) EnsureCredentialsForItemsTx(ctx context.Context, tx pgx.Tx, telegramID int64, accessRev int64, items []PoolItem) ([]FeedItem, error) {
-	out := make([]FeedItem, 0, len(items))
-	for _, item := range items {
-		newUUID := uuid.NewString()
-		email := buildEmail(telegramID, item.ItemKey)
-
-		var wasInserted bool
-		var prevServerKey string
-		row := tx.QueryRow(ctx, `
-			INSERT INTO vpn_user_node_credentials (
-				telegram_id, item_key, server_key, node_id, inbound_tag,
-				email, vless_uuid, access_rev, enabled
-			)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,true)
-			ON CONFLICT (telegram_id, item_key) DO UPDATE SET
-				server_key = EXCLUDED.server_key,
-				node_id = EXCLUDED.node_id,
-				inbound_tag = EXCLUDED.inbound_tag,
-				access_rev = GREATEST(vpn_user_node_credentials.access_rev, EXCLUDED.access_rev),
-				enabled = true,
-				updated_at = now()
-			RETURNING telegram_id, item_key, server_key, node_id, inbound_tag,
-			          email, vless_uuid, access_rev, enabled,
-			          (xmax = 0) AS was_inserted,
-			          (CASE WHEN xmax = 0 THEN '' ELSE vpn_user_node_credentials.server_key END) AS prev_server_key
-		`, telegramID, item.ItemKey, item.ServerKey, item.NodeID, item.InboundTag, email, newUUID, accessRev)
-
-		cred, err := scanCredentialWithMeta(row, &wasInserted, &prevServerKey)
-		if err != nil {
-			return nil, fmt.Errorf("ensure credential item_key=%s: %w", item.ItemKey, err)
-		}
-
-		// Обновляем active_users: новая учётка → +1; переезд на другую ноду → +1 новой, -1 старой;
-		// та же нода (sticky) → ничего.
-		if wasInserted {
-			if err := r.incActiveUsersInTx(ctx, tx, item.ServerKey); err != nil {
-				return nil, err
-			}
-		} else if prevServerKey != "" && prevServerKey != item.ServerKey {
-			if err := r.incActiveUsersInTx(ctx, tx, item.ServerKey); err != nil {
-				return nil, err
-			}
-			if err := r.decActiveUsersInTx(ctx, tx, prevServerKey); err != nil {
-				return nil, err
-			}
-		}
-
-		out = append(out, FeedItem{
-			PoolItem:   item,
-			Credential: *cred,
-		})
-	}
-
-	return out, nil
-}
-
-func (r *Repository) DisableUserCredentials(ctx context.Context, telegramID int64, accessRev int64) ([]UserCredential, error) {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	out, err := r.DisableUserCredentialsTx(ctx, tx, telegramID, accessRev)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit tx: %w", err)
-	}
-	return out, nil
-}
-
-// DisableUserCredentialsTx — тело DisableUserCredentials в переданной транзакции,
-// без собственных Begin/Commit (C1).
-func (r *Repository) DisableUserCredentialsTx(ctx context.Context, tx pgx.Tx, telegramID int64, accessRev int64) ([]UserCredential, error) {
-	rows, err := tx.Query(ctx, `
-		UPDATE vpn_user_node_credentials
-		SET enabled = false,
-		    access_rev = GREATEST(access_rev, $2),
-		    desired_hash = '',
-		    updated_at = now()
-		WHERE telegram_id = $1
-		RETURNING telegram_id, item_key, server_key, node_id, inbound_tag,
-		          email, vless_uuid, access_rev, enabled
-	`, telegramID, accessRev)
-	if err != nil {
-		return nil, fmt.Errorf("disable credentials: %w", err)
-	}
-	defer rows.Close()
-
-	var out []UserCredential
-	for rows.Next() {
-		cred, err := scanCredential(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan disabled credential: %w", err)
-		}
-		out = append(out, *cred)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate disabled credentials: %w", err)
-	}
-
-	rows.Close()
-
-	// Декремент active_users на нодах, где отключены учётки.
-	for _, c := range out {
-		if c.ServerKey != "" {
-			if err := r.decActiveUsersInTx(ctx, tx, c.ServerKey); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	return out, nil
-}
-
-func (r *Repository) UpsertAccessProjection(ctx context.Context, state *AccessState, eventType string, eventAt time.Time) error {
+// UpsertAccessProjectionTx записывает последнее известное состояние доступа в
+// переданной транзакции (C1: отметка инбокса и сайд-эффект в одной tx). false —
+// событие старше уже применённого: ни выдавать, ни отзывать по нему нельзя.
+func (r *Repository) UpsertAccessProjectionTx(ctx context.Context, tx pgx.Tx, state *AccessState, eventType string, eventAt time.Time) (bool, error) {
 	if state == nil {
-		return nil
+		return false, nil
 	}
 	if state.CountryCode == "" {
 		state.CountryCode = "ALL"
 	}
 
-	_, err := r.pool.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		INSERT INTO vpn_user_access (
 			telegram_id, status, access_until, grace_until, access_rev,
 			country_code, last_event_type, last_event_at
@@ -518,56 +361,9 @@ func (r *Repository) UpsertAccessProjection(ctx context.Context, state *AccessSt
 		WHERE vpn_user_access.access_rev <= EXCLUDED.access_rev
 	`, state.TelegramID, state.Status, state.AccessUntil, state.GraceUntil, state.AccessRev, state.CountryCode, eventType, eventAt.UTC())
 	if err != nil {
-		return fmt.Errorf("upsert access projection: %w", err)
+		return false, fmt.Errorf("upsert access projection tx: %w", err)
 	}
-	return nil
-}
-
-// UpsertAccessProjectionTx — то же, что UpsertAccessProjection, но в переданной
-// транзакции (C1: отметка инбокса и сайд-эффект в одной tx).
-func (r *Repository) UpsertAccessProjectionTx(ctx context.Context, tx pgx.Tx, state *AccessState, eventType string, eventAt time.Time) error {
-	if state == nil {
-		return nil
-	}
-	if state.CountryCode == "" {
-		state.CountryCode = "ALL"
-	}
-
-	_, err := tx.Exec(ctx, `
-		INSERT INTO vpn_user_access (
-			telegram_id, status, access_until, grace_until, access_rev,
-			country_code, last_event_type, last_event_at
-		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-		ON CONFLICT (telegram_id) DO UPDATE SET
-			status = EXCLUDED.status,
-			access_until = EXCLUDED.access_until,
-			grace_until = EXCLUDED.grace_until,
-			access_rev = EXCLUDED.access_rev,
-			country_code = EXCLUDED.country_code,
-			last_event_type = EXCLUDED.last_event_type,
-			last_event_at = EXCLUDED.last_event_at,
-			updated_at = now()
-		WHERE vpn_user_access.access_rev <= EXCLUDED.access_rev
-	`, state.TelegramID, state.Status, state.AccessUntil, state.GraceUntil, state.AccessRev, state.CountryCode, eventType, eventAt.UTC())
-	if err != nil {
-		return fmt.Errorf("upsert access projection tx: %w", err)
-	}
-	return nil
-}
-
-func (r *Repository) UpdateNodeHeartbeat(ctx context.Context, nodeID string, serverKey string, at time.Time) error {
-	_, err := r.pool.Exec(ctx, `
-		UPDATE vpn_servers
-		SET last_heartbeat_at = $3,
-		    updated_at = now()
-		WHERE node_id = $1
-		  AND ($2 = '' OR server_key = $2)
-	`, nodeID, serverKey, at.UTC())
-	if err != nil {
-		return fmt.Errorf("update node heartbeat: %w", err)
-	}
-	return nil
+	return tag.RowsAffected() > 0, nil
 }
 
 // NodeLoadReport — показатели нагрузки, приходящие в heartbeat.
@@ -579,41 +375,34 @@ type NodeLoadReport struct {
 	DownlinkBps int64
 	// AppliedProfiles — сколько профилей узел держит включёнными.
 	AppliedProfiles int
+	// AgentVersion — версия агента, например vpn-node-agent/1.2.0.
+	AgentVersion string
 }
 
+// UpdateNodeHeartbeatTx записывает последний heartbeat узла. Повтор и
+// опоздавший ничего не меняют; время из будущего (часы узла спешат) обрезается,
+// иначе замолчавший узел ещё долго считался бы живым.
 func (r *Repository) UpdateNodeHeartbeatTx(ctx context.Context, tx pgx.Tx, nodeID string, serverKey string, at time.Time, load NodeLoadReport) error {
 	_, err := tx.Exec(ctx, `
 		UPDATE vpn_servers
-		SET last_heartbeat_at = $3,
+		SET last_heartbeat_at = LEAST($3::timestamptz, now()),
 		    online_users = $4,
 		    uplink_bps = $5,
 		    downlink_bps = $6,
 		    applied_profiles = $7,
+		    agent_version = left($8, 64),
 		    updated_at = now()
 		WHERE node_id = $1
 		  AND ($2 = '' OR server_key = $2)
-	`, nodeID, serverKey, at.UTC(), load.OnlineUsers, load.UplinkBps, load.DownlinkBps, load.AppliedProfiles)
+		  AND (last_heartbeat_at IS NULL OR last_heartbeat_at <= $3::timestamptz OR last_heartbeat_at > now())
+	`, nodeID, serverKey, at.UTC(), load.OnlineUsers, load.UplinkBps, load.DownlinkBps, load.AppliedProfiles, load.AgentVersion)
 	if err != nil {
 		return fmt.Errorf("update node heartbeat tx: %w", err)
 	}
 	return nil
 }
 
-func (r *Repository) SaveNodeSyncResult(ctx context.Context, nodeID, serverKey string, telegramID int64, accessRev int64, commandID, eventType string, success bool, errText string) error {
-	_, err := r.pool.Exec(ctx, `
-		INSERT INTO vpn_node_sync_results (
-			node_id, server_key, telegram_id, access_rev,
-			command_id, event_type, success, error
-		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-	`, nodeID, serverKey, telegramID, accessRev, commandID, eventType, success, errText)
-	if err != nil {
-		return fmt.Errorf("save node sync result: %w", err)
-	}
-	return nil
-}
-
-// SaveNodeSyncResultTx — версия для транзакции (C1).
+// SaveNodeSyncResultTx записывает ответ узла на команду.
 func (r *Repository) SaveNodeSyncResultTx(ctx context.Context, tx pgx.Tx, nodeID, serverKey string, telegramID int64, accessRev int64, commandID, eventType string, success bool, errText string) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO vpn_node_sync_results (
@@ -722,67 +511,6 @@ type UserTrafficRow struct {
 	Downlink int64
 }
 
-// UserNodeTraffic — показания узла по одному пользователю.
-type UserNodeTraffic struct {
-	Uplink, Downlink int64
-	// ReportedAt — когда узел снял показания.
-	ReportedAt time.Time
-	// LastConnectAt — последнее подключение к отдельному серверу Hysteria2;
-	// нулевое — не было или агент о них не сообщает.
-	LastConnectAt time.Time
-}
-
-// UpsertUserNodeTrafficTx сохраняет кумулятивный трафик пользователя НА ОДНОМ УЗЛЕ.
-// GREATEST защищает от повторов и перестановок и у счётчиков, и у времени.
-// Время из будущего (часы узла спешат) обрезается: иначе старый отчёт долго
-// считался бы свежим.
-func (r *Repository) UpsertUserNodeTrafficTx(ctx context.Context, tx pgx.Tx, telegramID int64, nodeID string, t UserNodeTraffic) error {
-	_, err := tx.Exec(ctx, `
-		INSERT INTO vpn_user_traffic_node (telegram_id, node_id, uplink, downlink, reported_at, last_connect_at, last_traffic_at, updated_at)
-		VALUES ($1, $2, $3, $4,
-		        -- LEAST пропускает NULL: без CASE «не подключался» стало бы «сейчас».
-		        CASE WHEN $5::timestamptz IS NOT NULL THEN LEAST($5::timestamptz, now()) END,
-		        CASE WHEN $6::timestamptz IS NOT NULL THEN LEAST($6::timestamptz, now()) END,
-		        CASE WHEN $3::bigint + $4::bigint > 0 THEN LEAST($5::timestamptz, now()) END, now())
-		ON CONFLICT (telegram_id, node_id) DO UPDATE SET
-			last_traffic_at = CASE
-				WHEN EXCLUDED.uplink > vpn_user_traffic_node.uplink OR EXCLUDED.downlink > vpn_user_traffic_node.downlink
-				THEN GREATEST(vpn_user_traffic_node.last_traffic_at, EXCLUDED.last_traffic_at)
-				ELSE vpn_user_traffic_node.last_traffic_at END,
-			uplink = GREATEST(vpn_user_traffic_node.uplink, EXCLUDED.uplink),
-			downlink = GREATEST(vpn_user_traffic_node.downlink, EXCLUDED.downlink),
-			reported_at = GREATEST(vpn_user_traffic_node.reported_at, EXCLUDED.reported_at),
-			last_connect_at = GREATEST(vpn_user_traffic_node.last_connect_at, EXCLUDED.last_connect_at),
-			updated_at = now()
-	`, telegramID, nodeID, t.Uplink, t.Downlink, nullTime(t.ReportedAt), nullTime(t.LastConnectAt))
-	if err != nil {
-		return fmt.Errorf("upsert user node traffic tg=%d node=%s: %w", telegramID, nodeID, err)
-	}
-	return nil
-}
-
-// SaveNodeTelemetryTx запоминает, насколько полны отчёты узла. Отчёт, который
-// пришёл позже более нового, ничего не меняет.
-func (r *Repository) SaveNodeTelemetryTx(ctx context.Context, tx pgx.Tx, nodeID string, event *kafkacontracts.VPNNodeTrafficEvent) error {
-	if event.CreatedAt.IsZero() {
-		return nil
-	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO vpn_node_telemetry (node_id, reported_at, xray_started_at, hysteria_accounting)
-		VALUES ($1, LEAST($2::timestamptz, now()), $3, $4)
-		ON CONFLICT (node_id) DO UPDATE SET
-			reported_at = EXCLUDED.reported_at,
-			xray_started_at = EXCLUDED.xray_started_at,
-			hysteria_accounting = EXCLUDED.hysteria_accounting,
-			updated_at = now()
-		WHERE vpn_node_telemetry.reported_at <= EXCLUDED.reported_at
-	`, nodeID, event.CreatedAt, event.XrayStartedAt, event.HysteriaAccounting)
-	if err != nil {
-		return fmt.Errorf("save node telemetry node=%s: %w", nodeID, err)
-	}
-	return nil
-}
-
 func nullTime(t time.Time) *time.Time {
 	if t.IsZero() {
 		return nil
@@ -805,106 +533,6 @@ func (r *Repository) GetUserTraffic(ctx context.Context, telegramID int64) (User
 		return UserTrafficRow{}, fmt.Errorf("get user traffic tg=%d: %w", telegramID, err)
 	}
 	return row, nil
-}
-
-func scanCredentialWithMeta(row pgx.Row, wasInserted *bool, prevServerKey *string) (*UserCredential, error) {
-	var cred UserCredential
-	if err := row.Scan(
-		&cred.TelegramID,
-		&cred.ItemKey,
-		&cred.ServerKey,
-		&cred.NodeID,
-		&cred.InboundTag,
-		&cred.Email,
-		&cred.VLESSUUID,
-		&cred.AccessRev,
-		&cred.Enabled,
-		wasInserted,
-		prevServerKey,
-	); err != nil {
-		return nil, err
-	}
-	return &cred, nil
-}
-
-func scanCredential(row pgx.Row) (*UserCredential, error) {
-	var cred UserCredential
-	if err := row.Scan(
-		&cred.TelegramID,
-		&cred.ItemKey,
-		&cred.ServerKey,
-		&cred.NodeID,
-		&cred.InboundTag,
-		&cred.Email,
-		&cred.VLESSUUID,
-		&cred.AccessRev,
-		&cred.Enabled,
-	); err != nil {
-		return nil, err
-	}
-	return &cred, nil
-}
-
-// ListEnabledCredentialsForNodeTx отдаёт включённые учётки пользователя на одном узле.
-func (r *Repository) ListEnabledCredentialsForNodeTx(ctx context.Context, tx pgx.Tx, telegramID int64, nodeID string) ([]UserCredential, error) {
-	rows, err := tx.Query(ctx, `
-		SELECT telegram_id, item_key, server_key, node_id, inbound_tag,
-		       email, vless_uuid, access_rev, enabled
-		FROM vpn_user_node_credentials
-		WHERE telegram_id = $1 AND node_id = $2 AND enabled = true
-	`, telegramID, nodeID)
-	if err != nil {
-		return nil, fmt.Errorf("list credentials tg=%d node=%s: %w", telegramID, nodeID, err)
-	}
-	defer rows.Close()
-
-	var out []UserCredential
-	for rows.Next() {
-		cred, err := scanCredential(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan credential: %w", err)
-		}
-		out = append(out, *cred)
-	}
-	return out, rows.Err()
-}
-
-func buildEmail(telegramID int64, itemKey string) string {
-	clean := strings.NewReplacer("@", "-", "/", "-", " ", "-", ":", "-").Replace(itemKey)
-	return "tg-" + strconv.FormatInt(telegramID, 10) + "-" + clean + "@vpn-platform.local"
-}
-
-func (r *Repository) MarkCredentialsSynced(ctx context.Context, telegramID int64, accessRev int64, nodeID string) error {
-	_, err := r.pool.Exec(ctx, `
-		UPDATE vpn_user_node_credentials
-		SET last_synced_rev = GREATEST(last_synced_rev, $2),
-		    last_synced_at = now(),
-		    updated_at = now()
-		WHERE telegram_id = $1
-		  AND access_rev <= $2
-		  AND node_id = $3
-	`, telegramID, accessRev, nodeID)
-	if err != nil {
-		return fmt.Errorf("mark credentials synced: %w", err)
-	}
-	return nil
-}
-
-// MarkCredentialsSyncedTx — версия для транзакции (C1).
-func (r *Repository) MarkCredentialsSyncedTx(ctx context.Context, tx pgx.Tx, telegramID int64, accessRev int64, nodeID string) error {
-	_, err := tx.Exec(ctx, `
-		UPDATE vpn_user_node_credentials
-		SET last_synced_rev = GREATEST(last_synced_rev, $2),
-		    last_synced_at = now(),
-		    updated_at = now()
-		WHERE telegram_id = $1
-		  AND access_rev <= $2
-		  AND node_id = $3
-	`, telegramID, accessRev, nodeID)
-	if err != nil {
-		return fmt.Errorf("mark credentials synced tx: %w", err)
-	}
-	return nil
 }
 
 // DefaultNodeMaxUsers — лимит пользователей на ноду, когда при регистрации
@@ -1023,13 +651,16 @@ func (r *Repository) UpsertAdminPoolItem(ctx context.Context, req AdminPoolItemR
 	return err
 }
 
+// GetAccessByTelegramID читает подписку аккаунта.
 func (r *Repository) GetAccessByTelegramID(ctx context.Context, telegramID int64) (*AccessState, error) {
-	row := r.pool.QueryRow(ctx, `
-		SELECT telegram_id, status, access_until, grace_until, access_rev, country_code
-		FROM vpn_user_access
-		WHERE telegram_id=$1
-	`, telegramID)
-	state, err := scanAccessState(row)
+	state, err := scanAccessState(r.pool.QueryRow(ctx, `
+		SELECT telegram_id, status, expires_at, grace_until, access_rev, country_code
+		FROM user_subscriptions
+		WHERE telegram_id = $1
+	`, telegramID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrAccessNotFound
+	}
 	if err != nil {
 		return nil, fmt.Errorf("get access by telegram_id: %w", err)
 	}

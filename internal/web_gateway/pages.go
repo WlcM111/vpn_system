@@ -19,6 +19,7 @@ import (
 
 	"vpn-platform/internal/clients"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/devices"
 	"vpn-platform/internal/legal"
 	"vpn-platform/internal/plans"
 	"vpn-platform/internal/promo"
@@ -75,8 +76,10 @@ type pageConfig struct {
 		Email    string `json:"email"`
 		Telegram string `json:"telegram"`
 	} `json:"support"`
-	// FriendRule — условие реферальной программы одной фразой.
+	// FriendRule — условие реферальной программы одной фразой, DeviceRule — сколько
+	// устройств можно подключить и сколько стоит следующее.
 	FriendRule  string                           `json:"friend_rule"`
+	DeviceRule  string                           `json:"device_rule"`
 	Platforms   any                              `json:"platforms"`
 	Offers      map[clients.Platform][]offerView `json:"offers"`
 	Apps        map[string]clients.App           `json:"apps"`
@@ -133,6 +136,14 @@ func friendRule(users int) string {
 	return strconv.Itoa(users) + word + reward
 }
 
+func deviceRule(p devices.Pricing) string {
+	if !devices.LimitEnabled() {
+		return "Число устройств не ограничено."
+	}
+	return strconv.Itoa(devices.Included) + "\u00a0устройств входит в\u00a0любой тариф и\u00a0в\u00a0пробный период. Каждое следующее\u00a0— к\u00a0платной подписке, +" +
+		strings.ReplaceAll(p.Rate(), " ", "\u00a0") + "."
+}
+
 func monthPrice(p plans.Plan) string {
 	v, err := strconv.ParseFloat(p.PriceRUB, 64)
 	if err != nil || p.Days <= 0 {
@@ -153,7 +164,7 @@ type legalLink struct {
 
 func newPageConfig(cfg Config) pageConfig {
 	out := pageConfig{
-		Bot: cfg.BotUsername, FriendRule: friendRule(cfg.UsersPerMonth),
+		Bot: cfg.BotUsername, FriendRule: friendRule(cfg.UsersPerMonth), DeviceRule: deviceRule(cfg.PlacePricing),
 		Platforms: clients.Platforms, RegionGuide: clients.AppleRegionGuide(), CheckedAt: clients.CheckedAt,
 		Offers: map[clients.Platform][]offerView{}, Apps: map[string]clients.App{},
 	}
@@ -179,7 +190,7 @@ var (
 	publicPages = map[string]string{
 		"/": "home", "/login": "login", "/help": "help", "/help/apple-region": "apple-region", "/connect": "connect",
 	}
-	cabinetPages = []string{"/app", "/app/connect", "/app/plans", "/app/history", "/app/friends", "/app/settings"}
+	cabinetPages = []string{"/app", "/app/connect", "/app/devices", "/app/plans", "/app/history", "/app/friends", "/app/settings"}
 )
 
 func loadPages(cfg Config) (*pages, error) {
@@ -287,7 +298,7 @@ func (p *pages) show(offer *promoView) error {
 func fillPage(body []byte, config pageConfig, doc *legal.Document) ([]byte, error) {
 	data := map[string]any{"config": config}
 	values := map[string]string{
-		"bot": config.Bot, "friend_rule": config.FriendRule,
+		"bot": config.Bot, "friend_rule": config.FriendRule, "device_rule": config.DeviceRule,
 		"support_email": config.Support.Email, "support_telegram": config.Support.Telegram,
 	}
 	for _, p := range config.Plans {
@@ -342,6 +353,16 @@ func contentType(name string) string {
 	return "application/octet-stream"
 }
 
+// exists сообщает, что по адресу открывается страница, а не файл и не ошибка.
+func (p *pages) exists(url string) bool {
+	return p.assets[url] == nil && (p.ready.Load().html[url] != nil || isOrderPage(url))
+}
+
+// isOrderPage — /app/pay/<номер заказа>.
+func isOrderPage(url string) bool {
+	return strings.HasPrefix(url, "/app/pay/") && strings.Count(url, "/") == 3
+}
+
 func (p *pages) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if a := p.assets[r.URL.Path]; a != nil {
 		a.serve(w, r)
@@ -356,7 +377,7 @@ func (p *pages) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ready := p.ready.Load()
 	body, status := ready.html[url], http.StatusOK
-	if body == nil && strings.HasPrefix(url, "/app/pay/") && strings.Count(url, "/") == 3 {
+	if body == nil && isOrderPage(url) {
 		body = ready.shell
 	}
 	if body == nil {

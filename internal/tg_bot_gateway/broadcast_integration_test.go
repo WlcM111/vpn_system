@@ -76,7 +76,7 @@ func (e *dbEnv) sentTo() map[string]int {
 
 func TestBroadcastReachesEveryoneOnce(t *testing.T) {
 	e := newBroadcast(t, 6)
-	e.ft.failTo = map[string]string{"5002": blockedAnswer, "5004": ""} // заблокировал; ответ потерян
+	e.ft.set(func(ft *fakeTelegram) { ft.failTo = map[string]string{"5002": blockedAnswer, "5004": ""} }) // заблокировал; ответ потерян
 	e.drain()
 	if got, want := e.journal(), "done: rejected/telegram_403=1 sent=4 uncertain/no_response=1"; got != want {
 		t.Fatalf("journal %q, want %q", got, want)
@@ -106,14 +106,14 @@ func TestBroadcastSurvivesRateLimitAndRestart(t *testing.T) {
 	e := newBroadcast(t, 4)
 	e.step()
 	body := rateAnswer
-	e.ft.fail = &body
+	e.ft.set(func(ft *fakeTelegram) { ft.fail = &body })
 	if wait, _ := e.step(); wait < 7*time.Second {
 		t.Fatalf("wait %s", wait)
 	}
 	if got := e.journal(); got != "active: pending=2 pending/rate_limited=1 sent=1" {
 		t.Fatalf("journal %q", got)
 	}
-	e.ft.fail = nil
+	e.ft.set(func(ft *fakeTelegram) { ft.fail = nil })
 	// Перезапуск посреди отправки: сообщение могло дойти, второй раз не шлём.
 	e.exec(`UPDATE bot_broadcast_recipients SET status = 'sending' WHERE telegram_id = 5003`)
 	if err := e.closeInterruptedBroadcasts(context.Background()); err != nil {
@@ -133,7 +133,7 @@ func TestBroadcastSurvivesRateLimitAndRestart(t *testing.T) {
 func TestBroadcastStopsOnBrokenMessage(t *testing.T) {
 	e := newBroadcast(t, 3)
 	body := markupAnswer
-	e.ft.fail = &body
+	e.ft.set(func(ft *fakeTelegram) { ft.fail = &body })
 	e.drain()
 	if got := e.journal(); got != "stopped: pending=3" || len(e.ft.sent("sendMessage")) != 1 {
 		t.Fatalf("journal %q, messages %d", got, len(e.ft.sent("sendMessage")))
@@ -141,7 +141,7 @@ func TestBroadcastStopsOnBrokenMessage(t *testing.T) {
 	if n := e.count(`SELECT count(*) FROM bot_broadcasts WHERE error LIKE '%parse entities%'`); n != 1 {
 		t.Fatal("the reason is not saved")
 	}
-	e.ft.fail = nil
+	e.ft.set(func(ft *fakeTelegram) { ft.fail = nil })
 	e.exec(`UPDATE bot_broadcasts SET status = 'active', message = 'ok'`)
 	e.drain()
 	if got := e.journal(); got != "done: sent=3" {

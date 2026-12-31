@@ -21,8 +21,10 @@ that their VPN client refreshes automatically. The bot takes payments through
 Platega (recommended) and YooKassa, the website through Platega only. Signing up
 needs an email address or Telegram; both can be linked to one account, and the
 subscription, payments and referrals are the same wherever the user looks.
-Access is granted, renewed and revoked without manual intervention. VPN nodes
-register themselves and are load-balanced by country.
+Access is granted, renewed and revoked without manual intervention. Five devices
+are part of any plan and more can be added; every device has keys of its own and
+can be switched off alone. VPN nodes register themselves and are load-balanced
+by country.
 
 ## Architecture
 
@@ -86,8 +88,10 @@ the transaction that applies its side effect, so redelivery is a no-op.
 **Ordered per key.** Events sharing a message key are published in order; if
 one fails, later events with that key wait rather than overtaking it.
 
-**Dead letters.** After 20 failed attempts an event is moved aside for manual
-inspection instead of blocking the queue.
+**Dead letters.** A message that fails 20 times is moved aside for manual
+inspection instead of blocking the queue. An outage does not count: while
+PostgreSQL or Kafka is down, work waits for as long as it takes. So does a button
+pressed in the bot or on the website during an outage.
 
 The outbox implementation is published as a standalone library:
 [**pgoutbox**](https://github.com/WlcM111/pgoutbox).
@@ -129,7 +133,7 @@ Split routing rules travel with the subscription, so domestic traffic bypasses
 the tunnel automatically. Rules are compiled per client family: Xray-based
 clients receive one format, Happ-based clients another. The Happ format is
 currently switched off in the manifest (`"happ_profile": false`), so today the
-rules reach v2RayTun and Streisand only.
+rules reach v2RayTun only.
 
 ## Tech stack
 
@@ -141,13 +145,13 @@ GitHub Actions · Xray-core · Hysteria2
 
 | | |
 |---|---|
-| Go source | 35 300+ lines across 159 files |
-| Go test code | 18 700+ lines across 79 files |
-| Website | 7 500+ lines of TypeScript and CSS, 4 400+ lines of browser tests |
+| Go source | 42 400+ lines across 186 files |
+| Go test code | 24 300+ lines across 97 files |
+| Website | 8 400+ lines of TypeScript and CSS, 5 100+ lines of browser tests |
 | Services | 7 |
 | Kafka topics | 16 including dead-letter topics |
-| Database migrations | 60 |
-| Prometheus metrics | 59 |
+| Database migrations | 68 |
+| Prometheus metrics | 62 |
 
 ## Getting started
 
@@ -242,6 +246,9 @@ that forced each decision, the options considered, and what it costs:
 - [Platega as a second payment provider inside billing](docs/adr/0005-platega-second-payment-provider.md)
 - [Reconcile compares state instead of replaying it](docs/adr/0006-state-based-node-reconcile.md)
 - [The website is a second front end to one account](docs/adr/0007-website-shares-one-account.md)
+- [Devices are counted by the id the app sends, and each has its own keys](docs/adr/0008-devices-are-counted-by-hwid.md)
+- [Two accounts merge when at most one has a paid subscription](docs/adr/0009-merging-two-accounts.md)
+- [Nodes may only use their own Kafka topics](docs/adr/0010-nodes-may-only-use-their-topics.md)
 
 ## Infrastructure
 
@@ -264,6 +271,10 @@ lifecycle, node health, payment flow and consumer lag. Health endpoints
 
 - [Website](docs/site.md): settings, deployment, checks, rollback, what to look at
   when something is wrong.
+- [Devices](docs/devices.md): the limit, paid places, how a device is recognised,
+  moving from the shared key (`scripts/devices.sh`).
+- [Traffic sources](docs/sources.md): where every user came from, tagged links
+  and the report (`scripts/sources.sh`).
 - [Payments through Platega](docs/payments-platega.md): order statuses,
   reconciliation, orders that need a human decision.
 - [Payments through YooKassa](docs/payments-yookassa.md): the switch, webhooks,

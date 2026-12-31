@@ -43,11 +43,12 @@ type plategaOrder struct {
 	Metadata        map[string]string
 	CreatedAt       time.Time
 	Channel         string
+	Places          *kafkacontracts.PlacesOrder
 }
 
 const plategaOrderColumns = `order_id, telegram_id, checkout_type, plan_code, duration_days,
 	payment_id, status, provider_status, provider_payload, amount_value::text, currency,
-	description, confirmation_url, expires_at, paid_at, check_attempts, metadata, created_at, channel`
+	description, confirmation_url, expires_at, paid_at, check_attempts, metadata, created_at, channel, places`
 
 func scanPlategaOrder(row pgx.Row) (*plategaOrder, error) {
 	var (
@@ -55,11 +56,12 @@ func scanPlategaOrder(row pgx.Row) (*plategaOrder, error) {
 		status   string
 		provider string
 		meta     []byte
+		places   []byte
 	)
 	if err := row.Scan(
 		&o.OrderID, &o.TelegramID, &o.CheckoutType, &o.PlanCode, &o.DurationDays,
 		&o.PaymentID, &status, &provider, &o.ProviderPayload, &o.AmountValue, &o.Currency,
-		&o.Description, &o.ConfirmationURL, &o.ExpiresAt, &o.PaidAt, &o.CheckAttempts, &meta, &o.CreatedAt, &o.Channel,
+		&o.Description, &o.ConfirmationURL, &o.ExpiresAt, &o.PaidAt, &o.CheckAttempts, &meta, &o.CreatedAt, &o.Channel, &places,
 	); err != nil {
 		return nil, err
 	}
@@ -67,6 +69,10 @@ func scanPlategaOrder(row pgx.Row) (*plategaOrder, error) {
 	o.ProviderStatus = platega.Status(provider)
 	if len(meta) > 0 {
 		_ = json.Unmarshal(meta, &o.Metadata)
+	}
+	var err error
+	if o.Places, err = parsePlaces(places); err != nil {
+		return nil, fmt.Errorf("order %s: %w", o.OrderID, err)
 	}
 	return &o, nil
 }
@@ -151,6 +157,11 @@ func (r *Repository) ReservePlategaCheckout(ctx context.Context, rec *PaymentRec
 		return nil, fmt.Errorf("platega checkout lookup: %w", err)
 	}
 
+	places, err := placesJSON(rec.Places)
+	if err != nil {
+		return nil, err
+	}
+
 	// Один запрос — один снимок данных. Если проверять «создаётся ли счёт» и
 	// «есть ли готовая ссылка» двумя запросами, счёт может перейти из
 	// provider_creating в pending между ними и не попасть ни под одно условие
@@ -169,11 +180,13 @@ func (r *Repository) ReservePlategaCheckout(ctx context.Context, rec *PaymentRec
 		         AND amount_value = $4::numeric
 		         AND expires_at > now() + $5::interval
 		         -- Счёт из бота возвращает в бота, счёт с сайта — на сайт.
-		         AND channel = $6)
+		         AND channel = $6
+		         -- Та же сумма ещё не тот же заказ: места в нём могли измениться.
+		         AND places IS NOT DISTINCT FROM $7::jsonb)
 		  )
 		ORDER BY (status IN ('local_creating', 'provider_creating')) DESC, created_at DESC
 		LIMIT 1
-	`, rec.TelegramID, rec.CheckoutType, rec.PlanCode, rec.AmountValue, pgInterval(reuseMinRemaining), rec.Channel))
+	`, rec.TelegramID, rec.CheckoutType, rec.PlanCode, rec.AmountValue, pgInterval(reuseMinRemaining), rec.Channel, places))
 	switch {
 	case err == nil:
 		if err := tx.Commit(ctx); err != nil {
@@ -196,15 +209,15 @@ func (r *Repository) ReservePlategaCheckout(ctx context.Context, rec *PaymentRec
 			order_id, command_id, telegram_id, checkout_type, plan_code, duration_days,
 			payment_id, status, amount_value, currency, description,
 			confirmation_url, idempotence_key, save_payment_method, metadata,
-			provider, provider_payload, channel
+			provider, provider_payload, channel, places
 		) VALUES (
 			$1, $2, $3, $4, $5, $6,
 			'', 'local_creating', $7::numeric, $8, $9,
 			'', $10, false, $11::jsonb,
-			'platega', $1, $12
+			'platega', $1, $12, $13::jsonb
 		)
 	`, rec.OrderID, rec.CommandID, rec.TelegramID, rec.CheckoutType, rec.PlanCode, rec.DurationDays,
-		rec.AmountValue, rec.Currency, rec.Description, rec.IdempotenceKey, string(meta), rec.Channel); err != nil {
+		rec.AmountValue, rec.Currency, rec.Description, rec.IdempotenceKey, string(meta), rec.Channel, places); err != nil {
 		return nil, fmt.Errorf("insert platega order: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -442,22 +455,26 @@ func (r *Repository) InsertPlategaDuplicateTx(ctx context.Context, tx pgx.Tx, or
 	if payload == "" {
 		payload = orig.OrderID
 	}
+	places, err := placesJSON(orig.Places)
+	if err != nil {
+		return "", err
+	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO payments (
 			order_id, command_id, telegram_id, checkout_type, plan_code, duration_days,
 			payment_id, status, amount_value, currency, description,
 			confirmation_url, idempotence_key, save_payment_method, metadata,
-			provider, provider_payload, next_check_at, channel
+			provider, provider_payload, next_check_at, channel, places
 		) VALUES (
 			$1, '', $2, $3, $4, $5,
 			$6, 'pending', $7::numeric, $8, $9,
 			'', $10, false, $11::jsonb,
-			'platega', $12, now(), $13
+			'platega', $12, now(), $13, $14::jsonb
 		)
 		ON CONFLICT (order_id) DO NOTHING
 	`, orderID, orig.TelegramID, orig.CheckoutType, orig.PlanCode, orig.DurationDays,
 		paymentID, orig.AmountValue, orig.Currency, orig.Description,
-		"platega-dup:"+paymentID, string(metaRaw), payload, orig.Channel)
+		"platega-dup:"+paymentID, string(metaRaw), payload, orig.Channel, places)
 	if err != nil {
 		return "", fmt.Errorf("insert platega duplicate: %w", err)
 	}
@@ -532,19 +549,19 @@ func (r *Repository) RecordPlategaCallbackTx(ctx context.Context, tx pgx.Tx, pay
 	return nil
 }
 
-// HasNewerSubscriptionOrderTx — есть ли у пользователя заказ подписки новее
-// данного (тогда об отмене старого счёта сообщать не нужно).
-func (r *Repository) HasNewerSubscriptionOrderTx(ctx context.Context, tx pgx.Tx, telegramID int64, orderID string, createdAt time.Time) (bool, error) {
+// HasNewerOrderTx сообщает, что после данного заказа человек оформил другой или
+// что-то оплатил: об отмене старого счёта ему тогда не пишут.
+func (r *Repository) HasNewerOrderTx(ctx context.Context, tx pgx.Tx, telegramID int64, orderID string, createdAt time.Time) (bool, error) {
 	var exists bool
 	err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM payments
 			WHERE telegram_id = $1
-			  AND checkout_type = $2
-			  AND order_id <> $3
-			  AND created_at > $4
+			  AND checkout_type IN ('subscription_purchase', 'extra_device')
+			  AND order_id <> $2
+			  AND (created_at > $3 OR paid_at > $3)
 		)
-	`, telegramID, string(kafkacontracts.BillingCheckoutTypeSubscription), orderID, createdAt).Scan(&exists)
+	`, telegramID, orderID, createdAt).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("check newer orders: %w", err)
 	}
@@ -584,11 +601,15 @@ func (r *Repository) CountPlategaByStatus(ctx context.Context) (map[string]float
 	return out, overdue, nil
 }
 
-// FindReusableYooKassaPayment — неоплаченный платёж YooKassa на тот же тариф,
+// FindReusableYooKassaPayment — неоплаченный платёж YooKassa с тем же составом,
 // созданный недавно: повторное нажатие отдаёт его ссылку, а не плодит счета.
-func (r *Repository) FindReusableYooKassaPayment(ctx context.Context, telegramID int64, planCode, amountValue string, window time.Duration) (string, string, error) {
+func (r *Repository) FindReusableYooKassaPayment(ctx context.Context, telegramID int64, o offer, window time.Duration) (string, string, error) {
+	places, err := placesJSON(o.places)
+	if err != nil {
+		return "", "", err
+	}
 	var orderID, url string
-	err := r.pool.QueryRow(ctx, `
+	err = r.pool.QueryRow(ctx, `
 		SELECT order_id, confirmation_url
 		FROM payments
 		WHERE telegram_id = $1
@@ -599,10 +620,11 @@ func (r *Repository) FindReusableYooKassaPayment(ctx context.Context, telegramID
 		  AND plan_code = $3
 		  AND amount_value = $4::numeric
 		  AND created_at > now() - $5::interval
+		  AND places IS NOT DISTINCT FROM $6::jsonb
 		  AND COALESCE(metadata->>'charge_source', 'initial') = 'initial'
 		ORDER BY created_at DESC
 		LIMIT 1
-	`, telegramID, string(kafkacontracts.BillingCheckoutTypeSubscription), planCode, amountValue, pgInterval(window)).Scan(&orderID, &url)
+	`, telegramID, string(o.checkout), string(o.planCode), o.amount, pgInterval(window), places).Scan(&orderID, &url)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", nil
 	}

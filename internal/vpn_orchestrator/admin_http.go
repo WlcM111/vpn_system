@@ -99,15 +99,25 @@ func (h *HTTPHandlers) handleAdminPoolItems(w http.ResponseWriter, r *http.Reque
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// handleAdminUserActions — действия с одним человеком:
+//
+//	POST /admin/users/<id>/resync — отправить узлам все его ключи заново;
+//	GET  /admin/users/<id>/feed   — подписка так, как её видит его первое
+//	                                устройство (?c= — приложение). Ничего не
+//	                                меняет: нужна scripts/check_subscription_feed.sh.
 func (h *HTTPHandlers) handleAdminUserActions(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	path := strings.Trim(strings.TrimPrefix(r.URL.Path, "/admin/users/"), "/")
 	parts := strings.Split(path, "/")
-	if len(parts) != 2 || parts[1] != "resync" {
+	if len(parts) != 2 || (parts[1] != "resync" && parts[1] != "feed") {
 		http.NotFound(w, r)
+		return
+	}
+	method := http.MethodPost
+	if parts[1] == "feed" {
+		method = http.MethodGet
+	}
+	if r.Method != method {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	telegramID, err := parseInt64(parts[0])
@@ -115,17 +125,22 @@ func (h *HTTPHandlers) handleAdminUserActions(w http.ResponseWriter, r *http.Req
 		http.Error(w, "bad telegram_id", http.StatusBadRequest)
 		return
 	}
-	access, err := h.service.repo.GetAccessByTelegramID(r.Context(), telegramID)
+	if parts[1] == "resync" {
+		if err := h.service.syncAccount(r.Context(), telegramID); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	res, err := h.service.PreviewFeed(r.Context(), telegramID, feedClient{group: detectClientGroup(r), family: detectClientFamily(r)})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	_, err = h.service.ensureUserCredentialsAndSync(r.Context(), access)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	writeSubscriptionHeaders(w, res)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(res.Body)
 }
 
 // handleAdminCDNEndpoints — создание/обновление CDN-эндпоинта (POST).

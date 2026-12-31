@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"vpn-platform/internal/common/background"
 	"vpn-platform/internal/common/httpserver"
 	commonkafka "vpn-platform/internal/common/kafka"
 	"vpn-platform/internal/common/logger"
@@ -85,7 +86,17 @@ func main() {
 		SoftOverflow:     parseBoolEnv("BALANCER_SOFT_OVERFLOW", true),
 		TrialServer:      trialServer,
 		CDNQuota:         cdnQuota,
+		CatalogTTL:       5 * time.Second,
+		KeyWait:          3 * time.Second,
 	})
+
+	// Ключи прежней версии переносятся до первого запроса и события: иначе
+	// знакомые люди на минуту остались бы без ключей.
+	if n, err := repo.ImportSharedKeys(ctx); err != nil {
+		log.Fatalf("failed to import shared keys: %v", err)
+	} else if n > 0 {
+		log.Printf("[vpn-orchestrator] shared keys imported: %d", n)
+	}
 
 	httpAddr := strings.TrimSpace(os.Getenv("VPN_ORCHESTRATOR_HTTP_ADDR"))
 	if httpAddr == "" {
@@ -112,20 +123,23 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
+	// Чего дожидаться при остановке: чтение Kafka и публикация событий.
+	var work background.Group
+
 	if len(brokers) > 0 {
 		for i := 0; i < consumerWorkers; i++ {
-			go func() {
+			work.Go(func() {
 				r := commonkafka.NewReader(brokers, commonkafka.TopicSubscriptionEvents, "vpn-orchestrator-service")
 				if err := vpn_orchestrator.RunSubscriptionEventsConsumer(ctx, r, svc); err != nil {
 					log.Printf("[vpn-orchestrator] subscription events consumer stopped: %v", err)
 				}
-			}()
-			go func() {
+			})
+			work.Go(func() {
 				r := commonkafka.NewReader(brokers, commonkafka.TopicVPNEvents, "vpn-orchestrator-service")
 				if err := vpn_orchestrator.RunVPNEventsConsumer(ctx, r, svc); err != nil {
 					log.Printf("[vpn-orchestrator] vpn events consumer stopped: %v", err)
 				}
-			}()
+			})
 		}
 	}
 
@@ -136,7 +150,7 @@ func main() {
 		}
 	}()
 
-	go outbox.RunPublisher(ctx, pool, producer, "vpn-orchestrator-service")
+	work.Go(func() { outbox.RunPublisher(ctx, pool, producer, "vpn-orchestrator-service") })
 
 	go svc.RunReconcileWorker(ctx, vpn_orchestrator.ReconcileConfig{
 		Interval:        parseDurationEnv("RECONCILE_INTERVAL", 10*time.Minute),
@@ -166,13 +180,15 @@ func main() {
 	log.Println("[vpn-orchestrator] shutting down...")
 	appCancel()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Через 10 секунд Docker завершит контейнер сам, поэтому запас — две.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
+	_ = server.Shutdown(shutdownCtx)
+	work.Wait(shutdownCtx)
 	if producer != nil {
 		_ = producer.Close()
 	}
-	_ = server.Shutdown(shutdownCtx)
 }
 
 func parseDurationEnv(key string, fallback time.Duration) time.Duration {

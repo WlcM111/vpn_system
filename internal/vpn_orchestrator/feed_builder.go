@@ -1,7 +1,6 @@
 package vpn_orchestrator
 
 import (
-	"context"
 	"sort"
 	"strings"
 )
@@ -17,38 +16,13 @@ import (
 // полей сервера нет. CDN идёт последним: это запасной путь «если обычные
 // ссылки не работают».
 //
-// UUID. Учётка выписывается на пару (пользователь, item_key), то есть на каждом
-// сервере у пользователя СВОЙ UUID (см. Repository.EnsureCredentialsForItemsTx).
+// UUID. Учётка выписывается на пару (устройство, item_key), то есть на каждом
+// сервере у устройства СВОЙ UUID (см. Repository.EnsureCredentialTx).
 // Поэтому ссылка любого транспорта строится с UUID того самого FeedItem, чей
 // сервер выбрал эндпоинт.
 // ============================================================================
 
-// buildGroupedFeedLines собирает все строки подписки пользователя.
-func (s *Service) buildGroupedFeedLines(ctx context.Context, feedItems []FeedItem) ([]string, map[string]struct{}) {
-	lines, cdnServers, _ := s.buildGroupedFeedLinesForClient(ctx, feedItems, clientFamilyHapp)
-	return lines, cdnServers
-}
-
-// buildGroupedFeedLinesForClient собирает строки подписки под конкретное
-// семейство клиента (формат fragment / fm / fragmentPackets) и возвращает
-// рекомендуемую базовую конфигурацию фрагментации для заголовков подписки.
-func (s *Service) buildGroupedFeedLinesForClient(
-	ctx context.Context,
-	feedItems []FeedItem,
-	family clientFamily,
-) ([]string, map[string]struct{}, FragmentConfig) {
-	return s.buildGroupedFeedLinesWithEndpointsForClient(
-		feedItems,
-		s.loadCDNEndpoints(ctx),
-		s.loadXHTTPEndpoints(ctx),
-		s.loadHysteriaEndpoints(ctx),
-		s.loadRealityEndpoints(ctx),
-		family,
-	)
-}
-
-// buildGroupedFeedLinesWithEndpoints — та же сборка, но эндпоинты передаются
-// готовыми.
+// buildGroupedFeedLinesWithEndpoints собирает строки подписки в формате Happ.
 func (s *Service) buildGroupedFeedLinesWithEndpoints(
 	feedItems []FeedItem,
 	cdnEndpoints []CDNEndpoint,
@@ -73,6 +47,10 @@ type orderedFeedLink struct {
 	url       string
 }
 
+// buildGroupedFeedLinesWithEndpointsForClient собирает строки подписки под
+// конкретное семейство клиента (формат fragment / fm / fragmentPackets) и
+// возвращает рекомендуемую базовую конфигурацию фрагментации для заголовков
+// подписки.
 func (s *Service) buildGroupedFeedLinesWithEndpointsForClient(
 	feedItems []FeedItem,
 	cdnEndpoints []CDNEndpoint,

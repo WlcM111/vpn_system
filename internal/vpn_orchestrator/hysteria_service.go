@@ -1,9 +1,6 @@
 package vpn_orchestrator
 
-import (
-	"context"
-	"log/slog"
-)
+import "context"
 
 // ============================================================================
 // Загрузка Hysteria2-эндпоинтов.
@@ -17,20 +14,16 @@ import (
 // ============================================================================
 
 // loadHysteriaEndpoints отдаёт включённые Hysteria-эндпоинты с учётом
-// рубильника HYSTERIA_CONFIG_ENABLED.
-//
-// Ошибка чтения таблицы даёт пустой список: фид собирается без Hysteria-строк,
-// остальные транспорты работают.
-func (s *Service) loadHysteriaEndpoints(ctx context.Context) []HysteriaEndpoint {
+// рубильника HYSTERIA_CONFIG_ENABLED (см. loadTransportEndpoints).
+func (r *Repository) loadHysteriaEndpoints(ctx context.Context) ([]HysteriaEndpoint, error) {
 	if !hysteriaConfigEnabled() {
-		return nil
+		return nil, nil
 	}
-	rows, err := s.repo.ListHysteriaEndpoints(ctx)
+	rows, err := r.ListHysteriaEndpoints(ctx)
 	if err != nil {
-		slog.Error("load hysteria endpoints failed", "err", err)
-		return nil
+		return nil, err
 	}
-	return hysteriaEndpointsForIssue(rows)
+	return hysteriaEndpointsForIssue(rows), nil
 }
 
 // hysteriaEndpointsForIssue оставляет из строк таблицы только включённые.

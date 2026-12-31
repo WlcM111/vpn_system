@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -20,12 +21,13 @@ import (
 //   • он уже у этого же аккаунта                   → ничего не меняется;
 //   • он у другого аккаунта, и один из двух пуст   → пустой поглощается, права
 //     и история остаются у непустого;
-//   • оба аккаунта с правами                       → конфликт: обе записи без
+//   • оба аккаунта с правами                       → права складывает Merger
+//     (internal/merge): платная подписка может действовать только у одного;
+//   • сложить нельзя                               → конфликт: обе записи без
 //     изменений, случай попадает в account_link_conflicts.
 //
 // «Пустой» — без триала, начислений, оплат, сохранённой карты и реферальных
-// наград. Терять в нём нечего, поэтому решение однозначно. Как сложить права
-// двух непустых аккаунтов, в проекте не определено, и код этого не решает.
+// наград. Терять в нём нечего, поэтому решение однозначно.
 // ============================================================================
 
 // Identity — вид признака.
@@ -44,9 +46,9 @@ const (
 	OutcomeLinked Outcome = "linked"
 	// OutcomeAlready — признак уже принадлежал этому аккаунту.
 	OutcomeAlready Outcome = "already"
-	// OutcomeMerged — один из двух аккаунтов был пуст и поглощён.
+	// OutcomeMerged — два аккаунта стали одним.
 	OutcomeMerged Outcome = "merged"
-	// OutcomeConflict — оба аккаунта с правами, ничего не изменено.
+	// OutcomeConflict — объединить нельзя, ничего не изменено. Почему — Reason.
 	OutcomeConflict Outcome = "conflict"
 	// OutcomeOccupied — у аккаунта уже есть другой признак этого вида.
 	OutcomeOccupied Outcome = "occupied"
@@ -59,7 +61,42 @@ type LinkResult struct {
 	Outcome    Outcome
 	AccountID  int64
 	ConflictID int64
+	// Reason — причина конфликта: ReasonOtherLogin или Merged.Refusal.
+	Reason string
+	// Merge — как сложились права. nil — складывать было нечего.
+	Merge *Merged
 }
+
+// ReasonOtherLogin — у второго аккаунта уже есть и почта, и Telegram: это
+// полноценный аккаунт, и объединение отняло бы у него один из входов.
+const ReasonOtherLogin = "other_login"
+
+// Merged — итог сложения прав двух аккаунтов.
+type Merged struct {
+	// To — оставшийся аккаунт, From — поглощённый.
+	To, From int64
+	// Refusal — почему сложить нельзя; пусто — сложены.
+	Refusal string
+	// Until — до какого дня действует подписка; nil — не действует.
+	Until *time.Time
+	// Added — сколько прибавилось к сроку, TrialDropped — сколько пробного
+	// времени второго аккаунта не прибавилось.
+	Added, TrialDropped time.Duration
+	// Devices — перешло устройств, Displaced — кому не хватило места.
+	Devices   int
+	Displaced []string
+	// Refresh — на части устройств подписку нужно обновить вручную.
+	Refresh bool
+}
+
+// AddedDays — прибавленный срок в днях для человека. От начала суток до
+// объединения всегда проходит сколько-то времени, поэтому остаток округляется:
+// неделя, начатая минуту назад, — это семь дней, а не шесть.
+func (m *Merged) AddedDays() int { return int(m.Added.Round(24*time.Hour) / (24 * time.Hour)) }
+
+// Merger складывает права двух аккаунтов в открытой транзакции. Отказ — это
+// Refusal, а не ошибка: тогда он ничего не меняет.
+type Merger func(ctx context.Context, tx pgx.Tx, current, other *Account) (*Merged, error)
 
 // errRetryLink — состав участников изменился, пока шла блокировка.
 var errRetryLink = errors.New("link participants changed")
@@ -72,22 +109,23 @@ type Beginner interface {
 }
 
 // LinkTelegram привязывает подтверждённый Telegram к аккаунту.
-func LinkTelegram(ctx context.Context, db Beginner, accountID int64, p Profile) (LinkResult, error) {
+func LinkTelegram(ctx context.Context, db Beginner, accountID int64, p Profile, merge Merger) (LinkResult, error) {
 	if !IsTelegramID(p.TelegramID) {
 		return LinkResult{}, fmt.Errorf("invalid telegram id %d", p.TelegramID)
 	}
-	return link(ctx, db, accountID, linkRequest{kind: IdentityTelegram, profile: p})
+	return link(ctx, db, accountID, linkRequest{kind: IdentityTelegram, profile: p, merge: merge})
 }
 
 // LinkEmail привязывает подтверждённую почту к аккаунту.
-func LinkEmail(ctx context.Context, db Beginner, accountID int64, e Email) (LinkResult, error) {
-	return link(ctx, db, accountID, linkRequest{kind: IdentityEmail, email: e})
+func LinkEmail(ctx context.Context, db Beginner, accountID int64, e Email, merge Merger) (LinkResult, error) {
+	return link(ctx, db, accountID, linkRequest{kind: IdentityEmail, email: e, merge: merge})
 }
 
 type linkRequest struct {
 	kind    Identity
 	profile Profile
 	email   Email
+	merge   Merger
 }
 
 func link(ctx context.Context, db Beginner, accountID int64, req linkRequest) (LinkResult, error) {
@@ -160,7 +198,9 @@ func linkOnce(ctx context.Context, db Beginner, accountID int64, req linkRequest
 	owner := locked[ownerID]
 	// Владелец, у которого есть и второй способ входа, — полноценный аккаунт:
 	// поглощение отняло бы у него этот вход.
-	ownerBare := !owner.HasTelegram() || !owner.HasEmail()
+	if owner.HasTelegram() && owner.HasEmail() {
+		return conflict(ctx, tx, accountID, ownerID, req.kind, ReasonOtherLogin)
+	}
 	ownerRights, err := hasRights(ctx, tx, ownerID)
 	if err != nil {
 		return LinkResult{}, err
@@ -170,45 +210,53 @@ func linkOnce(ctx context.Context, db Beginner, accountID int64, req linkRequest
 		return LinkResult{}, err
 	}
 
+	res := LinkResult{Outcome: OutcomeMerged, AccountID: accountID}
 	switch {
-	case ownerBare && !ownerRights:
-		if err := absorb(ctx, tx, owner, cur); err != nil {
+	case !ownerRights:
+	case !curRights:
+		res.AccountID = ownerID
+	default:
+		if res.Merge, err = req.merge(ctx, tx, cur, owner); err != nil {
 			return LinkResult{}, err
 		}
-		if err := attach(ctx, tx, accountID, req); err != nil {
-			return LinkResult{}, err
+		if res.Merge.Refusal != "" {
+			return conflict(ctx, tx, accountID, ownerID, req.kind, res.Merge.Refusal)
 		}
-		if err := saveProfileIfTelegram(ctx, tx, req); err != nil {
-			return LinkResult{}, err
-		}
-		return LinkResult{Outcome: OutcomeMerged, AccountID: accountID}, tx.Commit(ctx)
+		res.AccountID = res.Merge.To
+	}
 
-	case ownerBare && !curRights:
-		// Пуст аккаунт сессии: его вход переходит к владельцу прав.
-		moved := linkRequest{kind: IdentityEmail, email: Email{Address: cur.Email, Key: cur.EmailKey}}
+	// Вход поглощённого переходит к оставшемуся.
+	to, from, moved := cur, owner, req
+	if res.AccountID == ownerID {
+		to, from = owner, cur
+		moved = linkRequest{kind: IdentityEmail, email: Email{Address: cur.Email, Key: cur.EmailKey}}
 		if req.kind == IdentityEmail {
 			moved = linkRequest{kind: IdentityTelegram, profile: Profile{TelegramID: cur.TelegramID}}
 		}
-		if err := absorb(ctx, tx, cur, owner); err != nil {
-			return LinkResult{}, err
-		}
-		if err := attach(ctx, tx, ownerID, moved); err != nil {
-			return LinkResult{}, err
-		}
-		if err := saveProfileIfTelegram(ctx, tx, req); err != nil {
-			return LinkResult{}, err
-		}
-		return LinkResult{Outcome: OutcomeMerged, AccountID: ownerID}, tx.Commit(ctx)
 	}
+	if err := absorb(ctx, tx, from, to); err != nil {
+		return LinkResult{}, err
+	}
+	if err := attach(ctx, tx, to.ID, moved); err != nil {
+		return LinkResult{}, err
+	}
+	if err := saveProfileIfTelegram(ctx, tx, req); err != nil {
+		return LinkResult{}, err
+	}
+	return res, tx.Commit(ctx)
+}
 
-	res := LinkResult{Outcome: OutcomeConflict, AccountID: accountID}
+// conflict записывает неудавшееся объединение: по номеру записи поддержка
+// находит оба аккаунта.
+func conflict(ctx context.Context, tx pgx.Tx, accountID, otherID int64, kind Identity, reason string) (LinkResult, error) {
+	res := LinkResult{Outcome: OutcomeConflict, AccountID: accountID, Reason: reason}
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO account_link_conflicts (account_id, other_account_id, identity)
-		VALUES ($1, $2, $3)
+		INSERT INTO account_link_conflicts (account_id, other_account_id, identity, reason)
+		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (account_id, other_account_id, identity) DO UPDATE
-		SET attempts = account_link_conflicts.attempts + 1, last_attempt_at = now()
+		SET attempts = account_link_conflicts.attempts + 1, last_attempt_at = now(), reason = EXCLUDED.reason
 		RETURNING id
-	`, accountID, ownerID, string(req.kind)).Scan(&res.ConflictID); err != nil {
+	`, accountID, otherID, string(kind), reason).Scan(&res.ConflictID); err != nil {
 		return LinkResult{}, fmt.Errorf("record link conflict: %w", err)
 	}
 	return res, tx.Commit(ctx)
@@ -324,8 +372,9 @@ func hasRights(ctx context.Context, tx pgx.Tx, accountID int64) (bool, error) {
 	return has, nil
 }
 
-// absorb закрывает пустой аккаунт from в пользу to. Приглашения переходят к to:
-// иначе друг, пришедший по ссылке, перестал бы засчитываться.
+// absorb закрывает аккаунт from в пользу to. Права к этому моменту уже у to.
+// Приглашения переходят к to: иначе друг, пришедший по ссылке, перестал бы
+// засчитываться.
 func absorb(ctx context.Context, tx pgx.Tx, from, to *Account) error {
 	steps := []string{
 		// Кто пригласил поглощаемого — если у нового владельца ещё нет
@@ -333,13 +382,22 @@ func absorb(ctx context.Context, tx pgx.Tx, from, to *Account) error {
 		`UPDATE referrals SET referee_telegram_id = $2
 		 WHERE referee_telegram_id = $1 AND referrer_telegram_id <> $2
 		   AND NOT EXISTS (SELECT 1 FROM referrals WHERE referee_telegram_id = $2)`,
-		// Кого пригласил поглощаемый (наград за них ещё не было).
+		// Кого пригласил поглощаемый.
 		`UPDATE referrals SET referrer_telegram_id = $2
 		 WHERE referrer_telegram_id = $1 AND referee_telegram_id <> $2`,
 		// Личный код: разосланная ссылка продолжает работать. Если код есть у
 		// обоих, старый находит владельца через merged_into.
 		`UPDATE referral_codes SET telegram_id = $2
 		 WHERE telegram_id = $1 AND NOT EXISTS (SELECT 1 FROM referral_codes WHERE telegram_id = $2)`,
+		// Браузеры, с которых заходили: по ним видно приглашение самого себя.
+		`INSERT INTO web_devices (device_hash, account_id, created_at)
+		 SELECT device_hash, $2::bigint, created_at FROM web_devices WHERE account_id = $1::bigint
+		 ON CONFLICT DO NOTHING`,
+		// Кто отказался от подсказок хотя бы в одном аккаунте, тот отказался.
+		`UPDATE accounts SET tips_enabled = tips_enabled AND (SELECT tips_enabled FROM accounts WHERE account_id = $1)
+		 WHERE account_id = $2`,
+		`UPDATE account_link_conflicts SET resolved_at = now()
+		 WHERE resolved_at IS NULL AND ((account_id = $1 AND other_account_id = $2) OR (account_id = $2 AND other_account_id = $1))`,
 		`UPDATE accounts
 		 SET telegram_id = NULL, telegram_verified_at = NULL,
 		     email = NULL, email_key = NULL, email_verified_at = NULL,

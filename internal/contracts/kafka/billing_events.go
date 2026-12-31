@@ -7,6 +7,8 @@ type BillingCheckoutType string
 const (
 	BillingCheckoutTypeSubscription BillingCheckoutType = "subscription_purchase"
 	BillingCheckoutTypeBindCard     BillingCheckoutType = "bind_card"
+	// BillingCheckoutTypeExtraDevice — места под устройства сверх тарифа.
+	BillingCheckoutTypeExtraDevice BillingCheckoutType = "extra_device"
 )
 
 type BillingChargeSource string
@@ -30,7 +32,10 @@ const (
 )
 
 type BillingPaymentSucceededEvent struct {
-	Type             BillingEventType    `json:"type"`
+	Type BillingEventType `json:"type"`
+	// CommandID — только у повторного события (billing.RepeatLostPayments): по
+	// номеру платежа получатель счёл бы его уже обработанным.
+	CommandID        string              `json:"command_id,omitempty"`
 	CheckoutType     BillingCheckoutType `json:"checkout_type"`
 	ChargeSource     BillingChargeSource `json:"charge_source"`
 	TelegramID       int64               `json:"telegram_id"`
@@ -48,6 +53,26 @@ type BillingPaymentSucceededEvent struct {
 	// OrderedAt — когда оформлен заказ: по нему выбираются условия акции, если
 	// оплата подтвердилась уже после её окончания.
 	OrderedAt time.Time `json:"ordered_at,omitzero"`
+	// Places — места под устройства, оплаченные этим заказом. Есть у покупки
+	// мест и у покупки тарифа, в сумму которой они вошли.
+	Places *PlacesOrder `json:"places,omitempty"`
+}
+
+// PlacesOrder — за какие места и на сколько дней заплачено. Состав фиксируется
+// при выставлении счёта: пока его оплачивают, подписку могли продлить, и место
+// не должно вырасти вместе с ней бесплатно.
+type PlacesOrder struct {
+	Items []PlaceItem `json:"items"`
+	// Until — конец подписки, до которого оплачены места. Только у покупки мест:
+	// при покупке тарифа срок известен после начисления.
+	Until time.Time `json:"until,omitzero"`
+}
+
+// PlaceItem — одно место заказа.
+type PlaceItem struct {
+	// ID — номер места (subscription_device_places); 0 — новое.
+	ID   int64 `json:"id,omitempty"`
+	Days int   `json:"days"`
 }
 
 type BillingPaymentCanceledEvent struct {

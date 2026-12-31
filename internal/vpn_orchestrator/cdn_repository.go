@@ -63,7 +63,7 @@ func (r *Repository) ListEnabledCDNEndpoints(ctx context.Context) ([]CDNEndpoint
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	rows, err := r.pool.Query(queryCtx, `
+	rows, err := r.q.Query(queryCtx, `
 		SELECT
 			cdn_key, COALESCE(server_key, ''), enabled, sort_order, inbound_tag,
 			address, server_name, host, port, xhttp_path, mode, fingerprint, alpn, remarks,

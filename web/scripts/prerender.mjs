@@ -16,6 +16,7 @@ const config = {
   ...catalog,
   bot: "{{bot}}",
   friend_rule: "{{friend_rule}}",
+  device_rule: "{{device_rule}}",
   support: { email: "{{support_email}}", telegram: "{{support_telegram}}" },
   plans: catalog.plans.map((p) => ({ ...p, price_rub: `{{price:${p.code}}}`, month_rub: `{{month:${p.code}}}` })),
   offers: Object.fromEntries(

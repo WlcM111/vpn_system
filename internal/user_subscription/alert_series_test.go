@@ -31,7 +31,7 @@ func TestActivationSeriesExistFromStart(t *testing.T) {
 			got[labels["source"]+"/"+labels["result"]] = m.GetCounter().GetValue()
 		}
 	}
-	if want := map[string]float64{"initial/applied": 0, "recurring/applied": 0}; !reflect.DeepEqual(got, want) {
+	if want := map[string]float64{"initial/applied": 0, "recurring/applied": 0, "places/applied": 0}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("series = %v, want %v", got, want)
 	}
 }

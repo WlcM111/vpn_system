@@ -118,12 +118,19 @@ func TestHysteriaEndpointsComeOnlyFromTable(t *testing.T) {
 	ctx := context.Background()
 	pool := startOrchestratorDB(t)
 	repo := NewRepository(pool)
-	svc := &Service{repo: repo}
 	t.Setenv("HYSTERIA_CONFIG_ENABLED", "true")
 	t.Setenv("HYSTERIA_ADDRESS", "env.example")
 	t.Setenv("HYSTERIA_SERVER_KEY", "lt-1")
 
-	if got := svc.loadHysteriaEndpoints(ctx); len(got) != 0 {
+	load := func() []HysteriaEndpoint {
+		t.Helper()
+		got, err := repo.loadHysteriaEndpoints(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := load(); len(got) != 0 {
 		t.Fatalf("пустая таблица: %+v, ожидалось пусто", got)
 	}
 	if err := repo.UpsertAdminNode(ctx, AdminNodeRequest{ServerKey: "lt-1", NodeID: "node-lt", PublicHost: "lt.example"}); err != nil {
@@ -135,7 +142,7 @@ func TestHysteriaEndpointsComeOnlyFromTable(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := svc.loadHysteriaEndpoints(ctx); len(got) != 0 {
+	if got := load(); len(got) != 0 {
 		t.Fatalf("строка выключена, но к выдаче: %+v", got)
 	}
 	on := true
@@ -144,7 +151,7 @@ func TestHysteriaEndpointsComeOnlyFromTable(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := svc.loadHysteriaEndpoints(ctx); len(got) != 1 || got[0].HysteriaKey != "lt-hy" {
+	if got := load(); len(got) != 1 || got[0].HysteriaKey != "lt-hy" {
 		t.Fatalf("строка включена: %+v, ожидался lt-hy", got)
 	}
 }
@@ -156,7 +163,6 @@ func TestXHTTPEndpointsRepository(t *testing.T) {
 	ctx := context.Background()
 	pool := startOrchestratorDB(t)
 	repo := NewRepository(pool)
-	svc := &Service{repo: repo}
 
 	if err := repo.UpsertAdminNode(ctx, AdminNodeRequest{ServerKey: "ro-1", NodeID: "node-ro", PublicHost: "ro.example"}); err != nil {
 		t.Fatal(err)
@@ -175,8 +181,8 @@ func TestXHTTPEndpointsRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := svc.loadXHTTPEndpoints(ctx)
-	if len(got) != 1 {
+	got, err := repo.loadXHTTPEndpoints(ctx)
+	if err != nil || len(got) != 1 {
 		t.Fatalf("включённых эндпоинтов %d, ожидался 1: %+v", len(got), got)
 	}
 	e := got[0]
@@ -198,7 +204,7 @@ func TestXHTTPEndpointsRepository(t *testing.T) {
 	if err := repo.DeleteXHTTPEndpoint(ctx, "ro-1-xhttp"); err != nil {
 		t.Fatal(err)
 	}
-	if got := svc.loadXHTTPEndpoints(ctx); len(got) != 0 {
+	if got, err := repo.loadXHTTPEndpoints(ctx); err != nil || len(got) != 0 {
 		t.Fatalf("после удаления: %+v", got)
 	}
 }

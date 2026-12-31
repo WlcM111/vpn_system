@@ -95,14 +95,16 @@ func TestE2EPaymentGrantsAccess(t *testing.T) {
 	waitForActiveSubscription(t, pool, telegramID)
 	t.Log("подписка активирована")
 
-	// Шаг 6. Оркестратор должен выдать креды (subscription.events → orchestrator).
-	waitForCredentials(t, pool, telegramID)
-	t.Log("доступы выданы")
-
-	// Шаг 7. Фид подписки отдаёт рабочий конфиг.
+	// Шаг 6. Приложение добавляет подписку: называет номер устройства, занимает
+	// место и получает свои ключи.
 	token := fetchToken(t, pool, telegramID)
-	body := fetchFeed(t, token)
+	body := fetchFeed(t, token, "e2e-phone")
+	if n := deviceCredentials(t, pool, telegramID); n == 0 {
+		t.Fatal("ключи устройства не выданы")
+	}
+	t.Log("устройство добавлено, ключи выданы")
 
+	// Шаг 7. В подписке рабочий конфиг.
 	if !strings.Contains(body, "vless://") {
 		t.Fatalf("фид не содержит конфигурации:\n%s", body)
 	}
@@ -319,15 +321,15 @@ func waitForActiveSubscription(t *testing.T, pool *pgxpool.Pool, telegramID int6
 	})
 }
 
-func waitForCredentials(t *testing.T, pool *pgxpool.Pool, telegramID int64) {
+// deviceCredentials — сколько ключей включено у устройств человека.
+func deviceCredentials(t *testing.T, pool *pgxpool.Pool, telegramID int64) int {
 	t.Helper()
-	waitUntil(t, "выдачу доступов", func() bool {
-		var n int
-		err := pool.QueryRow(context.Background(),
-			`SELECT count(*) FROM vpn_user_node_credentials
-			 WHERE telegram_id = $1 AND enabled = true`, telegramID).Scan(&n)
-		return err == nil && n > 0
-	})
+	var n int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM vpn_device_credentials WHERE telegram_id = $1 AND enabled = true`, telegramID).Scan(&n); err != nil {
+		t.Fatalf("ключи устройств: %v", err)
+	}
+	return n
 }
 
 func fetchToken(t *testing.T, pool *pgxpool.Pool, telegramID int64) string {
@@ -340,9 +342,17 @@ func fetchToken(t *testing.T, pool *pgxpool.Pool, telegramID int64) string {
 	return token
 }
 
-func fetchFeed(t *testing.T, token string) string {
+// fetchFeed обновляет подписку так, как это делает Happ на устройстве device.
+func fetchFeed(t *testing.T, token, device string) string {
 	t.Helper()
-	resp, err := http.Get(orchestratorURL + "/sub/" + token)
+	req, err := http.NewRequest(http.MethodGet, orchestratorURL+"/sub/"+token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("User-Agent", "Happ/4.5.0/ios")
+	req.Header.Set("X-HWID", device)
+	req.Header.Set("X-Device-OS", "iOS")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("запрос фида: %v", err)
 	}

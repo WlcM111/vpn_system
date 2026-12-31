@@ -35,11 +35,14 @@ func Load(ctx context.Context, pool *pgxpool.Pool, accountID int64, usersPerMont
 	if err != nil {
 		return nil, err
 	}
-	var converted, granted int
+	converted, err := CountedTx(ctx, pool, accountID)
+	if err != nil {
+		return nil, err
+	}
+	var granted int
 	if err := pool.QueryRow(ctx, `
-		SELECT (SELECT COUNT(*) FROM referrals WHERE referrer_telegram_id = $1 AND status = 'converted'),
-		       (SELECT COALESCE(SUM(months_granted), 0) FROM referral_reward_grants WHERE referrer_telegram_id = $1)
-	`, accountID).Scan(&converted, &granted); err != nil {
+		SELECT COALESCE(SUM(months_granted), 0) FROM referral_reward_grants WHERE referrer_telegram_id = $1
+	`, accountID).Scan(&granted); err != nil {
 		return nil, fmt.Errorf("load referral stats: %w", err)
 	}
 	return &Stats{
@@ -48,6 +51,32 @@ func Load(ctx context.Context, pool *pgxpool.Pool, accountID int64, usersPerMont
 		AvailableMonths: max(converted/usersPerMonth-granted, 0),
 		UsersPerMonth:   usersPerMonth,
 	}, nil
+}
+
+// Querier — пул или транзакция.
+type Querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// CountedTx — сколько приглашённых засчитано. Друг, который подключён с того же
+// устройства, что и пригласивший, не засчитывается: это второй аккаунт того же
+// человека.
+func CountedTx(ctx context.Context, q Querier, referrerID int64) (int, error) {
+	var n int
+	err := q.QueryRow(ctx, `
+		SELECT COUNT(*) FROM referrals r
+		WHERE r.referrer_telegram_id = $1 AND r.status = 'converted'
+		  AND NOT EXISTS (
+			SELECT 1 FROM subscription_devices a
+			JOIN subscription_devices b ON b.hwid_hash = a.hwid_hash
+			WHERE a.account_id = r.referrer_telegram_id AND a.added_at IS NOT NULL
+			  AND b.account_id = r.referee_telegram_id AND b.added_at IS NOT NULL
+		  )
+	`, referrerID).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("count invited friends: %w", err)
+	}
+	return n, nil
 }
 
 // ValidCode сообщает, может ли строка быть личным кодом.

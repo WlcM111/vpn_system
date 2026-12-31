@@ -7,7 +7,9 @@ import { ignoreAppLinks } from "../screens/screens.ts";
 import {
   accountByEmail,
   appLaunches,
+  Device,
   expect,
+  linkOf,
   loginByEmail,
   newAddress,
   newEmail,
@@ -23,7 +25,6 @@ const schemes: Record<string, RegExp> = {
   happ: /^happ:\/\/add\//,
   incy: /^incy:\/\/add\//,
   v2raytun: /^v2raytun:\/\/import\//,
-  streisand: /^streisand:\/\/import\//,
 };
 /** Официальный пакет Happ для Linux не регистрирует свою схему: только вручную. */
 const byLink = (platform: string, app: string) => `${platform}/${app}` !== "linux/happ";
@@ -33,16 +34,11 @@ const appChoice = (page: Page, name: string) => page.locator(".apps").getByRole(
 const connectButton = (page: Page) =>
   page.locator(".connect-go").getByRole("link", { name: "Подключить", exact: true });
 
-/** Новый аккаунт с пробным периодом и выданным доступом на узле. */
+/** Новый аккаунт с пробным периодом. */
 async function withAccess(page: Page, name = "connect"): Promise<string> {
   const email = newEmail(name);
   await loginByEmail(page, email, "/login?trial");
   await expect(page.getByRole("heading", { name: /^Доступ до/ })).toBeVisible();
-  const id = await accountByEmail(email);
-  await until(
-    "учётка на узле",
-    async () => (await sql("SELECT 1 FROM vpn_user_node_credentials WHERE telegram_id = $1 AND enabled", id))[0],
-  );
   return email;
 }
 
@@ -51,12 +47,6 @@ async function personalLink(page: Page): Promise<string> {
   await page.locator("summary", { hasText: "Добавить вручную" }).click();
   await page.getByRole("button", { name: "Показать ссылку" }).click();
   return (await page.locator(".secret code").textContent()) ?? "";
-}
-
-async function feed(url: string): Promise<{ status: number; body: string }> {
-  const r = await fetch(url, { headers: { "User-Agent": "Happ/6.7.0" } });
-  const raw = await r.text();
-  return { status: r.status, body: /^[A-Za-z0-9+/=\s]+$/.test(raw) ? Buffer.from(raw, "base64").toString() : raw };
 }
 
 test("у каждого устройства — свои приложения, и для каждого есть рабочая ссылка и ручной путь", async ({ page }) => {
@@ -68,6 +58,7 @@ test("у каждого устройства — свои приложения, 
     links.set(`${link.platform}/${link.app}`, link);
   });
   await withAccess(page);
+  const phone = new Device();
   await page.goto("/app/connect");
   await page.locator(".devices").waitFor();
   for (const { id: platform, title } of catalog.platforms as { id: PlatformId; title: string }[]) {
@@ -96,9 +87,9 @@ test("у каждого устройства — свои приложения, 
       expect((link.others ?? []).map((o) => o.app)).toEqual(rest);
       for (const o of link.others ?? []) opens(o.import_url, o.app);
 
-      const got = await feed(link.subscription_url);
+      const got = await phone.refresh(link.subscription_url);
       expect(got.status).toBe(200);
-      expect(got.body).toContain("vless://");
+      expect(got.keys, what).toHaveLength(1);
       expect(app.manual.length).toBeGreaterThan(1);
     }
   }
@@ -135,10 +126,14 @@ test("приложение не открылось: страница предл�
 
 test("нажатие не выдаётся за успех: отметка появляется, только когда сервер увидел трафик", async ({ page }) => {
   await ignoreAppLinks(page);
-  const email = await withAccess(page);
+  const id = await accountByEmail(await withAccess(page));
   await page.goto("/app/connect");
   await connectButton(page).click();
   await expect(page.getByText("Ждём подключения")).toBeVisible();
+
+  // Приложение получило подписку: видно, какое устройство добавлено, но это ещё не подключение.
+  expect((await new Device("iPhone 15").refresh(await linkOf(id))).keys).toHaveLength(1);
+  await expect(page.getByText("Подписка добавлена: iPhone 15")).toBeVisible({ timeout: 20_000 });
   await page.waitForTimeout(6_000);
   await expect(page.getByText("VPN работает")).toBeHidden();
 
@@ -146,8 +141,9 @@ test("нажатие не выдаётся за успех: отметка по�
     `INSERT INTO vpn_user_traffic_node (telegram_id, node_id, uplink, downlink, updated_at, reported_at, last_traffic_at)
      VALUES ($1, 'e2e-node-1', 1000, 5000, now(), now(), now())
      ON CONFLICT (telegram_id, node_id) DO UPDATE SET downlink = 5000, last_traffic_at = now(), reported_at = now()`,
-    await accountByEmail(email),
+    id,
   );
+  await sql("UPDATE subscription_devices SET last_traffic_at = now() WHERE account_id = $1", id);
   await expect(page.getByText("VPN работает")).toBeVisible({ timeout: 20_000 });
   await page.goto("/app");
   await expect(page.getByText(/^Последнее подключение: сегодня/)).toBeVisible();
@@ -168,20 +164,25 @@ test("ручной импорт: ссылка скрыта, копируется
   await page.getByRole("button", { name: "Скопировать ссылку" }).click();
   await expect(page.getByRole("button", { name: "Скопировано" })).toBeVisible();
   if (browserName === "chromium") expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(url);
-  expect((await feed(url)).body).toContain("vless://");
+  expect((await new Device().refresh(url)).keys).toHaveLength(1);
 });
 
 test("перевыпуск: прежняя ссылка перестаёт работать сразу", async ({ page }) => {
   await withAccess(page);
+  const phone = new Device();
   await page.goto("/app/connect");
   const old = await personalLink(page);
+  const before = await phone.refresh(old);
+  expect(before.keys).toHaveLength(1);
   await page.getByRole("button", { name: "Выпустить новую ссылку" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Выпустить новую" }).click();
   await expect(page.getByText("Новая ссылка готова")).toBeVisible();
   const fresh = await personalLink(page);
   expect(fresh).not.toBe(old);
-  expect((await feed(fresh)).body).toContain("vless://");
-  expect((await feed(old)).body).not.toContain("203.0.113.10");
+  const after = await phone.refresh(fresh);
+  expect(after.keys).toHaveLength(1);
+  expect(after.keys, "прежние ключи не действуют").not.toEqual(before.keys);
+  expect((await phone.refresh(old)).keys).toEqual([]);
 });
 
 test("из бота: устройство → приложение → «Подключить» → та же подписка, что на сайте", async ({ page }) => {
@@ -314,8 +315,9 @@ test("без доступа страница объясняет, что дела
   await expect(page.getByText("Сначала нужен доступ")).toBeVisible();
   await page.getByRole("link", { name: "Включить пробный период" }).click();
   await expect(page.getByRole("button", { name: "Включить 7 дней бесплатно" })).toBeVisible();
-  // Неизвестная ссылка отвечает заглушкой «подписка закончилась» без серверов.
-  const stub = await feed(`${ORCHESTRATOR}/sub/no-such-token`);
-  expect(stub.body).toContain("127.0.0.1");
-  expect(stub.body).not.toContain("203.0.113.10");
+  // Неизвестная ссылка отвечает пояснением вместо серверов.
+  const stub = await new Device().refresh(`${ORCHESTRATOR}/sub/no-such-token`);
+  expect(stub.status).toBe(200);
+  expect(stub.keys).toEqual([]);
+  expect(decodeURIComponent(stub.body)).toContain("Эта ссылка больше не действует");
 });

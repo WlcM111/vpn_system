@@ -20,8 +20,10 @@ const (
 	// btnDownloadVPN — прежняя кнопка на этом месте; остаётся на старых
 	// клавиатурах и открывает то же самое.
 	btnDownloadVPN = "⬇️ Скачать приложение"
-	btnSupport     = "🆘 Поддержка"
-	btnMainMenu    = "🏠 Главное меню"
+	// btnDevices — список устройств, места сверх тарифа, отключение.
+	btnDevices  = "📱 Управление устройствами"
+	btnSupport  = "🆘 Поддержка"
+	btnMainMenu = "🏠 Главное меню"
 
 	// Новый раздел «Описание услуг» и кнопки документов.
 	btnServicesInfo = "📄 Описание услуг"
@@ -99,6 +101,9 @@ func mainMenuKeyboard() tgbotapi.ReplyKeyboardMarkup {
 		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton(btnConnect),
 			tgbotapi.NewKeyboardButton(btnSupport),
+		),
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton(btnDevices),
 		),
 		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton(btnServicesInfo),

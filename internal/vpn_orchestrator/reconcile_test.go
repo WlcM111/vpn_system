@@ -116,6 +116,17 @@ func TestConfirmed(t *testing.T) {
 	}
 }
 
+func TestAgentKeepsConnections(t *testing.T) {
+	for version, want := range map[string]bool{
+		"": false, "vpn-node-agent/1.1.0": false, "vpn-node-agent/0.9": false, "agent": false,
+		"vpn-node-agent/1.2.0": true, "vpn-node-agent/1.10.3": true, "vpn-node-agent/2.0.0": true,
+	} {
+		if got := (nodeReport{AgentVersion: version}).keepsConnections(); got != want {
+			t.Errorf("%q: %v, ожидалось %v", version, got, want)
+		}
+	}
+}
+
 func TestTrackShortage(t *testing.T) {
 	r := newReconciler(&Service{}, ReconcileConfig{RefreshInterval: 24 * time.Hour})
 	now := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)

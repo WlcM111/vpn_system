@@ -34,6 +34,7 @@ import (
 //   c:r             смена региона App Store
 //   c:l:<п>         ссылка для ручного импорта
 //   a:<действие>    kafkacontracts.TgAction и локальные действия ниже
+//   d…              управление устройствами (handlers_devices.go)
 // ============================================================================
 
 const (
@@ -44,10 +45,18 @@ const (
 	actionTipsOn kafkacontracts.TgAction = "tips_on"
 )
 
-// screen — текст (Markdown) и inline-кнопки.
+// screen — текст и inline-кнопки. mode — разметка текста; пусто — Markdown.
 type screen struct {
 	text string
+	mode string
 	rows [][]tgbotapi.InlineKeyboardButton
+}
+
+func (s *screen) parseMode() string {
+	if s.mode != "" {
+		return s.mode
+	}
+	return "Markdown"
 }
 
 func (s *screen) row(b ...tgbotapi.InlineKeyboardButton) { s.rows = append(s.rows, b) }
@@ -270,7 +279,7 @@ func (a *App) requestLink(ctx context.Context, chatID int64, client string) bool
 
 func (a *App) sendScreen(chatID int64, s screen) {
 	msg := tgbotapi.NewMessage(chatID, s.text)
-	msg.ParseMode = "Markdown"
+	msg.ParseMode = s.parseMode()
 	msg.DisableWebPagePreview = true
 	msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(s.rows...)
 	if _, err := a.bot.Send(msg); err != nil {
@@ -282,7 +291,7 @@ func (a *App) sendScreen(chatID int64, s screen) {
 // его уже нельзя изменить (старое, удалено), экран приходит новым.
 func (a *App) editScreen(chatID int64, messageID int, s screen) {
 	edit := tgbotapi.NewEditMessageTextAndMarkup(chatID, messageID, s.text, tgbotapi.NewInlineKeyboardMarkup(s.rows...))
-	edit.ParseMode = "Markdown"
+	edit.ParseMode = s.parseMode()
 	edit.DisableWebPagePreview = true
 	_, err := a.bot.Send(edit)
 	if err == nil || strings.Contains(err.Error(), "message is not modified") {
@@ -304,14 +313,21 @@ func (a *App) handleCallbackQuery(ctx context.Context, cq *tgbotapi.CallbackQuer
 	}
 	private := cq.From != nil && cq.Message != nil && cq.Message.Chat != nil &&
 		cq.Message.Chat.Type == "private" && cq.Message.Chat.ID == cq.From.ID
-	known := cq.Data == cbConnect || strings.HasPrefix(cq.Data, cbConnect+":") || strings.HasPrefix(cq.Data, cbAction)
+	forDevices := cq.Data == cbDevices || strings.HasPrefix(cq.Data, cbDevices+":")
+	known := forDevices || cq.Data == cbConnect || strings.HasPrefix(cq.Data, cbConnect+":") || strings.HasPrefix(cq.Data, cbAction)
 	if !private || !known {
 		a.answerCallback(cq.ID, staleCallbackText)
 		return
 	}
 	chatID := cq.From.ID
-	unlock := a.lockChat(chatID)
-	defer unlock()
+	leave, verdict := a.gates.enter(chatID)
+	if verdict != gatePass {
+		if verdict == gateWarn {
+			a.answerCallback(cq.ID, tooFastText)
+		}
+		return
+	}
+	defer leave()
 
 	state, err := a.stateStore.Get(ctx, chatID)
 	if err != nil || state == nil {
@@ -323,6 +339,10 @@ func (a *App) handleCallbackQuery(ctx context.Context, cq *tgbotapi.CallbackQuer
 
 	if action, ok := strings.CutPrefix(cq.Data, cbAction); ok {
 		a.handleAction(ctx, cq.ID, chatID, state, kafkacontracts.TgAction(action))
+		return
+	}
+	if forDevices {
+		a.handleDevicesCallback(ctx, cq, chatID, state)
 		return
 	}
 	if client, ok := strings.CutPrefix(cq.Data, "c:l:"); ok {
@@ -373,6 +393,9 @@ func (a *App) handleAction(ctx context.Context, callbackID string, chatID int64,
 	case kafkacontracts.TgActionFriends:
 		a.answerCallback(callbackID, "")
 		a.handleReferralMenu(ctx, chatID, state)
+	case kafkacontracts.TgActionDevices:
+		a.answerCallback(callbackID, "")
+		a.handleDevices(ctx, chatID, state)
 	case actionTrial:
 		a.answerCallback(callbackID, "")
 		a.handleStartTrial(ctx, chatID, state)

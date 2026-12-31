@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"vpn-platform/internal/billing"
+	"vpn-platform/internal/common/background"
 	"vpn-platform/internal/common/httpserver"
 	commonkafka "vpn-platform/internal/common/kafka"
 	"vpn-platform/internal/common/logger"
@@ -78,21 +79,24 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
+	// Чего дожидаться при остановке: чтение Kafka и публикация событий.
+	var work background.Group
+
 	// S1: пул воркеров на партиции (см. комментарий в vpn-orchestrator).
 	if len(brokers) > 0 {
 		for i := 0; i < consumerWorkers; i++ {
-			go func() {
+			work.Go(func() {
 				r := commonkafka.NewReader(brokers, commonkafka.TopicBillingCommands, "billing-service")
 				if err := billing.RunCommandConsumer(ctx, r, svc); err != nil {
 					log.Printf("[billing] command consumer stopped: %v", err)
 				}
-			}()
-			go func() {
+			})
+			work.Go(func() {
 				r := commonkafka.NewReader(brokers, commonkafka.TopicSubscriptionEvents, "billing-service")
 				if err := billing.RunSubscriptionEventsConsumer(ctx, r, svc); err != nil {
 					log.Printf("[billing] subscription events consumer stopped: %v", err)
 				}
-			}()
+			})
 		}
 	}
 
@@ -101,7 +105,8 @@ func main() {
 	go billing.RunRefundRetryWorker(ctx, svc)
 	go billing.RunPlategaReconciler(ctx, svc)
 	go billing.RunYooKassaReconciler(ctx, svc)
-	go outbox.RunPublisher(ctx, pool, producer, "billing-service")
+	go billing.RunLostPaymentsWorker(ctx, svc)
+	work.Go(func() { outbox.RunPublisher(ctx, pool, producer, "billing-service") })
 	httpserver.RegisterLivez(mux)
 	httpserver.RegisterReadyz(mux, func(ctx context.Context) error {
 		return pool.Ping(ctx)
@@ -118,13 +123,15 @@ func main() {
 	log.Println("[billing] shutting down...")
 	appCancel()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Через 10 секунд Docker завершит контейнер сам, поэтому запас — две.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
+	_ = server.Shutdown(shutdownCtx)
+	work.Wait(shutdownCtx)
 	if producer != nil {
 		_ = producer.Close()
 	}
-	_ = server.Shutdown(shutdownCtx)
 }
 
 func parseIntEnv(key string, fallback int) int {

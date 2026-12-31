@@ -138,10 +138,11 @@ func classifySend(err error) (outcome sendOutcome, reason string, retry time.Dur
 			return sendRejected, fmt.Sprintf("telegram_%d", api.Code), 0
 		}
 	}
-	// Соединение не установлено — запрос до Telegram не дошёл.
+	// Соединение (напрямую или через прокси) не установлено — запрос до Telegram
+	// не дошёл.
 	var op *net.OpError
 	var dns *net.DNSError
-	if errors.As(err, &dns) || (errors.As(err, &op) && op.Op == "dial") {
+	if errors.As(err, &dns) || (errors.As(err, &op) && (op.Op == "dial" || op.Op == "proxyconnect")) {
 		return sendNotAccepted, "no_connection", time.Minute
 	}
 	return sendUncertain, "no_response", 0

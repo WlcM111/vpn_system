@@ -13,6 +13,7 @@ import (
 	"vpn-platform/internal/accounts"
 	commonmetrics "vpn-platform/internal/common/metrics"
 	kafkacontracts "vpn-platform/internal/contracts/kafka"
+	"vpn-platform/internal/devices"
 	"vpn-platform/internal/nudges"
 
 	"github.com/jackc/pgx/v5"
@@ -133,7 +134,7 @@ func (r *Repository) GrantBonusDaysTx(ctx context.Context, tx pgx.Tx, telegramID
 		return BonusGrantResult{Outcome: BonusDeferredBilling, State: s}, nil
 	}
 
-	var until time.Time
+	var from, until time.Time
 	err = tx.QueryRow(ctx, `
 		INSERT INTO subscription_grants (
 			telegram_id, source, business_key, duration_days,
@@ -147,8 +148,8 @@ func (r *Repository) GrantBonusDaysTx(ctx context.Context, tx pgx.Tx, telegramID
 			WHERE telegram_id = $1::bigint
 		) b
 		ON CONFLICT (telegram_id, source, business_key) DO NOTHING
-		RETURNING effective_until
-	`, telegramID, campaign, days, bonusGrantSource).Scan(&until)
+		RETURNING effective_from, effective_until
+	`, telegramID, campaign, days, bonusGrantSource).Scan(&from, &until)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return BonusGrantResult{Outcome: BonusAlreadyGranted, State: s}, nil
 	}
@@ -175,6 +176,9 @@ func (r *Repository) GrantBonusDaysTx(ctx context.Context, tx pgx.Tx, telegramID
 		WHERE telegram_id = $1
 	`, telegramID, until); err != nil {
 		return BonusGrantResult{}, fmt.Errorf("extend subscription for bonus tx: %w", err)
+	}
+	if err := devices.FollowTx(ctx, tx, telegramID, from, until); err != nil {
+		return BonusGrantResult{}, err
 	}
 	if _, err := r.ensureTokenTx(ctx, tx, telegramID, &until); err != nil {
 		return BonusGrantResult{}, err

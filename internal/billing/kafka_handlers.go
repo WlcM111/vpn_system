@@ -39,6 +39,13 @@ func RunCommandConsumer(ctx context.Context, reader *kafkago.Reader, service *Se
 					}
 					return service.HandleCreateSubscriptionCheckout(opCtx, &cmd)
 
+				case string(kafkacontracts.BillingCommandCreateDeviceCheckout):
+					var cmd kafkacontracts.CreateDeviceCheckoutCommand
+					if err := json.Unmarshal(msg.Value, &cmd); err != nil {
+						return commonkafka.ErrSkip
+					}
+					return service.HandleCreateDeviceCheckout(opCtx, &cmd)
+
 				case string(kafkacontracts.BillingCommandBindCard):
 					var cmd kafkacontracts.BindCardCommand
 					if err := json.Unmarshal(msg.Value, &cmd); err != nil {
@@ -119,16 +126,7 @@ func processBillingMessageOnce(
 	orderID string,
 	handle func(opCtx context.Context) error,
 ) error {
-	messageID := commandID
-	if messageID == "" && paymentID != "" {
-		messageID = paymentID + ":" + eventType
-	}
-	if messageID == "" && orderID != "" {
-		messageID = orderID + ":" + eventType
-	}
-	if messageID == "" {
-		messageID = msg.Topic + ":" + string(msg.Key) + ":" + fmt.Sprint(msg.Partition) + ":" + fmt.Sprint(msg.Offset)
-	}
+	messageID := outbox.MessageID(msg, commandID, paymentID, orderID, eventType)
 
 	tx, err := service.repo.pool.Begin(ctx)
 	if err != nil {

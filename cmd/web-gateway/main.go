@@ -11,10 +11,12 @@ import (
 	"syscall"
 	"time"
 
+	"vpn-platform/internal/common/background"
 	"vpn-platform/internal/common/httpserver"
 	commonkafka "vpn-platform/internal/common/kafka"
 	"vpn-platform/internal/common/logger"
 	commonmetrics "vpn-platform/internal/common/metrics"
+	"vpn-platform/internal/common/outbox"
 	"vpn-platform/internal/common/postgres"
 	"vpn-platform/internal/web_gateway"
 )
@@ -47,13 +49,15 @@ func main() {
 	producer := commonkafka.NewProducer(brokers)
 	defer func() { _ = producer.Close() }()
 
-	app, err := web_gateway.New(cfg, pool, producer)
+	app, err := web_gateway.New(cfg, pool, outbox.NewCommands(producer, pool))
 	if err != nil {
 		log.Fatalf("[web] %v", err)
 	}
 	commonmetrics.StartServer(ctx, ":9090")
 	go app.RunCleanup(ctx)
 	go app.WatchPromo(ctx)
+	var work background.Group
+	work.Go(func() { app.CountVisits(ctx) })
 
 	mux := http.NewServeMux()
 	httpserver.RegisterLivez(mux)
@@ -74,9 +78,11 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("[web] shutting down...")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Через 10 секунд Docker завершит контейнер сам, поэтому запас — две.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	_ = server.Shutdown(shutdownCtx)
+	work.Wait(shutdownCtx)
 }
 
 func splitList(s string) []string {

@@ -30,6 +30,7 @@ func (a *App) cleanup(ctx context.Context) error {
 		`DELETE FROM web_sessions WHERE COALESCE(revoked_at, expires_at) < now() - interval '30 days'
 		    OR last_seen_at < now() - interval '60 days'`,
 		`DELETE FROM web_commands WHERE created_at < now() - interval '180 days'`,
+		`DELETE FROM source_visits WHERE day < current_date - 730`,
 	} {
 		if _, err := a.pool.Exec(ctx, q); err != nil {
 			return err

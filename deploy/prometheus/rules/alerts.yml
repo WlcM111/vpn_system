@@ -12,11 +12,26 @@ groups:
           description: >-
             Топик {{ $labels.topic }}: за 10 минут в dead-letter попало
             {{ $value | printf "%.0f" }} сообщений. Если это billing.events —
-            платёж подтверждён, но подписка не выдана.
+            платёж подтверждён, но подписка не выдана: billing-service сам
+            повторит выдачу через 10 минут (алерт PaymentNotGranted сообщит,
+            если не помогло).
             Смотреть: docker exec vpn-platform-kafka
             /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server
             localhost:9092 --topic {{ $labels.topic }}.dlt --from-beginning
             --max-messages 5 --timeout-ms 10000
+
+      - alert: KafkaMessageSkipped
+        expr: increase(vpn_platform_kafka_consumed_total{status="skip"}[30m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Команда не выполнена и отложена ({{ $labels.topic }})"
+          description: >-
+            Топик {{ $labels.topic }}: сервис не понял
+            {{ $value | printf "%.0f" }} сообщений (неизвестный вид или
+            испорченное содержимое) и сохранил их в {{ $labels.topic }}.dlt.
+            Обычная причина — часть сервисов осталась на прежней версии.
 
       - alert: PaymentWithoutActivation
         expr: >-
@@ -30,12 +45,41 @@ groups:
         annotations:
           summary: "Платежи без активации подписки"
           description: >-
-            За последний час успешных платежей больше, чем применённых
-            активаций, на {{ $value | printf "%.0f" }}. Проверить:
-            SELECT count(*) FROM payments p LEFT JOIN subscription_grants g
-            ON g.source='paid' AND g.business_key = p.payment_id
-            WHERE p.status='succeeded'
-            AND p.checkout_type='subscription_purchase' AND g.id IS NULL;
+            За последний час успешных платежей больше, чем выданных подписок и
+            мест под устройства, на {{ $value | printf "%.0f" }}. Какие именно
+            и помог ли повтор, покажет алерт PaymentNotGranted.
+
+      # Billing сверяет каждый оплаченный заказ с журналом выдачи и повторяет
+      # событие сам (internal/billing/lost_payments.go). Счётчик не обнуляется —
+      # значит, повтор не помогает и нужен человек.
+      - alert: PaymentNotGranted
+        expr: vpn_platform_billing_payments_not_granted > 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Оплачено, но не выдано: {{ $value | printf \"%.0f\" }}"
+          description: >-
+            За {{ $value | printf "%.0f" }} оплат за 14 дней нет ни дней, ни
+            места под устройство, и повтор не помогает уже 15 минут. Проверить:
+            docker logs --since 1h vpn-platform-user-subscription-service |
+            grep -i error; номера заказов: SELECT order_id, telegram_id,
+            checkout_type, paid_at, grant_retries FROM payments
+            WHERE status='succeeded' AND grant_retries > 0
+            ORDER BY paid_at DESC LIMIT 20;
+
+      - alert: CryptoPaymentNeedsReview
+        expr: vpn_platform_crypto_invoices_total{status="review_required"} > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Оплата криптовалютой требует ручной проверки"
+          description: >-
+            {{ $value | printf "%.0f" }} счетов CryptoBot оплачены другой суммой
+            или валютой, доступ по ним не выдан. SELECT order_id, telegram_id,
+            plan_code, asset, amount_value, paid_at FROM crypto_invoices
+            WHERE status='review_required';
 
       - alert: OutboxEventsFailed
         expr: vpn_platform_outbox_failed_total > 0
@@ -148,6 +192,22 @@ groups:
             {{ $value | printf "%.0f" }} событий в статусе processing дольше
             15 минут. SELECT id, topic, event_type, created_at FROM event_outbox
             WHERE status='processing' ORDER BY id LIMIT 20;
+
+      # События одного человека публикуются по порядку: одно застрявшее держит
+      # за собой все его следующие, и общий размер очереди этого не покажет.
+      - alert: OutboxEventStuck
+        expr: vpn_platform_outbox_oldest_age_seconds > 300
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Событие не уходит в Kafka {{ $value | humanizeDuration }}"
+          description: >-
+            Самое старое неопубликованное событие ждёт
+            {{ $value | humanizeDuration }}. Проверить:
+            SELECT id, topic, event_type, attempts, last_error, created_at
+            FROM event_outbox WHERE status IN ('pending','retry','processing')
+            ORDER BY id LIMIT 20;
 
       - alert: OutboxDepthGrowing
         expr: sum(vpn_platform_outbox_depth{status=~"pending|retry"}) > 100

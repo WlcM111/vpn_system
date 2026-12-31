@@ -3,17 +3,19 @@
 #
 #   scripts/check_subscription_feed.sh
 #
-# Запуск на Центре. Берёт ссылки двух пользователей с действующим доступом —
-# обычного и пробного, — запрашивает их у оркестратора локально
-# (127.0.0.1:8084) так, как это делают клиенты Xray (v2RayTun, Streisand) и
-# Happ/Incy, и проверяет:
+# Запуск на Центре. Берёт двух пользователей с действующим доступом — обычного
+# и пробного, — и смотрит их подписку глазами первого их устройства в
+# приложениях на Xray (v2RayTun) и Happ/Incy. Проверяет:
 #   - обычный пользователь получает по серверу на каждую страну, для которой
 #     есть работающие серверы (включены в vpn_servers и имеют включённый
 #     пул-айтем), и ничего лишнего;
 #   - пробный — только сервер из TRIAL_SERVER оркестратора;
 #   - в подписке Happ/Incy нет профиля маршрутизации (.../routing/...): такой
-#     профиль заставляет эти клиенты скачивать геофайлы.
-# Ссылки (токены) пользователей не выводятся. Ничего не меняет.
+#     профиль заставляет эти клиенты скачивать геофайлы;
+#   - адрес личных ссылок отвечает.
+# Подписку показывает служебный адрес оркестратора (127.0.0.1:8084,
+# /admin/users/<id>/feed), а не личная ссылка: запрос по ссылке занял бы у
+# человека место под устройство. Ничего не меняет, ключи не выводит.
 
 set +x
 set -Eeuo pipefail
@@ -30,10 +32,11 @@ die() {
 [ "$#" -eq 0 ] || die "параметров нет (Использование: check_subscription_feed.sh)"
 command -v python3 >/dev/null 2>&1 || die "нужен python3"
 
-trial_server="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$ORCH_CONTAINER" | sed -n 's/^TRIAL_SERVER=//p')" ||
+# Настройки оркестратора, в том числе пароль служебного адреса, уходят в
+# проверку через stdin: в списке процессов и на экране их не видно.
+orch_env="$(docker inspect -f '{{json .Config.Env}}' "$ORCH_CONTAINER" 2>/dev/null)" ||
 	die "нет контейнера $ORCH_CONTAINER"
 
-# Токены уходят в проверку через stdin, а не аргументом команды.
 data="$(
 	docker exec -i "$PG_CONTAINER" sh -c 'exec psql -X -q -v ON_ERROR_STOP=1 -At -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
 WITH working AS (
@@ -45,10 +48,11 @@ WITH working AS (
     UNION SELECT server_key, address FROM vpn_xhttp_endpoints WHERE enabled
     UNION SELECT server_key, address FROM vpn_hysteria_endpoints WHERE enabled
     UNION SELECT server_key, address FROM vpn_cdn_endpoints WHERE enabled
-), tokens AS (
-    SELECT us.status, st.token, us.expires_at
-    FROM subscription_tokens st JOIN user_subscriptions us ON us.telegram_id = st.telegram_id
-    WHERE st.revoked_at IS NULL AND us.status IN ('active', 'trial') AND us.expires_at > now() + interval '5 minutes'
+), people AS (
+    SELECT us.status, us.telegram_id AS id, us.expires_at
+    FROM user_subscriptions us
+    WHERE us.status IN ('active', 'trial') AND us.expires_at > now() + interval '5 minutes'
+      AND EXISTS (SELECT 1 FROM subscription_devices d WHERE d.account_id = us.telegram_id AND d.status = 'active')
 )
 SELECT json_build_object(
     'servers', (SELECT json_object_agg(server_key, list) FROM (
@@ -59,24 +63,28 @@ SELECT json_build_object(
         SELECT json_agg(DISTINCT p.server_key) AS list
         FROM vpn_pool_items p JOIN working w ON w.server_key = p.server_key
         WHERE p.enabled GROUP BY p.country_code) c),
-    'active', (SELECT token FROM tokens WHERE status = 'active' ORDER BY expires_at DESC LIMIT 1),
-    'trial', (SELECT token FROM tokens WHERE status = 'trial' ORDER BY expires_at DESC LIMIT 1));
+    'active', (SELECT id FROM people WHERE status = 'active' ORDER BY expires_at DESC LIMIT 1),
+    'trial', (SELECT id FROM people WHERE status = 'trial' ORDER BY expires_at DESC LIMIT 1));
 SQL
 )" || die "не удалось прочитать серверы из базы"
 
-printf '%s' "$data" | TRIAL="$trial_server" FEED="$FEED_LOCAL" python3 -I -c '
+printf '%s\n%s' "$orch_env" "$data" | FEED="$FEED_LOCAL" python3 -I -c '
 import base64, json, os, sys, urllib.parse, urllib.request
 
-data = json.load(sys.stdin)
+env = dict(line.split("=", 1) for line in json.loads(sys.stdin.readline()) if "=" in line)
+data = json.loads(sys.stdin.read())
 servers = {k: set(v) for k, v in (data["servers"] or {}).items()}
-trial = os.environ["TRIAL"].strip()
+trial = env.get("TRIAL_SERVER", "").strip()
+feed = os.environ["FEED"]
+login = "%s:%s" % (env.get("ORCHESTRATOR_ADMIN_USER", ""), env.get("ORCHESTRATOR_ADMIN_PASS", ""))
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ok = True
 
 
-def fetch(token, client, agent):
-    url = "%s/sub/%s?c=%s" % (os.environ["FEED"], urllib.parse.quote(token, safe=""), client)
-    with opener.open(urllib.request.Request(url, headers={"User-Agent": agent}), timeout=15) as r:
+def fetch(account, client, agent):
+    url = "%s/admin/users/%d/feed?c=%s" % (feed, account, client)
+    auth = "Basic " + base64.b64encode(login.encode()).decode()
+    with opener.open(urllib.request.Request(url, headers={"User-Agent": agent, "Authorization": auth}), timeout=15) as r:
         raw = r.read().strip()
     try:
         text = base64.b64decode(raw + b"=" * (-len(raw) % 4)).decode("utf-8")
@@ -85,18 +93,18 @@ def fetch(token, client, agent):
     return [line for line in text.splitlines() if "://" in line]
 
 
-def check(label, token, want):
+def check(label, account, want):
     """want — список стран, страна — список серверов, любой из которых подходит."""
     global ok
-    if not token:
+    if not account:
         print("  %s: нет пользователя с таким доступом — пропущено" % label)
         return
     for client, agent in (("xray", "v2rayTun/check"), ("happ", "Happ/check")):
         try:
-            lines = fetch(token, client, agent)
+            lines = fetch(account, client, agent)
         except Exception as e:
             ok = False
-            print("  ✗ %s, %s: подписка не получена (%s)" % (label, client, type(e).__name__))
+            print("  ✗ %s, %s: подписка не получена (%s)" % (label, client, getattr(e, "code", type(e).__name__)))
             continue
         routing = [line for line in lines if "://routing/" in line or "://autorouting/" in line]
         links = [urllib.parse.urlsplit(line) for line in lines if line not in routing]
@@ -133,5 +141,13 @@ else:
         check("пробный доступ", data["trial"], [[trial]])
     else:
         print("  пробный доступ: TRIAL_SERVER=%s — не ключ сервера, сверка пропущена" % (trial or "(пусто)"))
+# Несуществующая ссылка: ответ приложению всегда 200, с пояснением вместо серверов.
+try:
+    with opener.open(feed + "/sub/check-link-that-does-not-exist?c=happ", timeout=15) as r:
+        r.read()
+    print("  ✓ адрес личных ссылок отвечает")
+except Exception as e:
+    ok = False
+    print("  ✗ адрес личных ссылок не отвечает (%s)" % getattr(e, "code", type(e).__name__))
 sys.exit(0 if ok else 1)
 ' || die "в подписке есть отклонения (отмечены ✗)"

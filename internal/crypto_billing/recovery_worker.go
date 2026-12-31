@@ -47,6 +47,25 @@ func RunStuckInvoicesWorker(ctx context.Context, svc *Service) {
 	}
 }
 
+// RunReconcileWorker сверяет неоплаченные счета с CryptoBot (см. ReconcileInvoices).
+// Блокирующий вызов.
+func RunReconcileWorker(ctx context.Context, svc *Service) {
+	ticker := time.NewTicker(parseWorkerDuration("CRYPTO_RECONCILE_TICK", 5*time.Minute))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			passCtx, cancel := context.WithTimeout(ctx, time.Minute)
+			if err := svc.ReconcileInvoices(passCtx, 100); err != nil && ctx.Err() == nil {
+				slog.Error("crypto-billing reconciliation failed", "err", err)
+			}
+			cancel()
+		}
+	}
+}
+
 // parseWorkerDuration — локальный helper для парсинга длительности из env.
 // Поддерживает оба формата: time.Duration ("2m", "90s") и просто число секунд ("120").
 // Имя умышленно отличается от parseDurationOr в config.go, чтобы не путать назначения.
