@@ -34,8 +34,8 @@ type deviceRefusal struct {
 func (e *deviceRefusal) Error() string { return "device is not admitted: " + string(e.Verdict) }
 
 // deviceFeed возвращает ключи устройства и эндпоинты, по которым из них
-// собираются ссылки.
-func (s *Service) deviceFeed(ctx context.Context, access *AccessState, id devices.Identity) ([]FeedItem, transportEndpoints, error) {
+// собираются ссылки. token — ссылка, по которой пришло приложение.
+func (s *Service) deviceFeed(ctx context.Context, token string, access *AccessState, id devices.Identity) ([]FeedItem, transportEndpoints, error) {
 	enforce := devices.LimitEnabled()
 	now := time.Now().UTC()
 	var d *devices.Device
@@ -69,7 +69,7 @@ func (s *Service) deviceFeed(ctx context.Context, access *AccessState, id device
 			}
 		}
 	}
-	return s.admitDevice(ctx, access.TelegramID, id, enforce)
+	return s.admitDevice(ctx, token, access.TelegramID, id, enforce)
 }
 
 // issuedFeed собирает выданные ключи устройства. nil без ошибки — выдано не всё,
@@ -100,7 +100,7 @@ func (s *Service) issuedFeed(ctx context.Context, access *AccessState, deviceID 
 }
 
 // admitDevice решает, пускать ли устройство, и выписывает ему ключи.
-func (s *Service) admitDevice(ctx context.Context, accountID int64, id devices.Identity, enforce bool) ([]FeedItem, transportEndpoints, error) {
+func (s *Service) admitDevice(ctx context.Context, token string, accountID int64, id devices.Identity, enforce bool) ([]FeedItem, transportEndpoints, error) {
 	var (
 		adm  devices.Admission
 		keys *syncResult
@@ -108,6 +108,13 @@ func (s *Service) admitDevice(ctx context.Context, accountID int64, id devices.I
 	err := pgx.BeginFunc(ctx, s.repo.pool, func(tx pgx.Tx) error {
 		var err error
 		if adm, err = devices.AdmitTx(ctx, tx, accountID, id, enforce, time.Now().UTC()); err != nil {
+			return err
+		}
+		// Ссылка и права читаются ещё раз, под замком подписки, который взял
+		// AdmitTx: после первой проверки ссылку могли перевыпустить, а подписка
+		// — закончиться.
+		current, err := s.repo.in(tx).GetAccessByToken(ctx, token)
+		if err != nil {
 			return err
 		}
 		if adm.Notify {
@@ -118,21 +125,20 @@ func (s *Service) admitDevice(ctx context.Context, accountID int64, id devices.I
 		if adm.Verdict != devices.VerdictActive && adm.Verdict != devices.VerdictShared {
 			return nil // устройство запомнено: владелец увидит его в списке
 		}
-		// Права читаются под замком подписки, который взял AdmitTx: она могла
-		// закончиться между первой проверкой и этой.
-		effective, err := s.repo.in(tx).EffectiveAccount(ctx, accountID)
-		if err != nil {
+		if err := s.repo.LockUserAccessTx(ctx, tx, current.TelegramID); err != nil {
 			return err
 		}
-		if err := s.repo.LockUserAccessTx(ctx, tx, effective); err != nil {
-			return err
-		}
-		access, err := s.repo.GetActiveAccessTx(ctx, tx, effective)
+		access, err := s.repo.GetActiveAccessTx(ctx, tx, current.TelegramID)
 		if err != nil {
 			return err
 		}
 		if access == nil {
 			return ErrAccessDenied
+		}
+		if adm.Added {
+			if err := s.dropFormerKeysTx(ctx, tx, access, adm.Device.ID); err != nil {
+				return err
+			}
 		}
 		keys, err = s.syncAccountTx(ctx, tx, access, nil)
 		return err

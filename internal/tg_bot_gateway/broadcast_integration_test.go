@@ -149,6 +149,43 @@ func TestBroadcastStopsOnBrokenMessage(t *testing.T) {
 	}
 }
 
+// Кнопка сайта ведёт по адресу из настроек бота. Без адреса рассылка
+// останавливается: сообщение без обещанной кнопки людям не уходит.
+func TestBroadcastSiteButton(t *testing.T) {
+	e := newBroadcast(t, 3)
+	e.exec(`UPDATE bot_broadcasts SET site_button = '🌐 Открыть сайт'`)
+	site := e.site
+	e.site = nil
+	e.drain()
+	if got := e.journal(); got != "stopped: pending=3" || len(e.ft.sent("sendMessage")) != 0 {
+		t.Fatalf("journal %q, messages %d", got, len(e.ft.sent("sendMessage")))
+	}
+	if n := e.count(`SELECT count(*) FROM bot_broadcasts WHERE error LIKE '%WEB_PUBLIC_URL%'`); n != 1 {
+		t.Fatal("the reason is not saved")
+	}
+
+	e.site = site
+	e.exec(`UPDATE bot_broadcasts SET status = 'active', error = ''`)
+	e.step()
+	e.exec(`UPDATE bot_broadcasts SET buy_button = ''`)
+	e.step()
+	e.exec(`UPDATE bot_broadcasts SET site_button = ''`)
+	e.drain()
+	if got := e.journal(); got != "done: sent=3" {
+		t.Fatalf("journal %q", got)
+	}
+	const siteRow = `[{"text":"🌐 Открыть сайт","url":"https://house.example/"}]`
+	for i, want := range []string{
+		`{"inline_keyboard":[[{"text":"🎁 Выбрать тариф","callback_data":"a:buy"}],` + siteRow + `]}`,
+		`{"inline_keyboard":[` + siteRow + `]}`,
+		``,
+	} {
+		if got := e.ft.sent("sendMessage")[i].Params["reply_markup"]; got != want {
+			t.Errorf("message %d: keyboard %s, want %s", i, got, want)
+		}
+	}
+}
+
 func TestBroadcastStopAndExpiry(t *testing.T) {
 	e := newBroadcast(t, 3)
 	e.step()

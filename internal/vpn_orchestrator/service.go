@@ -150,7 +150,7 @@ func (s *Service) RenderSubscriptionFeed(ctx context.Context, token string, clie
 	if !accessAllowed(access, time.Now().UTC()) {
 		return nil, ErrAccessDenied
 	}
-	feedItems, endpoints, err := s.deviceFeed(ctx, access, client.device)
+	feedItems, endpoints, err := s.deviceFeed(ctx, token, access, client.device)
 	if err != nil {
 		return nil, err
 	}

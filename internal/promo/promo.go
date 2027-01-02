@@ -133,17 +133,18 @@ func (p *Promo) Spent(ctx context.Context, q Querier, accountID int64) (bool, er
 	return spent, nil
 }
 
-// Offer — условия одной фразой: «30 дней в подарок к любой покупке». Пробелы
-// после предлогов и чисел неразрывные: фраза стоит в заголовке баннера.
+// Offer — условия одной фразой: «30 дней в подарок к любому тарифу». Именно к
+// тарифу: за место для устройства бонуса нет. Пробелы после предлогов и чисел
+// неразрывные: фраза стоит в заголовке баннера.
 func (p *Promo) Offer() string {
 	low, high := p.monthly, p.monthly
 	for _, d := range []int{p.quarterly, p.semiannual, p.annual} {
 		low, high = min(low, d), max(high, d)
 	}
 	if low == high {
-		return fmt.Sprintf("%d\u00a0дней в\u00a0подарок к\u00a0любой покупке", low)
+		return fmt.Sprintf("%d\u00a0дней в\u00a0подарок к\u00a0любому тарифу", low)
 	}
-	return fmt.Sprintf("от\u00a0%d до\u00a0%d\u00a0дней в\u00a0подарок к\u00a0покупке", low, high)
+	return fmt.Sprintf("от\u00a0%d до\u00a0%d\u00a0дней в\u00a0подарок к\u00a0тарифу", low, high)
 }
 
 // Note — как начисляется бонус.

@@ -1430,7 +1430,7 @@ func TestPromoOnPages(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const note = "<i>Новогодняя акция: от 30 до 360 дней в подарок к покупке до 3 января включительно. Дни добавятся сами после оплаты, один раз на аккаунт. +360/90/30/180</i>"
+	const note = "<i>Новогодняя акция: от 30 до 360 дней в подарок к тарифу до 3 января включительно. Дни добавятся сами после оплаты, один раз на аккаунт. +360/90/30/180</i>"
 	paths := []string{"/", "/login", "/help", "/app", "/app/plans", "/app/pay/123", "/legal/offer", "/nope"}
 	shown := func(want bool) {
 		t.Helper()
@@ -1443,11 +1443,11 @@ func TestPromoOnPages(t *testing.T) {
 	}
 	shown(false)
 	s.exec(`INSERT INTO purchase_bonuses (campaign, title, starts_at, ends_at, monthly_days, quarterly_days, semiannual_days, annual_days)
-		VALUES ('newyear-2027', 'Новогодняя акция', '2020-01-01', '2027-01-04 00:00+03', 360, 90, 30, 180)`)
+		VALUES ('newyear-2027', 'Новогодняя акция', '2020-01-01', '2099-01-04 00:00+03', 360, 90, 30, 180)`)
 	refresh()
 	shown(true)
 	if data := b.get("/").raw; !strings.Contains(data, `"days":{"annual_360d":180,"monthly_30d":360,"quarterly_90d":90,"semiannual_180d":30}`) ||
-		!strings.Contains(data, `"ends_at":"2027-01-03T21:00:00Z"`) {
+		!strings.Contains(data, `"ends_at":"2099-01-03T21:00:00Z"`) {
 		t.Fatalf("page data %s", data)
 	}
 	s.exec(`UPDATE purchase_bonuses SET ends_at = now()`)

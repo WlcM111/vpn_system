@@ -145,12 +145,12 @@ GitHub Actions · Xray-core · Hysteria2
 
 | | |
 |---|---|
-| Go source | 42 400+ lines across 186 files |
-| Go test code | 24 300+ lines across 97 files |
-| Website | 8 400+ lines of TypeScript and CSS, 5 100+ lines of browser tests |
+| Go source | 42 500+ lines across 187 files |
+| Go test code | 24 700+ lines across 100 files |
+| Website | 8 500+ lines of TypeScript and CSS, 5 500+ lines of browser tests |
 | Services | 7 |
 | Kafka topics | 16 including dead-letter topics |
-| Database migrations | 68 |
+| Database migrations | 69 |
 | Prometheus metrics | 62 |
 
 ## Getting started

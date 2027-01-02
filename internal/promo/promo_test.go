@@ -31,11 +31,11 @@ func TestUntil(t *testing.T) {
 
 func TestOfferAndDays(t *testing.T) {
 	base := &Promo{monthly: 30, quarterly: 30, semiannual: 30, annual: 30}
-	if got := plain(base.Offer()); got != "30 дней в подарок к любой покупке" {
+	if got := plain(base.Offer()); got != "30 дней в подарок к любому тарифу" {
 		t.Fatal(got)
 	}
 	mixed := &Promo{monthly: 90, quarterly: 30, semiannual: 180, annual: 360}
-	if got := plain(mixed.Offer()); got != "от 30 до 360 дней в подарок к покупке" {
+	if got := plain(mixed.Offer()); got != "от 30 до 360 дней в подарок к тарифу" {
 		t.Fatal(got)
 	}
 	for plan, want := range map[kafkacontracts.PlanCode]int{

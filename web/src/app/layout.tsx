@@ -5,10 +5,11 @@ import { useMedia } from "../lib/hooks.ts";
 import type { Access } from "../lib/types.ts";
 import { litWindows } from "../screens/cabinet.tsx";
 import { Button, ButtonLink, LoadError, Skeleton } from "../ui/controls.tsx";
-import { Icon, type IconName } from "../ui/icons.tsx";
+import { Icon } from "../ui/icons.tsx";
 import { useConfig } from "./data.tsx";
 import { Link, useRouter } from "./router.tsx";
 import { useSession } from "./session.tsx";
+import { Tabs } from "./tabs.tsx";
 
 function Brand({ to }: { to: string }) {
   return (
@@ -125,20 +126,12 @@ function SiteFooter() {
   );
 }
 
-const tabs: { to: string; title: string; icon: IconName }[] = [
-  { to: "/app", title: "Дом", icon: "home" },
-  { to: "/app/connect", title: "Подключение", icon: "plug" },
-  { to: "/app/plans", title: "Тарифы", icon: "tag" },
-  { to: "/app/friends", title: "Друзья", icon: "friends" },
-  { to: "/app/settings", title: "Настройки", icon: "settings" },
-];
-
 /** Кабинет: сверху знак, разделы и состояние доступа; на телефоне разделы — внизу. */
 export function CabinetLayout({ children }: { children: ReactNode }) {
   const { path, search } = useRouter();
   const { me, error, refresh } = useSession();
   return (
-    <div className="site cabinet-site">
+    <div className="site cabinet-site" data-tabs={me?.signed_in || undefined}>
       <a className="skip" href="#content">
         К содержанию
       </a>
@@ -146,14 +139,7 @@ export function CabinetLayout({ children }: { children: ReactNode }) {
         <Brand to="/app" />
         {me?.signed_in && (
           <>
-            <nav aria-label="Кабинет" className="tabs">
-              {tabs.map((t) => (
-                <Link key={t.to} to={t.to} aria-current={path === t.to ? "page" : undefined}>
-                  <Icon name={t.icon} />
-                  <span>{t.title}</span>
-                </Link>
-              ))}
-            </nav>
+            <Tabs />
             <Gauge access={me.access} />
           </>
         )}

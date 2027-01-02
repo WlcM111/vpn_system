@@ -93,7 +93,7 @@ type pageConfig struct {
 // promoView — бонус за покупку, каким его показывают до оплаты.
 type promoView struct {
 	Title string `json:"title"`
-	// Offer и Until — готовые фразы: «30 дней в подарок к любой покупке», «до
+	// Offer и Until — готовые фразы: «30 дней в подарок к любому тарифу», «до
 	// 3 января включительно».
 	Offer  string    `json:"offer"`
 	Until  string    `json:"until"`

@@ -169,6 +169,34 @@
     }
   }
 
+  /* На страницах не из меню подсветка гаснет. Как она едет — tabs.tsx. */
+  .tabs-lit {
+    transition: opacity 0.2s var(--ease);
+  }
+  /* Меню остаётся над раскрытием страницы: иначе в проёме была бы новая подсветка,
+     а вокруг него — ещё прежняя. */
+  .tabs {
+    view-transition-name: tabs;
+  }
+  ::view-transition-group(tabs) {
+    animation: none;
+  }
+  ::view-transition-old(tabs) {
+    display: none;
+  }
+  ::view-transition-new(tabs) {
+    animation: none;
+    mix-blend-mode: normal;
+  }
+  /* Вход в кабинет и выход из него: меню появляется или гаснет само. */
+  ::view-transition-new(tabs):only-child {
+    animation: arrive 0.25s var(--ease) both;
+  }
+  ::view-transition-old(tabs):only-child {
+    display: block;
+    animation: arrive 0.2s var(--ease) reverse both;
+  }
+
   /* Город отстаёт от страницы при прокрутке, фон главной светлеет к утру. */
   @supports (animation-timeline: scroll()) {
     .hero .skyline {

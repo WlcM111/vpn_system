@@ -186,7 +186,7 @@ func bandwidthShare(uplinkBytesPerSec, downlinkBytesPerSec int64, bandwidthMbps 
 // GetAccessByToken находит подписку по личной ссылке. Ссылка аккаунта, который
 // объединили с другим, продолжает работать и ведёт к общей подписке.
 func (r *Repository) GetAccessByToken(ctx context.Context, token string) (*AccessState, error) {
-	row := r.pool.QueryRow(ctx, `
+	row := r.q.QueryRow(ctx, `
 		SELECT
 			us.telegram_id,
 			us.status,

@@ -50,13 +50,13 @@ export default defineConfig({
     // Все кнопки: WebKit — на телефоне, Firefox — на компьютере, Chromium — и там и там.
     {
       name: "screens-webkit",
-      testMatch: /screens\/(layout|keyboard|resize|clicks|sizes)\.spec\.ts/,
+      testMatch: /screens\/(layout|keyboard|menu|resize|clicks|sizes)\.spec\.ts/,
       grepInvert: [/clicks\.spec\.ts desktop/, otherSizes],
       use: { browserName: "webkit" },
     },
     {
       name: "screens-firefox",
-      testMatch: /screens\/(layout|keyboard|resize|clicks|sizes)\.spec\.ts/,
+      testMatch: /screens\/(layout|keyboard|menu|resize|clicks|sizes)\.spec\.ts/,
       grepInvert: [/clicks\.spec\.ts phone/, otherSizes],
       use: { browserName: "firefox" },
     },

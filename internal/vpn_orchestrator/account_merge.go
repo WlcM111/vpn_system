@@ -54,7 +54,7 @@ func (s *Service) ApplyMerged(ctx context.Context, tx pgx.Tx, event *kafkacontra
 	if _, err := s.repo.UpsertAccessProjectionTx(ctx, tx, access, string(event.Type), event.MergedAt); err != nil {
 		return err
 	}
-	if _, err := s.revokeLostDevicesTx(ctx, tx, to, max(rev, access.AccessRev), "account_merged"); err != nil {
+	if _, err := s.revokeLostDevicesTx(ctx, tx, to, max(rev, access.AccessRev), 0, "account_merged"); err != nil {
 		return err
 	}
 	slog.Info("account keys merged", "from", from, "to", to)

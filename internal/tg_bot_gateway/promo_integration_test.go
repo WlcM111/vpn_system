@@ -34,8 +34,8 @@ func TestPurchaseBonusIsOfferedBeforePayment(t *testing.T) {
 	noBonus("without a promo")
 
 	e.exec(`INSERT INTO purchase_bonuses (campaign, title, starts_at, ends_at, monthly_days, quarterly_days, semiannual_days, annual_days)
-		VALUES ('newyear-2027', 'Новогодняя акция', '2020-01-01', '2027-01-04 00:00+03', 30, 30, 90, 180)`)
-	if got, want := menu(), "🎁 Новогодняя акция: от 30 до 180 дней в подарок к покупке до 3 января включительно. Один бонус на аккаунт.\n\nВыбери действие"; !strings.HasPrefix(strings.ReplaceAll(got, "\u00a0", " "), want) {
+		VALUES ('newyear-2027', 'Новогодняя акция', '2020-01-01', '2099-01-04 00:00+03', 30, 30, 90, 180)`)
+	if got, want := menu(), "🎁 Новогодняя акция: от 30 до 180 дней в подарок к тарифу до 3 января включительно. Один бонус на аккаунт.\n\nВыбери действие"; !strings.HasPrefix(strings.ReplaceAll(got, "\u00a0", " "), want) {
 		t.Fatalf("menu %q", got)
 	}
 	if got := pick(kafkacontracts.PlanCodeAnnual); !strings.Contains(got, "\n🎁 По акции добавим ещё 180 дней.\n\nВыберите способ оплаты") {

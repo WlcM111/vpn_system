@@ -718,7 +718,7 @@ func (r *reconciler) revokeLostDevices(ctx context.Context, res *reconcileResult
 			if err != nil {
 				return err
 			}
-			keys, err = r.svc.revokeLostDevicesTx(ctx, tx, id, rev, "reconcile_device")
+			keys, err = r.svc.revokeLostDevicesTx(ctx, tx, id, rev, 0, "reconcile_device")
 			return err
 		})
 		if err != nil {

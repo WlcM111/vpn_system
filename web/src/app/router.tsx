@@ -41,7 +41,8 @@ export const useQuery = (name: string): string | null => new URLSearchParams(use
 
 const place = (): Place => ({ path: window.location.pathname, search: window.location.search });
 
-const calm = (): boolean => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+/** Человек просил систему о меньшем движении. */
+export const calm = (): boolean => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 let origin: { x: number; y: number } | null = null;
 
@@ -61,16 +62,19 @@ function show(update: () => void): void {
   passClick(transition);
 }
 
+const controls = "a,button,input,label,summary";
+
 /**
  * Пока экран раскрывается, браузер отдаёт нажатия всей странице, а не кнопке под
- * указателем. Поэтому первое нажатие сразу завершает раскрытие и доходит до цели.
+ * указателем; Firefox — тому, что лежит под меню кабинета. Поэтому первое нажатие
+ * сразу завершает раскрытие и доходит до цели. Кнопка, которая получила его сама,
+ * второй раз не нажимается.
  */
 function passClick(transition: ViewTransition): void {
   const click = async ({ target, clientX, clientY }: globalThis.MouseEvent) => {
-    if (target !== document.documentElement) return;
+    if (target instanceof Element && target.closest(controls)) return;
     await transition.finished.catch(() => undefined);
-    const under = document.elementFromPoint(clientX, clientY);
-    const control = under?.closest<HTMLElement>("a,button,input,label,summary");
+    const control = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>(controls);
     control?.focus();
     control?.click();
   };

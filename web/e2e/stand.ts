@@ -302,6 +302,8 @@ const expectedNoise = new RegExp(
     "woff2” preloaded with link preload was not used",
     // Firefox сообщает, что приложения из ссылки на устройстве нет.
     "Prevented navigation to “(v2rage|happ|incy|v2raytun)://",
+    // Firefox: со страницы оплаты из проверки ушли, ничего на ней не нажав.
+    "“example.com” has been classified as a bounce tracker",
     // WebKit напоминает о SharedArrayBuffer, который сайту не нужен.
     "not cross-origin isolated because the Cross-Origin-Embedder-Policy",
   ].join("|"),

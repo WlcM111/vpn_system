@@ -31,6 +31,9 @@ const (
 	broadcastRetry = 30 * time.Second
 )
 
+// errNoSite — кнопка ведёт на сайт, а бот не знает его адреса.
+var errNoSite = errors.New("the site button needs WEB_PUBLIC_URL and HOUSE_WEB_SECRET")
+
 func (a *App) broadcastLoop(ctx context.Context) {
 	if a.pgPool == nil {
 		return
@@ -70,7 +73,7 @@ func (a *App) closeInterruptedBroadcasts(ctx context.Context) error {
 // broadcastNext отправляет одно сообщение и сообщает, сколько ждать до
 // следующего.
 func (a *App) broadcastNext(ctx context.Context) (time.Duration, error) {
-	var name, message, button string
+	var name, message, buyButton, siteButton string
 	var chatID int64
 	err := a.pgPool.QueryRow(ctx, `
 		WITH next AS (
@@ -84,8 +87,8 @@ func (a *App) broadcastNext(ctx context.Context) (time.Duration, error) {
 		UPDATE bot_broadcast_recipients r SET status = 'sending', updated_at = now()
 		FROM next, bot_broadcasts b
 		WHERE r.broadcast = next.broadcast AND r.telegram_id = next.telegram_id AND b.name = r.broadcast
-		RETURNING b.name, b.message, b.buy_button, r.telegram_id
-	`).Scan(&name, &message, &button, &chatID)
+		RETURNING b.name, b.message, b.buy_button, b.site_button, r.telegram_id
+	`).Scan(&name, &message, &buyButton, &siteButton, &chatID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return broadcastIdle, a.finishBroadcasts(ctx)
 	}
@@ -96,11 +99,14 @@ func (a *App) broadcastNext(ctx context.Context) (time.Duration, error) {
 	msg := tgbotapi.NewMessage(chatID, message)
 	msg.ParseMode = "HTML"
 	msg.DisableWebPagePreview = true
-	if button != "" {
-		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(
-			tgbotapi.NewInlineKeyboardRow(actionButton(button, kafkacontracts.TgActionBuy)))
+	var sent tgbotapi.Message
+	rows, sendErr := a.broadcastButtons(buyButton, siteButton)
+	if sendErr == nil {
+		if len(rows) > 0 {
+			msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(rows...)
+		}
+		sent, sendErr = a.bot.Send(msg)
 	}
-	sent, sendErr := a.bot.Send(msg)
 
 	// Результат записывается даже при остановке сервиса: иначе он потерян.
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -110,14 +116,14 @@ func (a *App) broadcastNext(ctx context.Context) (time.Duration, error) {
 	case outcome == sendOK:
 	case outcome == sendNotAccepted:
 		status, reason, wait = "pending", why, max(retry, broadcastPause)
-	case outcome == sendRejected && rejectsEveryone(sendErr):
+	case errors.Is(sendErr, errNoSite), outcome == sendRejected && rejectsEveryone(sendErr):
 		status = "pending"
 		if _, err := a.pgPool.Exec(saveCtx, `
 			UPDATE bot_broadcasts SET status = 'stopped', error = $2, updated_at = now() WHERE name = $1
 		`, name, sendErr.Error()); err != nil {
 			return broadcastRetry, fmt.Errorf("stop %s: %w", name, err)
 		}
-		log.Printf("[tg-bot] broadcast %s is stopped, telegram rejects the message itself: %v", name, sendErr)
+		log.Printf("[tg-bot] broadcast %s is stopped, the message itself cannot be sent: %v", name, sendErr)
 	case outcome == sendRejected:
 		status, reason = "rejected", why
 		a.noteUndeliverable(saveCtx, chatID, sendErr)
@@ -135,6 +141,21 @@ func (a *App) broadcastNext(ctx context.Context) (time.Duration, error) {
 		return broadcastRetry, fmt.Errorf("save the result for chat %d: %w", chatID, err)
 	}
 	return wait, nil
+}
+
+// broadcastButtons — кнопки под сообщением, по одной в ряд: выбор тарифа и сайт.
+func (a *App) broadcastButtons(buy, site string) ([][]tgbotapi.InlineKeyboardButton, error) {
+	var rows [][]tgbotapi.InlineKeyboardButton
+	if buy != "" {
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(actionButton(buy, kafkacontracts.TgActionBuy)))
+	}
+	if site != "" {
+		if a.site == nil {
+			return nil, errNoSite
+		}
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(urlButton(site, a.site.publicURL+"/")))
+	}
+	return rows, nil
 }
 
 // finishBroadcasts закрывает рассылки, которым больше некому писать.

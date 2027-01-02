@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -252,6 +253,96 @@ func TestDeviceDisconnectAndRestore(t *testing.T) {
 		t.Fatalf("после возврата на узлах %v", got)
 	}
 	b.wantIdle("после возврата")
+}
+
+// rotate перевыпускает ссылку, как user-subscription: новый токен, устройства без
+// места. Событие об этом сюда ещё не дошло.
+func (b *bench) rotate(accountID int64, token string) {
+	b.t.Helper()
+	b.inTx(func(tx pgx.Tx) error {
+		if _, err := tx.Exec(b.ctx, `UPDATE subscription_tokens SET token = $2 WHERE telegram_id = $1`, accountID, token); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(b.ctx, `UPDATE user_subscriptions SET access_rev = access_rev + 1 WHERE telegram_id = $1`, accountID); err != nil {
+			return err
+		}
+		return devices.ResetTx(b.ctx, tx, accountID, devices.ActorSystem, time.Now())
+	})
+}
+
+// Новую ссылку открыли раньше, чем дошло событие о перевыпуске: прежний ключ
+// мог остаться у чужого, поэтому устройство возвращается с новым.
+func TestDeviceReturnsBeforeRotationEvent(t *testing.T) {
+	b := newBench(t)
+	b.subscribe(1, "active", 20*24*time.Hour, 1)
+	b.exec(`DELETE FROM subscription_devices`)
+	token := b.token(1)
+	old, _ := links(t, b.refresh(token, phone(1)))
+	lost, _ := links(t, b.refresh(token, phone(2)))
+	b.deliver()
+
+	b.rotate(1, "token-new")
+	fresh, _ := links(t, b.refresh("token-new", phone(1)))
+	b.deliver()
+	check := func(when string) {
+		t.Helper()
+		now := b.nodeUUIDs()
+		for u := range old {
+			if fresh[u] || now[u] {
+				t.Fatalf("%s: прежний ключ устройства действует", when)
+			}
+		}
+		for u := range fresh {
+			if !now[u] {
+				t.Fatalf("%s: нового ключа нет на узле", when)
+			}
+		}
+	}
+	if len(fresh) != 2 {
+		t.Fatalf("ключей по новой ссылке: %v", fresh)
+	}
+	check("до события")
+	b.devicesChanged(1)
+	check("после события")
+	for u := range lost {
+		if b.nodeUUIDs()[u] {
+			t.Fatal("ключ второго устройства действует после перевыпуска")
+		}
+	}
+	if again, _ := links(t, b.refresh("token-new", phone(1))); !reflect.DeepEqual(again, fresh) {
+		t.Fatalf("после события ключи сменились ещё раз: %v вместо %v", again, fresh)
+	}
+	b.wantIdle("после перевыпуска")
+}
+
+// Запрос по прежней ссылке прошёл первую проверку, и тут её перевыпустили:
+// места по ней уже не занять — ни знакомому устройству, ни новому.
+func TestOldLinkLosesToRotation(t *testing.T) {
+	b := newBench(t)
+	b.subscribe(1, "active", 20*24*time.Hour, 1)
+	b.exec(`DELETE FROM subscription_devices`)
+	token := b.token(1)
+	b.refresh(token, phone(1))
+	b.deliver()
+
+	access, err := b.svc.repo.GetAccessByToken(b.ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.rotate(1, "token-new")
+	for n := 1; n <= 2; n++ {
+		if _, _, err := b.svc.deviceFeed(b.ctx, token, access, devices.IdentityFromRequest(phone(n))); !errors.Is(err, ErrAccessNotFound) {
+			t.Fatalf("устройство %d по прежней ссылке: %v", n, err)
+		}
+	}
+	if active, known := b.count(`SELECT count(*) FROM subscription_devices WHERE status = 'active'`),
+		b.count(`SELECT count(*) FROM subscription_devices`); active != 0 || known != 1 {
+		t.Fatalf("после запросов по прежней ссылке устройств %d, с доступом %d", known, active)
+	}
+	b.devicesChanged(1)
+	if keys := b.nodeUUIDs(); len(keys) != 0 {
+		t.Fatalf("ключи на узлах после перевыпуска: %v", keys)
+	}
 }
 
 // Доступ закончился и вернулся: ключи те же, и приложение, которое не успело

@@ -212,17 +212,31 @@ func (s *Service) revokeAccountTx(ctx context.Context, tx pgx.Tx, accountID, acc
 	return s.revokeKeysTx(ctx, tx, accountID, accessRev, reason, "", creds)
 }
 
-// revokeLostDevicesTx снимает ключи устройств, у которых доступа больше нет.
-// Остальные устройства человека не затрагиваются.
-func (s *Service) revokeLostDevicesTx(ctx context.Context, tx pgx.Tx, accountID, accessRev int64, reason string) (int, error) {
+// revokeLostDevicesTx снимает ключи устройств, у которых доступа больше нет, и
+// прежние ключи устройства returned (0 — такого нет). Остальные устройства
+// человека не затрагиваются.
+func (s *Service) revokeLostDevicesTx(ctx context.Context, tx pgx.Tx, accountID, accessRev, returned int64, reason string) (int, error) {
 	if s.producer == nil {
 		return 0, nil
 	}
-	creds, err := s.repo.DisableLostCredentialsTx(ctx, tx, accountID, accessRev)
+	creds, err := s.repo.DisableLostCredentialsTx(ctx, tx, accountID, accessRev, returned)
 	if err != nil || len(creds) == 0 {
 		return 0, err
 	}
 	return len(creds), s.revokeKeysTx(ctx, tx, accountID, accessRev, reason, kafkacontracts.RevokeScopeListedProfiles, creds)
+}
+
+// dropFormerKeysTx — устройство снова заняло место: ключи, которые были у него
+// до этого, больше не действуют. Обычно их уже снял ApplyDevicesChanged, но
+// приложение могло опередить событие. После перевыпуска ссылки прежний ключ есть
+// и у тех, от кого её закрыли, — оставлять его нельзя.
+func (s *Service) dropFormerKeysTx(ctx context.Context, tx pgx.Tx, access *AccessState, deviceID int64) error {
+	rev, err := s.repo.AccountCredentialsRevTx(ctx, tx, access.TelegramID)
+	if err != nil {
+		return err
+	}
+	_, err = s.revokeLostDevicesTx(ctx, tx, access.TelegramID, max(rev, access.AccessRev), deviceID, "device_returned")
+	return err
 }
 
 // revokeKeysTx отправляет узлам отзыв перечисленных ключей.
@@ -325,7 +339,7 @@ func (s *Service) ApplyDevicesChanged(ctx context.Context, tx pgx.Tx, event *kaf
 	if access != nil {
 		rev = max(rev, access.AccessRev)
 	}
-	if _, err := s.revokeLostDevicesTx(ctx, tx, accountID, rev, "device_"+event.Reason); err != nil {
+	if _, err := s.revokeLostDevicesTx(ctx, tx, accountID, rev, 0, "device_"+event.Reason); err != nil {
 		return err
 	}
 	if access == nil {

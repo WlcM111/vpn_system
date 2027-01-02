@@ -1,11 +1,49 @@
 .cabinet-site {
   --bar: 0rem;
 }
-.tabs a {
+.tabs {
+  --rail-pad: 0.25rem;
+  --turn: var(--pill);
+  position: relative;
+}
+.tabs a,
+.tabs .tab {
   gap: 0.5rem;
 }
 .tabs .icon {
   display: none;
+}
+/* Подсветка: «включённая» копия меню в вырезе над открытым разделом. Место выреза
+   и поездку между разделами задаёт tabs.tsx. */
+.tabs-lit {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  padding: inherit;
+  clip-path: inset(0 100% 0 0);
+  background: var(--violet);
+  color: var(--paper);
+  pointer-events: none;
+}
+.tabs-lit [data-text]::after {
+  content: attr(data-text);
+}
+.tabs-lit[data-off] {
+  opacity: 0;
+}
+.tabs a[aria-current] {
+  background: none;
+  color: inherit;
+}
+@media (forced-colors: active) {
+  .tabs-lit {
+    display: none;
+  }
+  .tabs a[aria-current] {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
 }
 .gauge {
   display: inline-flex;
@@ -63,20 +101,22 @@
     margin-right: auto;
   }
   .cabinet-site .top .tabs {
+    --rail-pad: 0.3125rem;
+    --turn: calc(var(--r-m) - var(--rail-pad));
     position: fixed;
     inset: auto max(0.5rem, env(safe-area-inset-right)) var(--gap) max(0.5rem, env(safe-area-inset-left));
     z-index: 20;
     max-width: 34rem;
     margin-inline: auto;
-    padding: 0.3125rem;
+    padding: var(--rail-pad);
     border-radius: var(--r-m);
     background: none;
   }
-  .tabs::before {
+  .cabinet-site[data-tabs]::after {
     content: "";
     position: fixed;
     inset: auto 0 0;
-    z-index: -1;
+    z-index: 19;
     height: calc(var(--bar) + 1.5rem);
     background: linear-gradient(transparent, var(--mist) 55%);
     pointer-events: none;
@@ -92,7 +132,7 @@
       0 0 0 1px rgb(58 31 150 / 0.08),
       0 0.75rem 2rem -0.25rem rgb(58 31 150 / 0.35);
   }
-  .cabinet-site .top .tabs a {
+  .cabinet-site .top .tabs :is(a, .tab) {
     flex: 1 1 auto;
     flex-direction: column;
     justify-content: center;
@@ -100,14 +140,14 @@
     min-width: 0;
     min-height: 3.625rem;
     padding-inline: 0.25rem;
-    border-radius: calc(var(--r-m) - 0.3125rem);
+    border-radius: var(--turn);
     font-family: var(--display);
     font-size: 1.0625rem;
     font-weight: 700;
     line-height: 1;
   }
   /* При очень крупном системном тексте подпись сокращается, панель остаётся целой. */
-  .tabs a > span {
+  .tabs :is(a, .tab) > span {
     max-width: 100%;
     margin-block: -0.1875rem;
     padding-block: 0.1875rem;
@@ -121,12 +161,18 @@
   .cabinet-site .top .tabs a:focus-visible {
     outline-offset: -3px;
   }
+  /* Рамка фокуса внутри подсветки: рисуется поверх неё, надпись остаётся под ней. */
+  .cabinet-site .top .tabs a[aria-current]:focus-visible {
+    z-index: 1;
+    outline-color: var(--paper);
+    color: transparent;
+  }
   /* Телефон боком: подпись стоит рядом со значком, и панель занимает меньше высоты. */
   @media (width >= 34rem) and (height < 30rem) {
     .cabinet-site {
       --bar: calc(3.375rem + var(--gap));
     }
-    .cabinet-site .top .tabs a {
+    .cabinet-site .top .tabs :is(a, .tab) {
       flex-direction: row;
       gap: 0.375rem;
       min-height: 2.75rem;

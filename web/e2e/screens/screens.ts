@@ -629,7 +629,7 @@ const cabinetScreens: Screen[] = [
     api: { "GET devices": ok(devices.crowded) },
   },
   deviceScreen("devices", "три из пяти", "usual"),
-  deviceScreen("devices-full", "мест нет, есть лишнее и убранные", "crowded", {}, async (page) => {
+  deviceScreen("devices-crowded", "мест нет, есть лишнее и убранные", "crowded", {}, async (page) => {
     await openMore(page, "Убранные");
   }),
   deviceScreen("devices-trial", "пробный период", "trial"),
@@ -846,10 +846,15 @@ export const screens: readonly Screen[] = [
  * переход останавливает Playwright. Нажатие остаётся, переход отменяется.
  *
  * installed — приложение как будто установлено: страница уходит на задний план
- * и возвращается. Иначе не происходит ничего, как и в настоящем браузере.
+ * и возвращается. Иначе не происходит ничего, как и в настоящем браузере. Вызовов
+ * для одной вкладки бывает несколько, действует последний.
  */
 export async function ignoreAppLinks(page: Page, installed = true): Promise<void> {
   await page.addInitScript((opens) => {
+    const stand = window as Window & { appOpens?: boolean };
+    const ready = stand.appOpens !== undefined;
+    stand.appOpens = opens;
+    if (ready) return;
     const visibility = (value: string) => {
       Object.defineProperty(document, "visibilityState", { configurable: true, get: () => value });
       document.dispatchEvent(new Event("visibilitychange"));
@@ -860,7 +865,7 @@ export async function ignoreAppLinks(page: Page, installed = true): Promise<void
         const link = event.target instanceof Element ? event.target.closest("a") : null;
         if (!link || /^(https?|mailto):/.test(link.href)) return;
         event.preventDefault();
-        if (!opens) return;
+        if (!stand.appOpens) return;
         setTimeout(() => {
           visibility("hidden");
           visibility("visible");
@@ -871,11 +876,14 @@ export async function ignoreAppLinks(page: Page, installed = true): Promise<void
   }, installed);
 }
 
-/** Уходит с прошлого экрана. Нажатие могло начать свой переход, и он обрывает наш. */
+/**
+ * Уходит с прошлого экрана. Нажатие могло начать свой переход, и он обрывает наш.
+ * Сохранённый шаг стирается последним: ответ, который ещё в пути, его не вернёт.
+ */
 async function leave(page: Page): Promise<void> {
   for (let left = 3; ; left--) {
     try {
-      await page.evaluate(() => sessionStorage.clear());
+      await page.evaluate(() => window.addEventListener("pagehide", () => sessionStorage.clear()));
       await page.goto("about:blank");
       return;
     } catch (e) {
@@ -911,6 +919,8 @@ export async function openScreen(page: Page, screen: Screen): Promise<void> {
     if (reply === "never") return;
     await route.fulfill({ status: reply.status ?? 200, json: reply.body });
   });
+  // Страница провайдера не открывается: тесты экранов не ходят в сеть.
+  await page.route("https://pay.example.com/**", (route) => route.abort("aborted"));
   await page.goto(screen.path);
   await page.evaluate(() => document.fonts.ready);
   // Ответ, которого ждёт экран загрузки, не придёт никогда.

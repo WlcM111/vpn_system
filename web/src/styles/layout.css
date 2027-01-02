@@ -98,11 +98,12 @@
 .top nav {
   display: flex;
   margin-inline: auto;
-  padding: 0.25rem;
+  padding: var(--rail-pad, 0.25rem);
   border-radius: var(--pill);
   background: var(--rail, color-mix(in srgb, var(--lilac-2) 62%, transparent));
 }
-.top nav a {
+.top nav a,
+.top nav .tab {
   display: inline-flex;
   align-items: center;
   min-height: 2.625rem;
@@ -127,11 +128,13 @@
   display: none;
 }
 /* Широкое окно: разделы стоят ровно посередине на каждой странице, что бы ни
-   было справа — кнопка входа, срок доступа или ничего. */
+   было справа — кнопка входа, срок доступа или ничего. Просвет задан наименьший:
+   на границе этого вида места впритык, и надписи иначе переносились бы. */
 @media (width >= 60rem) {
   .top {
     display: grid;
     grid-template-columns: 1fr auto 1fr;
+    gap: 0.75rem;
   }
   .top > * {
     justify-self: end;

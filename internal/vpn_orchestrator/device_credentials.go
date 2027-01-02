@@ -255,14 +255,17 @@ func (r *Repository) DisableAccountCredentialsTx(ctx context.Context, tx pgx.Tx,
 
 // DisableLostCredentialsTx выключает ключи устройств, у которых доступа больше
 // нет, и сразу меняет их UUID: если устройство вернут, прежний ключ — он мог
-// быть скопирован — не оживёт. Возвращаются ключи, которые узел ещё держит.
-func (r *Repository) DisableLostCredentialsTx(ctx context.Context, tx pgx.Tx, accountID, accessRev int64) ([]*credentialSyncState, error) {
+// быть скопирован — не оживёт. returned — устройство, которое уже вернулось: его
+// прежние ключи снимаются так же; 0 — такого нет. Возвращаются ключи, которые
+// узел ещё держит.
+func (r *Repository) DisableLostCredentialsTx(ctx context.Context, tx pgx.Tx, accountID, accessRev, returned int64) ([]*credentialSyncState, error) {
 	rows, err := tx.Query(ctx, `
 		WITH lost AS (
 			SELECT l.device_id, l.item_key, l.enabled
 			FROM vpn_device_credentials l
 			WHERE l.telegram_id = $1 AND (l.enabled OR l.last_sent_at IS NOT NULL)
-			  AND NOT EXISTS (SELECT 1 FROM subscription_devices d WHERE d.id = l.device_id AND d.status = 'active')
+			  AND (l.device_id = $3
+			    OR NOT EXISTS (SELECT 1 FROM subscription_devices d WHERE d.id = l.device_id AND d.status = 'active'))
 			ORDER BY l.device_id, l.item_key
 			FOR UPDATE
 		), changed AS (
@@ -274,7 +277,7 @@ func (r *Repository) DisableLostCredentialsTx(ctx context.Context, tx pgx.Tx, ac
 			RETURNING `+credentialColumns+`, lost.enabled AS was_enabled
 		)
 		SELECT `+credentialColumns+` FROM changed c WHERE c.was_enabled ORDER BY c.device_id, c.item_key
-	`, accountID, accessRev)
+	`, accountID, accessRev, returned)
 	if err != nil {
 		return nil, fmt.Errorf("disable lost credentials: %w", err)
 	}
